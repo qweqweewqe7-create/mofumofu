@@ -1,0 +1,156 @@
+{
+  "version": "0.4.0-beta.1",
+  "date": "2026-12-20",
+  "hardware": {
+    "primary_gpu": "AMD Radeon RX 9070 XT 16 GB (gfx1201)",
+    "secondary_gpu": "AMD Radeon RX 9060 XT 16 GB (gfx1200, display)",
+    "cpu": "16-core AVX-512 VNNI (32 threads)",
+    "ram_gib": 192
+  },
+  "prompt_lengths": {
+    "pp512": 512,
+    "pp4k": 4096,
+    "pp32k": 32768
+  },
+  "models": {
+    "gemma4-26b-a4b": {
+      "mode": "single-gpu (RX 9070 XT 16 GB)",
+      "experts_in_vram": "3840/3840 (up to 36K ctx + 225.4 MiB MTP)",
+      "pp512_tok_s": 5230.5,
+      "pp4k_tok_s": 7229.0,
+      "pp32k_tok_s": 5543.3,
+      "tg_512_tok_s": 180.5,
+      "tg_4k_tok_s": 176.8,
+      "tg_32k_tok_s": 167.0,
+      "speculative": {
+        "drafter": "mtp-gemma-4-26B-A4B-it.gguf (gemma4-assistant, 225.4 MiB VRAM)",
+        "natural_text_k3_tok_s": 232.9,
+        "natural_text_baseline_tok_s": 181.5,
+        "natural_text_speedup": 1.283,
+        "natural_text_tokens_per_verify": 2.65,
+        "synthetic_4k_repeat_parity": true
+      }
+    },
+    "gemma4-31b": {
+      "mode": "dual-gpu TP2 (RX 9070 XT + RX 9060 XT)",
+      "pp512_tok_s": 1282.7,
+      "pp4k_tok_s": 1376.7,
+      "pp32k_tok_s": 1142.2,
+      "tg_512_tok_s": 44.3,
+      "tg_4k_tok_s": 43.6,
+      "tg_32k_tok_s": 42.1,
+      "speculative": {
+        "drafter": "gemma-4-31B-it-Q4_0-MTP.gguf",
+        "natural_text_tok_s": 86.4,
+        "synthetic_4k_verify_graph_0_tok_s": 69.1,
+        "synthetic_4k_verify_graph_1_tok_s": 66.8,
+        "verify_graph_default": 0,
+        "repeat_parity": true
+      }
+    },
+    "muse-glimmer-30b": {
+      "mode": "dual-gpu TP2 (33.3% small share, GQA FlashDecode 64-split + WMMA FlashAttention-2)",
+      "pp512_tok_s": 1569.2,
+      "pp4k_tok_s": 1472.6,
+      "pp32k_tok_s": 1296.6,
+      "tg_512_tok_s": 46.67,
+      "tg_4k_tok_s": 45.42,
+      "tg_32k_tok_s": 41.32,
+      "before_opt": {
+        "pp512_tok_s": 1414.9,
+        "pp4k_tok_s": 1152.6,
+        "pp32k_tok_s": 611.5,
+        "tg_512_tok_s": 43.3,
+        "tg_4k_tok_s": 42.8,
+        "tg_32k_tok_s": 30.9
+      },
+      "split_regression_check": {
+        "ratio_0_333_tok_s": 43.52,
+        "ratio_0_374_tok_s": 40.09,
+        "delta_pct": -7.9
+      },
+      "speculative": {
+        "mode": "--draft-lookup (zero extra VRAM, N-gram suffix)",
+        "code_prompt_baseline_tok_s": 41.76,
+        "code_prompt_lookup_tok_s": 58.03,
+        "speedup": 1.390,
+        "tokens_per_verify": 3.05,
+        "exact_text_match": true
+      }
+    },
+    "qwen3.8-flash-next": {
+      "mode": "single-gpu (RX 9070 XT 16 GB, IQ3_S pack, HIP_VISIBLE_DEVICES=1 47.9 GiB 2MiB pinned arena + WMMA=1 + STREAM_MIN=6145)",
+      "pp512_warm_tok_s": 773.3,
+      "pp4k_warm_tok_s": 2900.7,
+      "pp4k_cold_tok_s": 2526.4,
+      "pp32k_tok_s": 2629.1,
+      "tg_512_warm_tok_s": 55.6,
+      "tg_4k_warm_tok_s": 64.90,
+      "tg_32k_tok_s": 43.95,
+      "before_opt": {
+        "pp4k_tok_s": 1372.2,
+        "pp32k_tok_s": 1375.3,
+        "tg_4k_tok_s": 45.3,
+        "tg_32k_tok_s": 37.9
+      },
+      "wddm_simulated": {
+        "host_64gb_tok_s": 58.7,
+        "host_32gb_tok_s": 30.6
+      },
+      "speculative": {
+        "drafter": "DFlash2 (Q4_0)",
+        "natural_text_single_tail0_tok_s": 82.35,
+        "frozen_warm_tok_s": 70.40,
+        "frozen_p95_ms": 30.66,
+        "frozen_repeat_parity": true,
+        "async_warm_tok_s": 73.45,
+        "async_p95_ms": 25.99
+      }
+    },
+    "nemochonk-nano-95b": {
+      "mode": "dual-gpu (RX 9070 XT + RX 9060 XT, Zero-SDMA mapped handoff + Split-K MQA + deterministic radix top-K + spin-pool 16t + wide-unpack batch=1024)",
+      "pp512_warm_tok_s": 357.6,
+      "pp4k_warm_tok_s": 359.7,
+      "pp4k_warm_peer1_tok_s": 402.0,
+      "pp32k_cold_tok_s": 314.0,
+      "tg_512_warm_tok_s": 37.90,
+      "tg_4k_warm_tok_s": 38.03,
+      "tg_32k_tok_s": 36.72,
+      "repeat_parity_512_4k": true,
+      "before_opt": {
+        "pp512_warm_tok_s": 315.1,
+        "pp4k_cold_tok_s": 280.4,
+        "pp32k_cold_tok_s": 206.6,
+        "tg_512_warm_tok_s": 30.05,
+        "tg_4k_warm_tok_s": 24.6,
+        "tg_32k_tok_s": 21.7
+      },
+      "gpu1_wddm_rtt_us": 707.9,
+      "speculative": {
+        "drafter": "mtp-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf (153.9 MiB GPU0 + 512 MXFP4 CPU)",
+        "natural_text_acceptance": 0.703,
+        "natural_text_mtp_tok_s": 20.88,
+        "natural_text_baseline_tok_s": 21.19,
+        "warm_p512_mtp_tok_s": 19.75,
+        "warm_p512_baseline_tok_s": 29.05,
+        "verdict": "opt-in only; M=2 CPU MoE verify cost exceeds 1-token MTP gain on 512E/10A"
+      }
+    },
+    "deepseek-v4.1-flash": {
+      "mode": "dual-gpu expert lane (RX 9070 XT + RX 9060 XT, MinWs Tier-2.5, prefill_chunk=4096)",
+      "pp512_synthetic_tok_s": 314.1,
+      "pp4k_warm_async_tok_s": 700.0,
+      "pp32k_frozen_tok_s": 710.6,
+      "tg_4k_warm_async_tok_s": 34.28,
+      "before_opt": {
+        "pp4k_warm_async_tok_s": 451.5,
+        "pp32k_frozen_tok_s": 424.9
+      },
+      "reset_parity": {
+        "frozen_kv_identical": true,
+        "async_full_identical": true,
+        "async_kv_root_cause": "660 experts promoted from CPU Q8_K to GPU IQ2_XXS between pass 0 and pass 1"
+      }
+    }
+  }
+}

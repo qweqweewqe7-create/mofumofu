@@ -1,0 +1,859 @@
+#include <rdna4/plan.hpp>
+
+#include "../backends/gemma4moe/budget.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdlib>
+#include <numeric>
+#include <optional>
+#include <string>
+#include <stdexcept>
+#ifdef _WIN32
+#define NOMINMAX
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#endif
+
+namespace rdna4 {
+namespace {
+constexpr Bytes GiB = 1024 * MiB;
+constexpr Bytes driver_margin = 256 * MiB;
+
+Bytes remaining(Bytes capacity, Bytes used) { return capacity > used ? capacity - used : 0; }
+
+bool supports(const CpuCaps& c, CpuIsa isa) {
+    switch (isa) {
+        case CpuIsa::Avx512:
+            return c.avx2 && c.fma && c.avx512f && c.avx512bw && c.avx512dq &&
+                   c.avx512vl && c.avx512vnni && c.vbmi;
+        case CpuIsa::AvxVnni: return c.avx2 && c.avx_vnni;
+        case CpuIsa::Avx2: return c.avx2;
+        case CpuIsa::Scalar: return true;
+    }
+    return false;
+}
+
+double cpu_rate(const CpuRate& r, const ModelNeeds& n) {
+    const bool known_formats = std::any_of(n.expert_format_bytes.begin(), n.expert_format_bytes.end(),
+                                           [](Bytes b) { return b != 0; });
+    double bytes = 0, time = 0;
+    for (std::size_t i = 0; i < r.expert_gbs.size(); ++i) {
+        const double weight = known_formats ? double(n.expert_format_bytes[i]) : 1.0;
+        const double rate = r.expert_gbs[i];
+        if (!weight) continue;
+        if (!std::isfinite(rate) || rate <= 0) {
+            if (known_formats) return 0;
+            continue;
+        }
+        bytes += weight;
+        time += weight / rate;
+    }
+    return time > 0 ? bytes / time : 0;
+}
+
+CpuPlan choose_cpu(const HardwareProfile& hw, const CalibrationProfile* cal, const ModelNeeds& needs,
+                   const UserRequest& u, bool qwen4exp, bool nemochonk = false) {
+    CpuPlan p;
+    const auto& topo = hw.topo;
+    unsigned cap = topo.l3_domains > 1 ? 14 : 12;
+    if (nemochonk && topo.physical)
+        cap = topo.l3_domains > 1 && topo.physical > 2 ? topo.physical - 2 : topo.physical;
+    if (qwen4exp)
+        cap = topo.physical ? std::min(8u, topo.physical) : 8u;
+    if (topo.e_cores && topo.p_cores) cap = qwen4exp ? std::min(cap, topo.p_cores) : topo.p_cores;
+    const unsigned logical = hw.threads ? hw.threads : topo.logical ? topo.logical : topo.physical;
+    if (logical) cap = std::min(cap, logical);
+    if (u.max_threads) cap = std::min(cap, u.max_threads);
+    p.threads = u.threads.value_or(std::max(1u, cap));
+    for (auto isa : {CpuIsa::Avx512, CpuIsa::AvxVnni, CpuIsa::Avx2, CpuIsa::Scalar}) {
+        if (supports(hw.cpu, isa)) { p.isa = isa; break; }
+    }
+    if (cal) {
+        const CpuRate* best = nullptr;
+        double peak = 0;
+        for (const auto& r : cal->cpu) {
+            if (!r.threads || r.threads > p.threads || !supports(hw.cpu, r.isa)) continue;
+            const double rate = cpu_rate(r, needs);
+            if (rate > peak) { best = &r; peak = rate; }
+        }
+        if (best) p.isa = best->isa;
+    }
+    if (topo.cores.empty()) return p;
+    const auto fastest = std::max_element(topo.cores.begin(), topo.cores.end(),
+        [](const auto& a, const auto& b) { return a.efficiency_class < b.efficiency_class; })->efficiency_class;
+    std::map<unsigned, std::vector<std::uint32_t>> domains;
+    for (const auto& c : topo.cores) {
+        if (c.smt_sibling || (topo.e_cores && c.efficiency_class != fastest)) continue;
+        domains[c.l3_domain].push_back((std::uint32_t(c.group) << 16) | c.logical);
+    }
+    for (std::size_t offset = 0; p.cpu_set.size() < p.threads; ++offset) {
+        const auto before = p.cpu_set.size();
+        for (const auto& [domain, ids] : domains)
+            if (offset < ids.size() && p.cpu_set.size() < p.threads) p.cpu_set.push_back(ids[offset]);
+        if (p.cpu_set.size() == before) break;
+    }
+    if (p.cpu_set.size() != p.threads) p.cpu_set.clear();
+    return p;
+}
+
+double gemv(const CalibrationProfile* c, const GpuInfo& g) {
+    if (!c || g.pci_bus.empty()) return 0;
+    for (const auto& r : c->gpu)
+        if (r.pci_bus == g.pci_bus && std::isfinite(r.gemv_q4k_gbs) &&
+            r.gemv_q4k_gbs > 0 && r.gemv_q4k_gbs <= 1e6) return r.gemv_q4k_gbs;
+    return 0;
+}
+
+std::vector<const GpuInfo*> rank_gpus(const HardwareProfile& h, const CalibrationProfile* c) {
+    std::vector<const GpuInfo*> devices;
+    for (const auto& g : h.gpus) {
+        const auto arch = std::string_view(g.arch).substr(0, g.arch.find(':'));
+        if (g.hip_ordinal >= 0 && (arch == "gfx1200" || arch == "gfx1201")) devices.push_back(&g);
+    }
+    // Avoid comparing a measurement on one device with a guessed rate on another.
+    const bool measured = std::all_of(devices.begin(), devices.end(), [&](auto* g) { return gemv(c, *g) > 0; });
+    std::stable_sort(devices.begin(), devices.end(), [&](const auto* a, const auto* b) {
+        if (measured && gemv(c, *a) != gemv(c, *b)) return gemv(c, *a) > gemv(c, *b);
+        const bool large_a = a->arch.starts_with("gfx1201"), large_b = b->arch.starts_with("gfx1201");
+        if (large_a != large_b) return large_a;
+        return gpu_budget(*a, 0) > gpu_budget(*b, 0);
+    });
+    return devices;
+}
+
+std::vector<const GpuInfo*> select_gpus(const HardwareProfile& h, const CalibrationProfile* c,
+                                       const UserRequest& u) {
+    auto devices = rank_gpus(h, c);
+    const auto move_first = [&](int id, std::size_t first) {
+        auto pos = std::find_if(devices.begin(), devices.end(), [id](auto* g) { return g->hip_ordinal == id; });
+        if (pos == devices.end()) throw std::invalid_argument("requested ordinal is not a visible RDNA4 GPU");
+        std::rotate(devices.begin() + first, pos, pos + 1);
+    };
+    if (u.primary) move_first(*u.primary, 0);
+    if (u.secondary && *u.secondary >= 0 && devices.size() < 2)
+        throw std::invalid_argument("a secondary GPU requires two visible RDNA4 devices");
+    if (u.secondary && *u.secondary >= 0) {
+        if (!u.primary && devices.front()->hip_ordinal == *u.secondary)
+            std::swap(devices[0], devices[1]);
+        move_first(*u.secondary, 1);
+    }
+    devices.resize(std::min(devices.size(), u.secondary == -1 ? std::size_t{1} : std::size_t{2}));
+    return devices;
+}
+
+// MOFU_DISPLAY_RESERVE_MIB: exact display-GPU reserve in MiB, clamped to 256..8192. Unset, empty or
+// non-numeric values keep the automatic policy below.
+std::optional<Bytes> display_reserve_override() {
+    const auto* env = std::getenv("MOFU_DISPLAY_RESERVE_MIB");
+    if (!env || !*env) return std::nullopt;
+    char* end = nullptr;
+    const auto mib = std::strtoull(env, &end, 10);
+    if (end == env || *end) return std::nullopt;
+    return std::clamp<Bytes>(mib, 256, 8192) * MiB;
+}
+
+// Live DXGI WDDM budget and usage are already subtracted in gpu_budget(), so a display GPU with a known
+// budget only needs desktop compositing headroom (1 GiB, or measured DWM + 512 MiB). Without DXGI the
+// planner cannot see desktop usage and keeps the conservative 3 GiB floor.
+bool display_budget_live(const GpuInfo& gpu) { return gpu.wddm_known && gpu.wddm_budget > 0; }
+
+Bytes display_reserve(const GpuInfo& gpu, const UserRequest& u) {
+    if (!gpu.drives_display) return 0;
+    if (const auto forced = display_reserve_override()) return *forced;
+    const auto dwm = u.dwm_bytes.find(gpu.hip_ordinal);
+    const Bytes observed = dwm == u.dwm_bytes.end() ? 0 : std::min(dwm->second, gpu.vram_total);
+    const Bytes floor = display_budget_live(gpu) ? GiB : 3 * GiB;
+    return std::max(floor, observed + 512 * MiB);
+}
+
+void add_gpu(PlacementBudget& b, const GpuInfo& gpu, const UserRequest& u, Bytes reserve) {
+    reserve = std::max(reserve, display_reserve(gpu, u));
+    reserve = (reserve + MiB - 1) / MiB * MiB;
+    b.gpu_ids.push_back(gpu.hip_ordinal);
+    const auto net = gpu_budget(gpu, reserve + driver_margin);
+    b.gpu_available.push_back(std::min(net, u.gpu_limit.value_or(net)));
+    b.gpu_reserve.push_back(reserve);
+    b.gpu_weights.push_back(0);
+    b.gpu_kv.push_back(0);
+    b.gpu_scratch.push_back(0);
+}
+
+std::filesystem::path expert_profile(const WeightIndex& w) {
+    if (w.files.empty()) return {};
+    auto root = std::filesystem::absolute(w.files.front()).parent_path();
+    for (const auto& dir : {root, root.parent_path()}) {
+        const auto file = dir / "expert-profile.bin";
+        std::error_code ec;
+        if (std::filesystem::is_regular_file(file, ec)) return file;
+    }
+    return {};
+}
+
+// Gemma 26B A4B: one GPU. Dense weights, KV and scratch must fit; routed experts fill the remaining VRAM and the
+// rest (display card, long context, --vram-limit) stays in host RAM for the CPU expert path.
+void plan_gemma_moe(PlacementPlan& out, const UserRequest& u, const HardwareProfile& h,
+                    const std::vector<const GpuInfo*>& devices) {
+    auto& n = out.needs;
+    const auto cfg = g4moe::default_a4b_config();
+    GemmaMoePlan p;
+    p.max_ctx = u.context;
+    const unsigned requested = std::min(u.max_batch ? u.max_batch : 1024u, u.context);
+    p.max_batch = requested;
+    p.total_experts = std::size_t(cfg.n_layer) * std::size_t(cfg.n_expert);
+    const Bytes draft_scratch = u.draft_path.empty() ? 0 : 32 * MiB;
+    const Bytes draft_weights = u.draft_path.empty() ? 0 : u.draft_bytes;
+    p.draft_vram_bytes = draft_weights + draft_scratch;
+    if (devices.empty()) {
+        out.shortfall = n.dense + g4moe::kv_bytes(cfg, u.context, p.max_batch) + g4moe::scratch_bytes(cfg, p.max_batch)
+                        + draft_weights + draft_scratch;
+        out.backend = p;
+        return;
+    }
+    if (u.secondary && *u.secondary >= 0)
+        throw std::invalid_argument("Gemma 26B A4B runs on one GPU; use --secondary -1");
+    const auto* gpu = devices.front();
+    add_gpu(out.budget, *gpu, u, 0);
+    p.gpu = gpu->hip_ordinal;
+    p.vram_budget = remaining(out.budget.gpu_available[0], p.draft_vram_bytes);
+    // Experts are interchangeable with prefill scratch: step the batch down only when dense + KV do not fit.
+    g4moe::MemoryPlan mem{};
+    for (unsigned batch : {requested, 512u, 256u, 128u}) {
+        if (batch > requested) continue;
+        p.max_batch = batch;
+        mem = g4moe::plan_memory(cfg, n.dense, p.vram_budget, u.context, batch);
+        if (mem.fits) break;
+    }
+    if (p.max_batch < requested)
+        out.rationale.emplace_back("Prefill batch reduced to " + std::to_string(p.max_batch) + " to fit dense weights and KV.");
+    p.resident_experts = mem.resident;
+    p.hybrid = mem.resident < mem.total;
+    p.expert_vram_bytes = mem.experts_vram;
+    p.expert_host_bytes = mem.experts_host;
+    auto& b = out.budget;
+    b.gpu_weights[0] = n.dense + mem.experts_vram + draft_weights;
+    b.gpu_kv[0] = mem.kv;
+    b.gpu_scratch[0] = mem.scratch + draft_scratch;
+    b.host_reserve = std::max(4 * GiB, h.total_ram / 8);
+    b.host_weights = mem.experts_host;
+    b.host_pinned = Bytes(p.max_batch) * Bytes(cfg.n_embd) * 4 * 3 + Bytes(cfg.n_vocab) * 4;
+    const auto available = h.commit_limit ? std::min(h.available_ram, h.available_commit) : h.available_ram;
+    const auto host_room = remaining(std::min(available, u.host_limit.value_or(available)), b.host_reserve);
+    out.shortfall = mem.fits ? 0 : remaining(mem.dense + mem.kv + mem.scratch + Bytes(cfg.n_layer) * cfg.expert_bytes(),
+                                             p.vram_budget);
+    out.shortfall += remaining(p.draft_vram_bytes, b.gpu_available[0]);
+    if (mem.experts_host > host_room) out.shortfall += mem.experts_host - host_room;
+    out.gpu_weights = b.gpu_weights[0];
+    out.host_weights = mem.experts_host;
+    out.runnable = !out.shortfall;
+    if (!p.hybrid)
+        out.rationale.emplace_back("Gemma 26B A4B fits one GPU: all " + std::to_string(mem.total) +
+                                   " routed experts are VRAM-resident; decode replays a HIP graph.");
+    else
+        out.rationale.emplace_back("Gemma 26B A4B hybrid: " + std::to_string(mem.resident) + " of " +
+                                   std::to_string(mem.total) + " routed experts in VRAM, " +
+                                   std::to_string((mem.experts_host + MiB - 1) / MiB) +
+                                   " MiB of cold experts run on the CPU (Q4_0 x Q8_0).");
+    if (!mem.fits)
+        out.rationale.emplace_back("Gemma 26B A4B dense weights, KV and scratch exceed the GPU budget; reduce --ctx.");
+    out.backend = p;
+}
+
+void plan_gemma(PlacementPlan& out, const WeightIndex& w, const UserRequest& u,
+                const CalibrationProfile* c, const HardwareProfile& h, std::vector<const GpuInfo*> devices) {
+    if (detail::gemma_a4b(w.model)) {
+        plan_gemma_moe(out, u, h, devices);
+        return;
+    }
+    GemmaPlan p;
+    p.max_ctx = u.context;
+    p.draft_path = u.draft_path;
+    p.draft_topk = u.draft_topk;
+    if (u.max_batch && u.max_batch < 3 && !u.draft_path.empty())
+        throw std::invalid_argument("Gemma MTP requires --batch of at least 3");
+    const auto requested = std::min(u.max_batch ? u.max_batch : 1024u, u.context);
+    p.max_batch = u.draft_path.empty() ? requested : std::max(3u, requested);
+    if (devices.empty()) {
+        out.shortfall = w.bytes + u.draft_bytes +
+                        detail::gemma_kv(w, p)[0] + detail::gemma_scratch(p, 0);
+        out.backend = p;
+        return;
+    }
+    const auto speed = [&](const GpuInfo* gpu) { return gemv(c, *gpu); };
+    if (devices.size() == 2) {
+        p.mode = GemmaPlan::Tp2;
+        std::swap(devices[0], devices[1]); // The TP2 backend stores the secondary rank first.
+        p.dev_small = devices[0]->hip_ordinal;
+        const double small = speed(devices[0]), large = speed(devices[1]);
+        const bool measured = small > 0 && large > 0;
+        const double r = measured ? small / (small + large) :
+            (devices[0]->arch.starts_with("gfx1200") && devices[1]->arch.starts_with("gfx1201") ? 1.0 / 3 : 0.5);
+        const bool tested_pair = devices[0]->name.find("RX 9060 XT") != std::string::npos &&
+                                 devices[1]->name.find("RX 9070 XT") != std::string::npos;
+        if (u.fitq) {
+            p.swa_kv0 = 8; p.glb_kv0 = 2; p.ff0_blocks = 42; p.vocab0 = 131072;
+            out.rationale.emplace_back("FITQ TP2 uses equal, rotation-aligned attention, FFN and vocabulary partitions.");
+        } else if (tested_pair || std::abs(r - 0.333) <= 0.02) {
+            p.ff0_blocks = 27; p.vocab0 = 76800; p.swa_kv0 = 5; p.glb_kv0 = 1;
+            out.rationale.emplace_back("TP2 retains the tuned FFN 27/57, vocab 76800/185344, SWA 5/11, global 1/3 split.");
+        } else {
+            p.ff0_blocks = std::clamp(int(std::lround(84 * r * .96)), 1, 83);
+            p.vocab0 = 256 * std::clamp(int(std::lround(1024 * r * .88)), 1, 1023);
+            p.swa_kv0 = std::clamp(int(std::lround(16 * r)), 1, 15);
+            p.glb_kv0 = std::clamp(int(std::lround(4 * r)), 1, 3);
+            out.rationale.emplace_back("TP2 uses small-rank GEMV bandwidth share " + std::to_string(r) + ".");
+        }
+        if (!measured && !u.fitq)
+            out.rationale.emplace_back("No matching GEMV pair in the cache; using the architecture-based split.");
+        if (u.gemma_ff0_blocks != -1) p.ff0_blocks = u.gemma_ff0_blocks;
+        if (u.gemma_vocab0 != -1) p.vocab0 = u.gemma_vocab0;
+        if (u.gemma_swa_kv0 != -1) p.swa_kv0 = u.gemma_swa_kv0;
+        if (u.gemma_glb_kv0 != -1) p.glb_kv0 = u.gemma_glb_kv0;
+    }
+    p.dev_large = devices.back()->hip_ordinal;
+    for (auto* gpu : devices) add_gpu(out.budget, *gpu, u, 0);
+
+    const auto weights = detail::gemma_weights(w, p);
+    for (std::size_t i = 0; i < devices.size(); ++i)
+        out.budget.gpu_weights[i] = weights[i] + (u.draft_bytes + devices.size() - 1) / devices.size();
+    const auto price = [&] {
+        const auto kv = detail::gemma_kv(w, p);
+        Bytes deficit = 0;
+        for (std::size_t i = 0; i < devices.size(); ++i) {
+            out.budget.gpu_kv[i] = kv[i];
+            out.budget.gpu_scratch[i] = detail::gemma_scratch(p, static_cast<unsigned>(i));
+            deficit += remaining(out.budget.gpu_weights[i] + kv[i] + out.budget.gpu_scratch[i],
+                                 out.budget.gpu_available[i]);
+        }
+        return deficit;
+    };
+    out.shortfall = price();
+    // An explicit maximum is a cap. An automatic prefill may step down without changing weights or context.
+    for (unsigned batch : {512, 256}) {
+        if (!out.shortfall || batch >= p.max_batch) continue;
+        p.max_batch = batch;
+        out.shortfall = price();
+    }
+    if (p.max_batch < requested)
+        out.rationale.emplace_back("Estimated with prefill batch " + std::to_string(p.max_batch) +
+                                   " after checking larger batches at the requested context.");
+    out.budget.host_pinned = Bytes{4} * 262144 * std::clamp(p.max_batch, 4u, 64u);
+    if (p.mode == GemmaPlan::Tp2)
+        out.budget.host_pinned += Bytes{2} * 8 * 5376 * p.max_batch * sizeof(float);
+    if (out.shortfall && devices.size() == 1)
+        out.rationale.emplace_back("Gemma 31B exceeds one GPU by " + std::to_string((out.shortfall + MiB - 1) / MiB) +
+            " MiB with KV and scratch. Use dual-GPU TP2, or the Gemma 26B A4B MoE model on one GPU.");
+    else if (out.shortfall)
+        out.rationale.emplace_back("TP2 exceeds a rank's net allocation budget; reduce context or free VRAM on that GPU.");
+    if (u.fitq) out.rationale.emplace_back(p.mode == GemmaPlan::Tp2 ?
+        "FITQ budget uses the GGUF estimate; the engine validates the FITQ sidecar at load." :
+        "FITQ requires two RDNA4 GPUs.");
+    out.gpu_weights = w.bytes + u.draft_bytes;
+    out.runnable = !out.shortfall && (!u.fitq || p.mode == GemmaPlan::Tp2);
+    out.backend = std::move(p);
+}
+
+void plan_deepseek(PlacementPlan& out, const WeightIndex& w, const HardwareProfile& h,
+                   const UserRequest& u, const std::vector<const GpuInfo*>& devices) {
+    auto& n = out.needs;
+    DeepSeekPlan p;
+    p.max_context = u.context;
+    const unsigned def_prefill = devices.size() >= 2 ? 4096u : 1024u;
+    p.prefill_capacity = std::min(u.context, u.max_batch ? u.max_batch : def_prefill);
+    p.expert_profile = expert_profile(w);
+    p.placement_publish = u.placement.value_or(u.reproducible ? Placement::Epoch : Placement::Async);
+    p.vram_dynamic = p.placement_publish != Placement::Frozen;
+    p.dual_mode = devices.size() == 2 ? 1 : 0;
+    p.lane_chain = p.dual_mode && p.placement_publish != Placement::Epoch;
+    p.warm = true;
+    auto& b = out.budget;
+    b.host_reserve = std::max(32 * GiB, h.total_ram / 6) + (n.mapped ? GiB : 0) + 2 * GiB;
+    const auto kv = n.kv_per_token * u.context;
+    const auto scratch = n.fixed_scratch + n.scratch_per_batch_token * p.prefill_capacity;
+    for (std::size_t i = 0; i < devices.size(); ++i) add_gpu(b, *devices[i], u, (i ? 3072 : 1536) * MiB);
+    p.gpu_ids = b.gpu_ids;
+    for (auto bytes : b.gpu_reserve) p.reserve_mb.push_back(bytes / MiB);
+    Bytes cold = n.experts;
+    out.shortfall = n.dense + kv + scratch;
+    if (!devices.empty()) {
+        b.gpu_kv[0] = kv;
+        b.gpu_scratch[0] = scratch;
+        const auto total = out.shortfall;
+        out.shortfall = remaining(total, b.gpu_available[0]);
+        b.gpu_weights[0] = n.dense;
+        if (!out.shortfall) {
+            for (std::size_t i = 0; i < devices.size(); ++i) {
+                const auto usable = i ? remaining(b.gpu_available[i], 256 * MiB) : b.gpu_available[0] - total;
+                if (i) {
+                    b.gpu_scratch[i] = 256 * MiB;
+                    out.shortfall += remaining(b.gpu_scratch[i], b.gpu_available[i]);
+                }
+                const auto bytes = n.per_expert ? std::min(cold, usable) / n.per_expert * n.per_expert : 0;
+                b.gpu_weights[i] += bytes;
+                cold -= bytes;
+            }
+        }
+    }
+    const auto available = h.commit_limit ? std::min(h.available_ram, h.available_commit) : h.available_ram;
+    const auto host = remaining(available, b.host_reserve);
+    const auto ram_class = h.installed_ram ? h.installed_ram : h.total_ram;
+    auto tier_limit = std::min(host, u.host_limit.value_or(host));
+    if (ram_class <= 36 * GiB || devices.empty()) tier_limit = 0;
+    else if (ram_class <= 72 * GiB) {
+        // Keep the tier pageable and bounded by both physical/commit headroom and
+        // the smallest WDDM shared-memory allowance among the active lanes.
+        tier_limit = std::min(tier_limit, 8 * GiB);
+        for (const auto* gpu : devices)
+            tier_limit = std::min(tier_limit, wddm_pin_budget(h, *gpu));
+    }
+    p.ram_tier_bytes = std::min(cold, tier_limit);
+    p.ram_tier_lock = *p.ram_tier_bytes && ram_class > 72 * GiB ? 1 : 0;
+    b.host_weights = *p.ram_tier_bytes;
+    b.host_mapped = n.mapped + cold - b.host_weights;
+    out.gpu_weights = std::accumulate(b.gpu_weights.begin(), b.gpu_weights.end(), Bytes{});
+    out.host_weights = cold + n.mapped; // Includes mmap-backed weights, not all resident in RAM.
+    out.runnable = !out.shortfall;
+    out.rationale.emplace_back(p.dual_mode ? "Stage 0 owns dense layers; stage 1 adds a VRAM expert lane." :
+                                             "Stage 0 owns dense layers and the fitting hot expert tier.");
+    if (!*p.ram_tier_bytes) out.rationale.emplace_back("Cold experts use mmap and the OS file cache (RAM tier disabled).");
+    if (p.expert_profile.empty()) out.rationale.emplace_back("No expert-profile.bin beside the shards or in their parent.");
+    if (out.shortfall) out.rationale.emplace_back("DeepSeek dense weights, KV and scratch require more VRAM on stage 0 or its expert lane.");
+    out.backend = std::move(p);
+}
+
+void plan_qwen4exp(PlacementPlan& out, const WeightIndex& w, const HardwareProfile& h, const UserRequest& u,
+                   const std::vector<const GpuInfo*>& devices) {
+    if (u.secondary && *u.secondary >= 0) throw std::invalid_argument("Qwen3.8 Flash Next and Qwen4 35B run on one GPU; use --secondary -1");
+    if (!u.draft_path.empty() && u.draft_path.extension() != ".gguf")
+        throw std::invalid_argument("the drafter of Qwen3.8 Flash Next has to be a GGUF file");
+    auto& n = out.needs;
+    auto& b = out.budget;
+    const auto refuse = [&](std::string why) {
+        out.rationale.push_back(std::move(why));
+        out.shortfall = std::max<Bytes>(out.shortfall, 1);
+        out.runnable = false;
+    };
+    Bytes embedding = 0;
+    for (const auto& t : w.tensors) {
+        if (t.name.ends_with("_exps.weight")) {
+            // Q4_0, Q8_0, Q4_K, Q5_K, Q6_K, IQ3_XXS, IQ4_NL, IQ3_S, IQ2_S, IQ4_XS, Q2_0
+            constexpr std::uint32_t formats[] = {2, 8, 12, 13, 14, 18, 20, 21, 22, 23, 42};
+            if (std::ranges::find(formats, t.type) == std::end(formats) || t.name.ends_with("gate_up_exps.weight"))
+                return refuse("The engine cannot read the format of " + t.name + ".");
+        } else if (t.name == "token_embd.weight") {
+            if (t.type != 20 && t.type != 23) return refuse("The engine reads token embeddings in IQ4_NL or IQ4_XS only.");
+            embedding = t.bytes;
+        }
+    }
+    if (devices.empty()) return refuse("An RDNA 4 GPU is needed.");
+    const auto& gpu = *devices.front();
+    const Bytes experts = n.experts;
+    // With a limit, plans for a PC that has this much RAM and as much of it in use as here.
+    const auto ram = std::min(h.total_ram, u.host_limit.value_or(h.total_ram));
+    const auto free = h.commit_limit ? std::min(h.available_ram, h.available_commit) : h.available_ram;
+    const auto available = remaining(free, h.total_ram - ram);
+    const Bytes reserve = std::max(4 * GiB, ram / 16), fixed = embedding + 512 * MiB;
+    // What Windows lets the GPU map: about 80% of the RAM on current versions, half of it on others.
+    const auto shared = gpu.wddm_shared_known && h.total_ram
+                            ? Bytes(double(remaining(gpu.wddm_shared_budget, gpu.wddm_shared_usage)) * double(ram) / double(h.total_ram)) : ram / 2;
+    const auto host = remaining(available, reserve + fixed);
+    const auto pinned = std::min({experts, host, remaining(shared, 1536 * MiB + fixed)});
+    if (pinned < std::min(experts, 2 * GiB)) return refuse("At least 2 GiB of RAM have to be free for experts.");
+
+    Qwen4ExpPlan p;
+    p.context = u.context;
+    add_gpu(b, gpu, u, 1024 * MiB);
+    p.gpu = gpu.hip_ordinal;
+    p.vram_reserve_bytes = b.gpu_reserve[0];
+    p.prefill_chunk = std::max(64u, std::min(u.max_batch ? u.max_batch : 4096u, 4096u) / 64 * 64);
+    // Keys and values in FP16 and the pooled index keys, for every fourth layer and the draft layer.
+    n.kv_per_token = Bytes(n.layers / 4 + (w.model.nextn && u.draft_path.empty() ? 1 : 0)) * (2 * 2 * 256 * 2 + 128);
+    n.dense -= embedding;
+    if (!u.draft_path.empty()) n.dense += u.draft_bytes + 64 * MiB; // The rest are its keys and values.
+    b.gpu_kv[0] = n.kv_per_token * u.context;
+    b.gpu_scratch[0] = n.fixed_scratch;
+    b.gpu_weights[0] = n.dense;
+    const auto required = n.dense + b.gpu_kv[0] + b.gpu_scratch[0], room = b.gpu_available[0];
+    out.shortfall = remaining(required + 1024 * MiB, room);
+    p.expert_cache_bytes = std::min(experts, remaining(room, required));
+    b.gpu_weights[0] += p.expert_cache_bytes;
+    p.host_pinned_bytes = p.host_arena_bytes = pinned;
+    // Otherwise each expert is in one place. Some GiB more spare the GPU from copying them there and back.
+    if (pinned < experts) p.host_arena_bytes = std::min({host, experts, pinned + remaining(experts + 5 * GiB, pinned + p.expert_cache_bytes)});
+    const auto absent = remaining(experts, p.expert_cache_bytes + p.host_arena_bytes);
+    b.host_reserve = reserve;
+    b.host_pinned = pinned + fixed;
+    b.host_weights = p.host_arena_bytes + fixed;
+    b.host_mapped = n.mapped;
+    out.gpu_weights = b.gpu_weights[0];
+    out.host_weights = b.host_weights + n.mapped;
+    out.runnable = !out.shortfall;
+    out.rationale.emplace_back(pinned == experts ? "One GPU runs every step. All experts stay in pinned RAM, and the ones in use also in VRAM."
+                                                 : "One GPU runs every step. The experts are spread over VRAM, pinned RAM and ordinary RAM, the most used ones in VRAM.");
+    if (absent) out.rationale.emplace_back("About " + std::to_string((absent + GiB / 2) / GiB) + " GiB of experts have no room in memory. Steps that need one read it from the model file.");
+    out.rationale.emplace_back("Prompts run in batches of up to " + std::to_string(p.prefill_chunk) + " tokens in borrowed expert slots.");
+    if (out.shortfall) out.rationale.emplace_back("The dense weights, the context and 1 GiB of experts exceed the VRAM of this GPU.");
+    out.backend = std::move(p);
+}
+
+double dense_split_ratio(const UserRequest& u, const CalibrationProfile* c,
+                         const GpuInfo& small, const GpuInfo& large) {
+    if (u.muse_ratio_small) return *u.muse_ratio_small;
+    for (const auto& split : u.verified_splits)
+        if (!u.model_hash.empty() && split.model_hash == u.model_hash &&
+            split.small_pci_bus == small.pci_bus && split.large_pci_bus == large.pci_bus &&
+            valid_split_ratio(split.ratio_small))
+            return split.ratio_small;
+    if (small.arch.starts_with("gfx1200") && large.arch.starts_with("gfx1201")) return 1.0 / 3.0;
+    const auto a = gemv(c, small), b = gemv(c, large);
+    return a > 0 && b > 0 ? std::clamp(a / (a + b), 0.2, 0.5) : 0.5;
+}
+
+void plan_muse(PlacementPlan& out, const WeightIndex& w, const UserRequest& u,
+               const CalibrationProfile* c, std::vector<const GpuInfo*> devices) {
+    MusePlan p;
+    p.max_ctx = u.context;
+    // Fused gate/up/SwiGLU prefill (~160 KiB/token scratch) lets single-GPU prefill run 512-token chunks.
+    const unsigned requested = std::min(u.max_batch ? u.max_batch : 512u, u.context);
+    p.max_batch = requested;
+    const unsigned n_layers = w.model.layers ? w.model.layers : 52u;
+    const unsigned n_global = n_layers / 4u;
+    const unsigned n_swa = n_layers - n_global;
+    // SWA rings hold the 2048-token window plus one prefill chunk (MuseConfig::kv_cap).
+    const auto kv_for = [&](unsigned batch) -> Bytes {
+        return (Bytes(n_swa) * std::min(u.context, 2048u + std::max(batch, 8u)) + Bytes(n_global) * u.context) *
+               (out.needs.kv_per_token / n_layers);
+    };
+    const auto scratch_for = [&](unsigned batch) -> Bytes {
+        return out.needs.fixed_scratch + out.needs.scratch_per_batch_token * batch;
+    };
+    if (devices.empty()) {
+        out.shortfall = w.bytes + kv_for(p.max_batch) + scratch_for(p.max_batch);
+        out.backend = p;
+        return;
+    }
+    if (devices.size() == 2) {
+        p.tp2 = true;
+        std::swap(devices[0], devices[1]); // The TP2 backend stores the secondary rank first.
+        p.dev_small = devices[0]->hip_ordinal;
+        p.dev_large = devices[1]->hip_ordinal;
+        p.ratio_small = dense_split_ratio(u, c, *devices[0], *devices[1]);
+        out.rationale.emplace_back("Muse-Glimmer TP2 shards Q/gate/wo, FFN, and vocab at 256-element Q4_K boundaries.");
+    } else {
+        p.tp2 = false;
+        p.dev_small = -1;
+        p.dev_large = devices[0]->hip_ordinal;
+        out.rationale.emplace_back("Muse-Glimmer single-GPU mode keeps all 52 Q4_K layers and the KV cache resident on one RDNA4 GPU.");
+    }
+    for (auto* gpu : devices) add_gpu(out.budget, *gpu, u, 0);
+    // token_embd.weight (~722 MiB Q4_K) stays in host RAM so single-16GB RX 9070 XT fits with ~700 MiB headroom.
+    const Bytes embd_bytes = std::min(w.bytes, Bytes(722) * MiB);
+    const Bytes gpu_model_bytes = remaining(w.bytes, embd_bytes);
+    if (p.tp2) {
+        p.vram_reserve_small = out.budget.gpu_reserve[0] + driver_margin;
+        p.vram_reserve_large = out.budget.gpu_reserve[1] + driver_margin;
+        const Bytes replicated = std::min(gpu_model_bytes, Bytes(160) * MiB);
+        const Bytes sharded = remaining(gpu_model_bytes, replicated);
+        const Bytes small_sh = static_cast<Bytes>(double(sharded) * p.ratio_small);
+        out.budget.gpu_weights[0] = replicated + small_sh;
+        out.budget.gpu_weights[1] = replicated + (sharded - small_sh);
+    } else {
+        p.vram_reserve_large = out.budget.gpu_reserve[0] + driver_margin;
+        p.vram_reserve_small = 0;
+        out.budget.gpu_weights[0] = gpu_model_bytes;
+    }
+    out.budget.host_weights = embd_bytes;
+    const auto price = [&] {
+        Bytes deficit = 0;
+        const Bytes kv = kv_for(p.max_batch);
+        for (std::size_t i = 0; i < devices.size(); ++i) {
+            out.budget.gpu_kv[i] = kv;
+            out.budget.gpu_scratch[i] = scratch_for(p.max_batch);
+            deficit += remaining(out.budget.gpu_weights[i] + kv + out.budget.gpu_scratch[i],
+                                 out.budget.gpu_available[i]);
+        }
+        return deficit;
+    };
+    out.shortfall = price();
+    for (unsigned batch : {256u, 128u, 64u}) {
+        if (!out.shortfall || batch >= p.max_batch) continue;
+        p.max_batch = batch;
+        out.shortfall = price();
+    }
+    if (out.shortfall && devices.size() == 1)
+        out.rationale.emplace_back("Muse-Glimmer 30B Q4_K exceeds one GPU's net VRAM budget by " +
+            std::to_string((out.shortfall + MiB - 1) / MiB) +
+            " MiB (display-shared GPU or large context). Use a headless 16GB GPU or dual-GPU TP2.");
+    else if (out.shortfall)
+        out.rationale.emplace_back("Muse-Glimmer TP2 exceeds a rank's net VRAM budget; reduce context or free VRAM.");
+    out.gpu_weights = w.bytes;
+    out.runnable = !out.shortfall;
+    out.backend = std::move(p);
+}
+
+// Standard dense decoders (llama / qwen2 / qwen3 / mistral). Single GPU keeps everything resident and moves
+// token_embd to host RAM (one staged row per token) only when weights + KV + scratch do not fit; TP2 always
+// stages token_embd from host and shards Q/KV heads, FFN columns and vocab rows by the small GPU's share.
+void plan_generic_dense(PlacementPlan& out, const WeightIndex& w, const UserRequest& u,
+                        const CalibrationProfile* c, std::vector<const GpuInfo*> devices) {
+    GenericDensePlan p;
+    p.max_ctx = u.context;
+    p.max_batch = std::min(u.max_batch ? u.max_batch : 512u, u.context);
+    runtime::DenseDecoderDesc d;
+    try {
+        d = dense_desc(w);
+    } catch (const std::exception& e) {
+        out.rationale.emplace_back(e.what());
+        out.shortfall = w.bytes;
+        out.backend = p;
+        return;
+    }
+    if (devices.empty()) {
+        out.shortfall = w.bytes + d.kv_bytes_per_token(d.n_head_kv) * u.context;
+        out.backend = p;
+        return;
+    }
+    std::optional<runtime::DenseTPPlan> tp;
+    if (devices.size() == 2) {
+        std::swap(devices[0], devices[1]); // The TP2 backend stores the secondary rank first.
+        p.ratio_small = dense_split_ratio(u, c, *devices[0], *devices[1]);
+        tp = runtime::DenseTPPlan::tp2(d, p.ratio_small);
+        if (!tp) {
+            out.rationale.emplace_back("Generic dense TP2 needs aligned head/FFN/vocab shards; using the primary GPU only.");
+            devices.erase(devices.begin());
+            p.ratio_small = 1.0;
+        }
+    }
+    p.tp2 = tp.has_value();
+    p.dev_large = devices.back()->hip_ordinal;
+    p.dev_small = p.tp2 ? devices.front()->hip_ordinal : -1;
+    for (auto* gpu : devices) add_gpu(out.budget, *gpu, u, 0);
+    auto& b = out.budget;
+    const auto tpp = tp.value_or(runtime::DenseTPPlan::single(d));
+    // Single + tied: token lookup reads the resident output matrix, so token_embd costs nothing extra.
+    const bool shared_embd = !p.tp2 && d.tied_output;
+    const auto price = [&](unsigned batch, bool host_embd) {
+        Bytes deficit = 0;
+        for (std::size_t i = 0; i < devices.size(); ++i) {
+            const auto& sh = tpp.rank[i];
+            b.gpu_weights[i] = runtime::dense_rank_weight_bytes(d, sh, !host_embd && !shared_embd);
+            b.gpu_kv[i] = d.kv_bytes_per_token(sh.kv_head_count) * u.context;
+            b.gpu_scratch[i] = runtime::dense_fixed_scratch(d, sh) + runtime::dense_scratch_per_token(d, sh) * batch;
+            deficit += remaining(b.gpu_weights[i] + b.gpu_kv[i] + b.gpu_scratch[i], b.gpu_available[i]);
+        }
+        return deficit;
+    };
+    const unsigned requested = p.max_batch;
+    std::vector<std::pair<unsigned, bool>> tries; // (batch, host_embd), most preferred first
+    for (unsigned batch : {requested, 256u, 128u, 64u}) {
+        if (batch > requested || (!tries.empty() && batch == tries.back().first)) continue;
+        if (!p.tp2 && !shared_embd) tries.emplace_back(batch, false);
+        tries.emplace_back(batch, !shared_embd);
+    }
+    for (auto [batch, host] : tries) {
+        p.max_batch = batch;
+        p.host_embd = host;
+        out.shortfall = price(batch, host);
+        if (!out.shortfall) break;
+    }
+    if (p.tp2) {
+        p.vram_reserve_small = b.gpu_reserve[0] + driver_margin;
+        p.vram_reserve_large = b.gpu_reserve[1] + driver_margin;
+        out.rationale.emplace_back(std::string("Generic dense TP2 shards ") + (tpp.kv_split ? "Q/KV heads" : "Q heads (replicated KV)") +
+                                   ", FFN columns and vocab rows by the small GPU's bandwidth share.");
+    } else {
+        p.vram_reserve_large = b.gpu_reserve[0] + driver_margin;
+        out.rationale.emplace_back("Generic dense single-GPU mode keeps every layer and the FP16 KV cache resident.");
+    }
+    if (p.host_embd)
+        out.rationale.emplace_back("token_embd.weight stays in host RAM (one row staged per token) to fit VRAM.");
+    if (out.shortfall)
+        out.rationale.emplace_back("Generic dense weights + KV + scratch exceed VRAM by " +
+                                   std::to_string((out.shortfall + MiB - 1) / MiB) + " MiB; reduce context or add a GPU.");
+    b.host_weights = p.host_embd ? d.embd_bytes : 0;
+    out.gpu_weights = std::accumulate(b.gpu_weights.begin(), b.gpu_weights.end(), Bytes{});
+    out.host_weights = b.host_weights;
+    out.runnable = !out.shortfall;
+    out.backend = std::move(p);
+}
+
+void plan_nemochonk(PlacementPlan& out, const WeightIndex&, const HardwareProfile&,
+                    const UserRequest& u, const std::vector<const GpuInfo*>& devices) {
+    auto& n = out.needs;
+    auto& b = out.budget;
+    NemoChonkPlan p;
+    p.max_ctx = u.context;
+    const unsigned requested = std::min(u.max_batch ? u.max_batch : 1024u, u.context);
+    p.max_batch = requested;
+    const Bytes kv = n.kv_per_token * u.context;
+    const auto scratch_for = [&](unsigned batch) -> Bytes {
+        return n.fixed_scratch + n.scratch_per_batch_token * batch +
+               Bytes(std::min(batch, 256u)) * u.context * sizeof(float);
+    };
+    Bytes scratch = scratch_for(p.max_batch);
+    const auto* exact_env = std::getenv("MOFU_NEMO_EXACT");
+    const auto* dense_env = std::getenv("MOFU_NEMO_DENSE");
+    const bool exact = exact_env && *exact_env && std::atoi(exact_env) != 0;
+    const bool bf16_dense = exact || (dense_env && std::string_view(dense_env) == "bf16");
+    // Default Q8 split-plane dense packing compresses BF16 projections (~55% of BF16 n.dense),
+    // freeing ~3.5 GiB on primary GPU for additional hot MXFP4 expert slots.
+    const Bytes dense_vram = bf16_dense ? n.dense : (n.dense * 56 / 100);
+    Bytes min_required = dense_vram + kv + scratch;
+    if (devices.empty()) {
+        out.shortfall = min_required;
+        out.backend = p;
+        return;
+    }
+    add_gpu(b, *devices[0], u, 256 * MiB);
+    p.vram_reserve_primary = b.gpu_reserve[0] + driver_margin;
+    if (devices.size() == 2) {
+        add_gpu(b, *devices[1], u, 3072 * MiB);
+        p.vram_reserve_secondary = b.gpu_reserve[1] + driver_margin;
+    }
+    p.gpu_ids = b.gpu_ids;
+
+    // Step prefill batch down automatically if primary VRAM is tight at long context.
+    for (unsigned cand : {512u, 256u}) {
+        if (min_required <= b.gpu_available[0] || cand >= p.max_batch) continue;
+        p.max_batch = cand;
+        scratch = scratch_for(p.max_batch);
+        min_required = dense_vram + kv + scratch;
+    }
+
+    b.gpu_kv[0] = kv;
+    b.gpu_scratch[0] = scratch;
+    b.gpu_weights[0] = dense_vram;
+    out.shortfall = remaining(min_required, b.gpu_available[0]);
+    Bytes cold = n.experts;
+    if (!out.shortfall) {
+        const Bytes free0 = b.gpu_available[0] - min_required;
+        p.expert_cache_primary = n.per_expert ? (std::min(cold, free0) / n.per_expert * n.per_expert) : 0;
+        b.gpu_weights[0] += p.expert_cache_primary;
+        cold -= p.expert_cache_primary;
+
+        if (devices.size() == 2) {
+            b.gpu_scratch[1] = std::min(b.gpu_available[1], 128 * MiB);
+            const Bytes free1 = remaining(b.gpu_available[1], b.gpu_scratch[1]);
+            p.expert_cache_secondary = n.per_expert ? (std::min(cold, free1) / n.per_expert * n.per_expert) : 0;
+            b.gpu_weights[1] = p.expert_cache_secondary;
+            cold -= p.expert_cache_secondary;
+        }
+    }
+    b.host_mapped = n.mapped;
+    out.gpu_weights = std::accumulate(b.gpu_weights.begin(), b.gpu_weights.end(), Bytes{});
+    out.host_weights = cold + (n.mapped > n.experts ? n.mapped - n.experts : 0);
+    out.runnable = !out.shortfall;
+    out.rationale.emplace_back("NemoChonk keeps token_embd + cold MXFP4 experts mmap'd on host and fills spare GPU VRAM with hot MXFP4 experts.");
+    if (devices.size() == 2)
+        out.rationale.emplace_back("Dual-GPU mode adds a secondary VRAM MXFP4 expert tier overlapped with primary GPU SSM/Attention.");
+    if (out.shortfall)
+        out.rationale.emplace_back("NemoChonk dense BF16 weights (~11.1 GiB), KV and scratch exceed primary GPU VRAM.");
+    out.backend = std::move(p);
+}
+
+// Explicit TP2 split knobs mean the user asked for a two-GPU layout; automatic fallback must not drop it.
+bool forces_split(std::string_view family, const UserRequest& u) {
+    if (family == "muse-glimmer-30b" || family == "generic-dense") return u.muse_ratio_small.has_value();
+    if (family == "gemma4-31b")
+        return u.fitq || u.gemma_ff0_blocks != -1 || u.gemma_vocab0 != -1 ||
+               u.gemma_swa_kv0 != -1 || u.gemma_glb_kv0 != -1;
+    return false;
+}
+
+// One placement attempt on a fixed device list. `proto` carries the family, needs and CPU plan.
+PlacementPlan plan_for_devices(const PlacementPlan& proto, const HardwareProfile& h, const CalibrationProfile* c,
+                               const WeightIndex& w, const UserRequest& u,
+                               const std::vector<const GpuInfo*>& devices) {
+    PlacementPlan out;
+    out.family = proto.family;
+    out.needs = proto.needs;
+    out.cpu = proto.cpu;
+    out.rationale = proto.rationale;
+    if (devices.empty()) out.rationale.emplace_back("No visible RDNA4 gfx1200/gfx1201 GPU.");
+    else {
+        out.rationale.emplace_back("GPU budgets use the lesser of HIP free VRAM and WDDM budget minus usage, "
+                                   "less 256 MiB driver headroom and the per-GPU reserves.");
+        const auto forced = display_reserve_override();
+        for (const auto* g : devices) {
+            if (!g->drives_display) continue;
+            const auto gpu_id = "Display GPU " + std::to_string(g->hip_ordinal);
+            const auto reserve = std::to_string(display_reserve(*g, u) / MiB) + " MiB";
+            if (forced)
+                out.rationale.emplace_back(gpu_id + ": MOFU_DISPLAY_RESERVE_MIB reserves " + reserve + ".");
+            else if (display_budget_live(*g))
+                out.rationale.emplace_back(gpu_id + ": live DXGI WDDM budget/usage already cover the desktop; reserving " +
+                                           reserve + " compositing headroom (1 GiB floor, or DWM + 512 MiB).");
+            else
+                out.rationale.emplace_back(gpu_id + ": DXGI WDDM budget unavailable; applying the 3 GiB display "
+                                           "reserve floor (" + reserve + ").");
+        }
+    }
+    if (out.family.starts_with("gemma4-")) plan_gemma(out, w, u, c, h, devices);
+    else if (out.family.starts_with("deepseek")) plan_deepseek(out, w, h, u, devices);
+    else if (out.family == "muse-glimmer-30b") plan_muse(out, w, u, c, devices);
+    else if (out.family == "nemochonk-nano-95b") plan_nemochonk(out, w, h, u, devices);
+    else if (out.family == "generic-dense") plan_generic_dense(out, w, u, c, devices);
+    else plan_qwen4exp(out, w, h, u, devices);
+    return out;
+}
+}
+
+std::vector<int> recommended_gpu_order(const HardwareProfile& h, const CalibrationProfile* c) {
+    std::vector<int> order;
+    for (const auto* gpu : rank_gpus(h, c)) order.push_back(gpu->hip_ordinal);
+    return order;
+}
+
+PlacementPlan make_plan(const HardwareProfile& h, const CalibrationProfile* c, const WeightIndex& w,
+                        const UserRequest& u) {
+    if (u.muse_ratio_small && !valid_split_ratio(*u.muse_ratio_small))
+        throw std::invalid_argument("dense split ratio must be in [0.20, 0.50]");
+    if (!u.context || u.context > 262144 || u.max_batch > 4096 ||
+        (u.threads && (!*u.threads || *u.threads > 128)) || u.prompt_tokens > u.context || u.draft_topk < 1 ||
+        u.draft_topk > 64 || (u.primary && *u.primary < 0) || (u.secondary && *u.secondary < -1) ||
+        (u.primary && u.secondary && *u.primary == *u.secondary))
+        throw std::invalid_argument("invalid planner context, device selection or draft top-k");
+    PlacementPlan out;
+    out.family = detail::gemma_a4b(w.model) ? "gemma4-26b-a4b" : identify(w.model);
+    if (out.family == "gemma4-31b" || out.family == "gemma4-26b-a4b") out.needs = needs_gemma(w);
+    else if (out.family == "deepseek-v4.1-flash") out.needs = needs_deepseek(w);
+    else if (qwen4exp_family(out.family)) out.needs = needs_qwen4exp(w);
+    else if (out.family == "muse-glimmer-30b") out.needs = needs_muse(w);
+    else if (out.family == "nemochonk-nano-95b") out.needs = needs_nemochonk(w);
+    else if (out.family == "generic-dense") out.needs = needs_generic_dense(w);
+    else {
+        out.rationale.emplace_back("The model shape does not have an RDNA4 planner.");
+        return out;
+    }
+    out.cpu = choose_cpu(h, c, out.needs, u, qwen4exp_family(out.family), out.family == "nemochonk-nano-95b");
+    const auto devices = select_gpus(h, c, u);
+    auto first = plan_for_devices(out, h, c, w, u, devices);
+    // Automatic selection only: an explicit --primary / --secondary, or a forced TP2 split, is never replaced.
+    if (first.runnable || u.primary || u.secondary || devices.empty() || forces_split(out.family, u))
+        return first;
+    // A single GPU the first attempt already priced on its own is not retried.
+    const int tried = first.budget.gpu_ids.size() == 1 ? first.budget.gpu_ids.front() : -1;
+    std::optional<PlacementPlan> best;
+    const GpuInfo* best_gpu = nullptr;
+    const auto resident = [](const PlacementPlan& p) {
+        return std::accumulate(p.budget.gpu_weights.begin(), p.budget.gpu_weights.end(), Bytes{});
+    };
+    // rank_gpus() orders by measured GEMV bandwidth, then gfx1201 over gfx1200, then net budget. The first
+    // runnable GPU wins; a later GPU of the same speed class wins only with more VRAM-resident weights.
+    for (const auto* gpu : rank_gpus(h, c)) {
+        if (gpu->hip_ordinal == tried) continue;
+        if (best_gpu && (gpu->arch.substr(0, 7) != best_gpu->arch.substr(0, 7) || gemv(c, *gpu) != gemv(c, *best_gpu)))
+            continue;
+        auto single = plan_for_devices(out, h, c, w, u, {gpu});
+        if (!single.runnable || (best && resident(single) <= resident(*best))) continue;
+        best = std::move(single);
+        best_gpu = gpu;
+    }
+    if (!best) return first;
+    best->rationale.insert(best->rationale.begin(),
+        "Automatic placement fell back to single GPU " + std::to_string(best_gpu->hip_ordinal) +
+        " because the initial selection did not fit" +
+        (first.shortfall ? " (short by " + std::to_string((first.shortfall + MiB - 1) / MiB) + " MiB)." : std::string(".")));
+    return std::move(*best);
+}
+} // namespace rdna4

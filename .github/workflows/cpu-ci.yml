@@ -1,0 +1,51 @@
+name: Windows CPU CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  cpu-ci:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.x'
+
+      - name: Check relative Markdown links
+        shell: python
+        run: |
+          from pathlib import Path
+          import re
+          from urllib.parse import unquote, urlsplit
+
+          documents = ('README.md', 'README.ko.md', 'PORTS.md', 'THIRD_PARTY_NOTICES.md')
+          destination = r'<([^>\n]+)>|((?:\([^()\s]*\)|[^()\s<>])+)'
+          links = re.compile(rf'(?:\]\(\s*|^ {{0,3}}\[[^\]\n]+\]:[ \t]*)(?:{destination})', re.MULTILINE)
+          fences = re.compile(r'^ {0,3}(`{3,}|~{3,})[^\n]*\n.*?^ {0,3}\1[ \t]*$', re.MULTILINE | re.DOTALL)
+          missing = []
+          for name in documents:
+              document = Path(name)
+              markdown = fences.sub('', document.read_text(encoding='utf-8-sig'))
+              for match in links.finditer(markdown):
+                  target = match[1] or match[2]
+                  url = urlsplit(target)
+                  if url.scheme or url.netloc or not url.path or url.path.startswith('/'):
+                      continue
+                  if not (document.parent / unquote(url.path)).exists():
+                      missing.append(f'{name}: {target}')
+          if missing:
+              raise SystemExit('Missing relative Markdown link targets:\n' + '\n'.join(missing))
+
+      - name: Configure, build and test CPU targets
+        shell: cmd
+        run: |
+          for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "vs_install=%%i"
+          if not defined vs_install exit /b 1
+          call "%vs_install%\Common7\Tools\VsDevCmd.bat" -arch=x64 && ^
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release && ^
+          cmake --build build --parallel 4 && ^
+          ctest --test-dir build --output-on-failure

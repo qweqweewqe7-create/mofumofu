@@ -1,0 +1,212 @@
+{
+  "date": "2026-12-20",
+  "hardware": "RX 9070 XT 16GB (gfx1201, headless) + RX 9060 XT 16GB (gfx1200, display), EPYC 4585PX 16C/32T, 192 GiB RAM, Windows 11",
+  "reference_llama_cpp": {
+    "build": "llama-upstream 4066b9d ROCm",
+    "gemma4_26b_a4b_s9070": {
+      "pp512_tok_s": 5774.81,
+      "tg64_tok_s": 137.98
+    },
+    "muse_glimmer_30b_dual": {
+      "pp512_tok_s": 1057.14,
+      "tg64_tok_s": 25.12
+    }
+  },
+  "runs": {
+    "gemma4_26b_a4b_s9070_pp512_tg64": {
+      "mode": "single-gpu",
+      "load_s": 2.768,
+      "prompt_tokens": 512,
+      "prefill_ms": 75.3377,
+      "prefill_tok_s": 6796.066,
+      "decode": {
+        "n": 60,
+        "mean_ms": 5.5287,
+        "min_ms": 5.4441,
+        "p50_ms": 5.5298,
+        "p95_ms": 5.5945,
+        "max_ms": 5.6066,
+        "tok_s": 180.874
+      },
+      "greedy_consistent": true,
+      "devices": [
+        {
+          "role": "primary",
+          "id": 1,
+          "name": "AMD Radeon RX 9070 XT",
+          "arch": "gfx1201",
+          "free_mib": 16152,
+          "total_mib": 16304,
+          "loaded_free_mib": 1841,
+          "end_free_mib": 1779
+        }
+      ]
+    },
+    "gemma4_26b_a4b_s9060_hybrid_tg": {
+      "mode": "single-gpu-hybrid",
+      "gpu": "RX 9060 XT 16GB (display-shared)",
+      "resident_experts": "3135/3840",
+      "cpu_isa": "avx512",
+      "decode_tok_s": 51.32,
+      "p50_ms": 19.62,
+      "parity_vs_9070_and_llama": "16/16 exact greedy match"
+    },
+    "muse_glimmer_30b_s9070_pp512_tg64": {
+      "mode": "single-gpu",
+      "load_s": 3.617,
+      "prompt_tokens": 512,
+      "prefill_ms": 385.3317,
+      "prefill_tok_s": 1328.725,
+      "decode": {
+        "n": 60,
+        "mean_ms": 28.4201,
+        "min_ms": 28.2862,
+        "p50_ms": 28.4153,
+        "p95_ms": 28.5137,
+        "max_ms": 28.6972,
+        "tok_s": 35.186
+      },
+      "greedy_consistent": true,
+      "devices": [
+        {
+          "role": "primary",
+          "id": 1,
+          "name": "AMD Radeon RX 9070 XT",
+          "arch": "gfx1201",
+          "free_mib": 16152,
+          "total_mib": 16304,
+          "loaded_free_mib": 1702,
+          "end_free_mib": 1702
+        }
+      ]
+    },
+    "muse_glimmer_30b_dual_tp2_pp512_tg64": {
+      "mode": "dual-gpu",
+      "load_s": 6.719,
+      "prompt_tokens": 512,
+      "prefill_ms": 352.2341,
+      "prefill_tok_s": 1453.579,
+      "decode": {
+        "n": 60,
+        "mean_ms": 23.1406,
+        "min_ms": 22.8166,
+        "p50_ms": 22.9991,
+        "p95_ms": 25.1239,
+        "max_ms": 25.2526,
+        "tok_s": 43.214
+      },
+      "greedy_consistent": true,
+      "devices": [
+        {
+          "role": "primary",
+          "id": 1,
+          "name": "AMD Radeon RX 9070 XT",
+          "arch": "gfx1201",
+          "free_mib": 16152,
+          "total_mib": 16304,
+          "loaded_free_mib": 6163,
+          "end_free_mib": 6163
+        },
+        {
+          "role": "secondary",
+          "id": 0,
+          "name": "AMD Radeon RX 9060 XT",
+          "arch": "gfx1200",
+          "free_mib": 16158,
+          "total_mib": 16304,
+          "loaded_free_mib": 11328,
+          "end_free_mib": 11328
+        }
+      ]
+    },
+    "nemochonk_95b_s9070_warm_tg": {
+      "mode": "single-gpu",
+      "load_s": 5.486,
+      "prompt_tokens": 6,
+      "prefill_ms": 122.3045,
+      "prefill_tok_s": 49.058,
+      "decode": {
+        "n": 27,
+        "mean_ms": 32.5754,
+        "min_ms": 31.6051,
+        "p50_ms": 32.558,
+        "p95_ms": 33.5333,
+        "max_ms": 34.0285,
+        "tok_s": 30.698
+      },
+      "greedy_consistent": true,
+      "devices": [
+        {
+          "role": "primary",
+          "id": 1,
+          "name": "AMD Radeon RX 9070 XT",
+          "arch": "gfx1201",
+          "free_mib": 16152,
+          "total_mib": 16304,
+          "loaded_free_mib": 1507,
+          "end_free_mib": 1507
+        }
+      ]
+    },
+    "nemochonk_95b_dual_warm_tg": {
+      "mode": "dual-gpu",
+      "load_s": 12.055,
+      "prompt_tokens": 6,
+      "prefill_ms": 118.13,
+      "prefill_tok_s": 50.792,
+      "decode": {
+        "n": 27,
+        "mean_ms": 35.3783,
+        "min_ms": 33.7263,
+        "p50_ms": 35.2786,
+        "p95_ms": 36.7107,
+        "max_ms": 37.0728,
+        "tok_s": 28.266
+      },
+      "greedy_consistent": true,
+      "devices": [
+        {
+          "role": "primary",
+          "id": 1,
+          "name": "AMD Radeon RX 9070 XT",
+          "arch": "gfx1201",
+          "free_mib": 16152,
+          "total_mib": 16304,
+          "loaded_free_mib": 1507,
+          "end_free_mib": 1507
+        },
+        {
+          "role": "secondary",
+          "id": 0,
+          "name": "AMD Radeon RX 9060 XT",
+          "arch": "gfx1200",
+          "free_mib": 16158,
+          "total_mib": 16304,
+          "loaded_free_mib": 4317,
+          "end_free_mib": 4317
+        }
+      ]
+    },
+    "nemochonk_95b_s9070_pp512": {
+      "mode": "single-gpu",
+      "load_s": 5.497,
+      "prompt_tokens": 512,
+      "prefill_ms": 4219.7018,
+      "prefill_tok_s": 121.336,
+      "decode": null,
+      "greedy_consistent": true,
+      "devices": [
+        {
+          "role": "primary",
+          "id": 1,
+          "name": "AMD Radeon RX 9070 XT",
+          "arch": "gfx1201",
+          "free_mib": 16152,
+          "total_mib": 16304,
+          "loaded_free_mib": 1507,
+          "end_free_mib": 1507
+        }
+      ]
+    }
+  }
+}

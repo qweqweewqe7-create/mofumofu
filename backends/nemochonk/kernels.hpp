@@ -1,0 +1,375 @@
+#pragma once
+
+#include "config.hpp"
+#include "zero_prune.hpp"
+#include "../muse_glimmer/kv_q8.hpp"
+#include <hip/hip_runtime.h>
+#include <cstdint>
+
+namespace nc {
+
+struct ExpertRoute { int slot, token; float weight; };
+inline constexpr int kDecodeExpertRoutes = 10;
+struct ExpertBucketTile { int32_t slot, offset, count, pad; };
+struct DecodeStepArgs { int32_t pos, ready_base; };
+
+void launch_unpack_mxfp4_split_plane(
+    hipStream_t stream,
+    const uint8_t * src_raw,
+    uint8_t * dst_split,
+    int32_t n_experts,
+    size_t pair_bytes,
+    size_t up_bytes,
+    size_t n_blk);
+
+void launch_mxfp4_bucket_local(
+    hipStream_t stream,
+    const uint8_t * base, size_t stride, size_t up_bytes,
+    const ExpertBucketTile * tiles, int32_t n_tiles,
+    const int32_t * tok_ids, const float * wts,
+    const float * x, float * h, float * y_accum,
+    int32_t latent, int32_t ff, float clamp, const ExpertSlotDesc* slots = nullptr);
+
+void launch_mxfp4_bucket_peer(
+    hipStream_t stream,
+    const uint8_t * base, size_t stride, size_t up_bytes,
+    const ExpertBucketTile * tiles, int32_t n_tiles,
+    const int32_t * tok_ids, const float * wts,
+    const float * x, float * h, float * partial,
+    int32_t latent, int32_t ff, float clamp, const ExpertSlotDesc* slots = nullptr);
+
+void launch_bucket16(
+    hipStream_t stream,
+    const uint8_t* base, size_t stride, size_t up_bytes,
+    const ExpertBucketTile* tiles, int32_t n_tiles,
+    const int32_t* tok_ids, const float* wts,
+    const float* x, float* h, float* partial,
+    int32_t latent, int32_t ff, float clamp, bool use_fp16 = false,
+    const ExpertSlotDesc* slots = nullptr);
+
+void launch_bucket_reduce(hipStream_t stream, const float* partial, const int32_t* offsets,
+                          const int32_t* indices, float* sum, int M, int L,
+                          int first = 0, int count = 0x7fffffff);
+
+void launch_mxfp4_expert_batched(hipStream_t stream, const uint8_t* slot, size_t up_bytes,
+                                 const ExpertRoute* routes, int count, const float* x,
+                                 float* h, float* y, int latent, int ff, float clamp);
+void launch_mxfp4_local_grouped(hipStream_t stream, const uint8_t* base, size_t stride, size_t up_bytes,
+                                const ExpertRoute* routes, int count, const float* x, float* h,
+                                float* y_accum, int latent, int ff, float clamp, const ExpertSlotDesc* slots = nullptr);
+void launch_mxfp4_peer_grouped(hipStream_t stream, const uint8_t* base, size_t stride, size_t up_bytes,
+                                const ExpertRoute* routes, int count, const float* x, float* h,
+                                unsigned* counters, float* partial, int latent, int ff, float clamp,
+                                const ExpertSlotDesc* slots = nullptr);
+void launch_mxfp4_decode_grouped(hipStream_t stream, const uint8_t* base, size_t stride, size_t up_bytes,
+                                 const ExpertRoute* host_routes, int count, const float* x, float* h,
+                                 float* partial, int latent, int ff, float clamp, const ExpertSlotDesc* slots = nullptr);
+// Q8_32-parity variant used by multi-token prefill: x_q8 is [tokens, latent/32] nc::Q8Block32 (40 B each),
+// h_q8 is scratch for [count, ff/32] Q8Block32, partial is [count, latent] (weighted, unreduced).
+void launch_mxfp4_peer_grouped_q8(hipStream_t stream, const uint8_t* base, size_t stride, size_t up_bytes,
+                                  const ExpertRoute* routes, int count, const void* x_q8, void* h_q8,
+                                  float* partial, int latent, int ff, float clamp, const ExpertSlotDesc* slots = nullptr);
+
+
+// ---- BF16 / F32 Linear Projections (Decode GEMV + RDNA4 WMMA BF16 Prefill GEMM) ----
+void launch_bf16_linear(
+    hipStream_t stream,
+    const uint16_t * W,   // BF16 [N, K] row-major
+    const float * X,      // FP32 [M, K]
+    float * Y,            // FP32 [M, N] (or accumulated if add_to_y)
+    int32_t M, int32_t N, int32_t K,
+    bool add_to_y = false);
+
+// Fused multi-matrix BF16 GEMV for M=1 decode (up to 6 projections sharing one X vector -> 1 launch!)
+enum class DenseKind : uint32_t { BF16, Q8 };
+
+struct alignas(16) DenseView {
+    const void* data = nullptr;
+    const void* scale = nullptr;
+    int32_t N = 0, K = 0;
+    DenseKind kind = DenseKind::BF16;
+    uint32_t reserved = 0;
+};
+
+struct alignas(16) Proj {
+    DenseView w;
+    float* y;
+    uint32_t end4, pad;
+};
+
+struct Multi {
+    Proj p[6];
+    int32_t count, K;
+    uint32_t pad[2];
+};
+static_assert(sizeof(DenseView) == 32 && sizeof(Proj) == 48 && sizeof(Multi) == 304);
+
+void launch_pack_dense(hipStream_t, const uint16_t* src, DenseView dst,
+                       int first_row, int rows, uint32_t* error);
+void launch_dense(hipStream_t, DenseView, const float*, float*, int M, bool add = false);
+void launch_dense_multi(hipStream_t, Multi, const float*, int M);
+void launch_dense_q8_up_act(hipStream_t, DenseView, const float*, float*, int M, float clamp);
+
+struct Bf16ProjDesc {
+    const uint16_t * W;
+    float * Y;
+    int32_t N;
+};
+void launch_bf16_linear_multi(
+    hipStream_t stream,
+    const Bf16ProjDesc * descs, int32_t n_descs,
+    const float * X, int32_t K);
+
+// Zero-stall mapped host flag signal (replaces WDDM-draining hipStreamSynchronize!)
+void launch_signal_flag(hipStream_t stream, volatile int32_t * d_flag, int32_t seq);
+
+// Single-block compute-queue handoff for M=1 decode: writes ids, wts, and latent_in directly
+// to coherent mapped host memory and publishes the ready sequence with a system fence (ZERO SDMA!).
+void launch_publish_handoff_and_signal(
+    hipStream_t stream,
+    const int32_t * src_ids,
+    const float * src_wts,
+    const float * src_lat,
+    int32_t * dst_ids,
+    float * dst_wts,
+    float * dst_lat,
+    volatile int32_t * d_flag,
+    int32_t seq,
+    int32_t K,
+    int32_t L, const DecodeStepArgs* step = nullptr);
+
+void launch_f32_linear(
+    hipStream_t stream,
+    const float * W,      // F32 [N, K]
+    const float * X,      // F32 [M, K]
+    float * Y,            // F32 [M, N]
+    int32_t M, int32_t N, int32_t K);
+
+// ---- Hyper-Connections (3 streams: layout [M, 3, dim]) ----
+void launch_hc_init_streams(
+    hipStream_t stream,
+    const float * embd,   // [M, dim]
+    float * streams,      // [M, 3, dim]
+    int32_t M, int32_t dim, DecodeStepArgs* step = nullptr, DecodeStepArgs args = {});
+
+// sum[t, d] = sum_{s=0..2} w[s] * streams[t, s, d]; out = RMSNorm(sum, rms_eps) * norm_w
+void launch_hc_read_rmsnorm(
+    hipStream_t stream,
+    const float * streams,  // [M, 3, dim]
+    const float * read_w,   // [3]
+    const float * norm_w,   // [dim]
+    float * out,            // [M, dim]
+    int32_t M, int32_t dim, float rms_eps);
+
+// streams_new[t, dst_s, d] = sum_{src_s=0..2} mix[dst_s*3 + src_s] * streams[t, src_s, d] + write_w[dst_s] * update[t, d]
+void launch_hc_write_mix(
+    hipStream_t stream,
+    float * streams,        // [M, 3, dim] in-place
+    const float * mix_w,    // [3, 3]
+    const float * write_w,  // [3]
+    const float * update,   // [M, dim]
+    int32_t M, int32_t dim);
+
+// ---- Elementwise / Norms / Activations ----
+void launch_rmsnorm_f32(
+    hipStream_t stream,
+    const float * x, const float * w, float * out,
+    int32_t M, int32_t dim, float eps);
+
+void launch_layernorm_f32(
+    hipStream_t stream,
+    const float * x, const float * w, const float * b, float * out,
+    int32_t M, int32_t dim, float eps);
+
+void launch_relu_clamp_sqr_inplace(
+    hipStream_t stream,
+    float * x, int32_t count, float limit);
+
+void launch_vec_add_f32(
+    hipStream_t stream,
+    const float * a, const float * b, float * out, int32_t count);
+
+// Compute-queue zero fill (avoids WDDM SDMA engine switch of hipMemsetAsync on M=1 decode!)
+void launch_zero_f32(hipStream_t stream, float * dst, int32_t count);
+
+// Deterministic M=1 local expert reduction + RMSNorm:
+// out[d] = RMSNorm(host_sum[d] + sum_{j=0}^{n_local-1} local_parts[j * dim + d], norm_w, eps)
+void launch_reduce_local_rmsnorm_f32(
+    hipStream_t stream,
+    const float * host_sum,
+    const float * local_parts,
+    int32_t n_local,
+    const float * norm_w,
+    float * out,
+    int32_t dim,
+    float eps);
+
+// Interleaved output [M, 2*dim] for NextN embedding and hidden inputs.
+void launch_rmsnorm_pair_f32(hipStream_t stream, const float * x, const float * w,
+                             const float * x2, const float * w2, float * out, int32_t M, int32_t dim, float eps);
+
+// ---- GDP / SSM Kernels (r=3 Householder, h=24, d=128, v=64, k=4) ----
+// When supplied, first_state receives the state after token 0 for speculative verification.
+// Depthwise 4-tap conv1d + SiLU over concatenated Q(3072), K(9216), V(4608) -> mixed[M, 16896], updates conv_state[3, 16896]
+void launch_ssm_conv1d_silu(
+    hipStream_t stream,
+    const float * q_in,       // [M, 3072]
+    const float * k_in,       // [M, 9216]
+    const float * v_in,       // [M, 4608]
+    const float * conv_w,     // [16896, 4] (ggml {4, 16896})
+    float * conv_state,       // [3, 16896] in/out
+    float * q_out,            // [M, 24, 128] (L2 normalized)
+    float * k_out,            // [M, 3, 24, 128] (L2 normalized)
+    float * v_out,            // [M, 3, 24, 64]
+    int32_t M, float * first_state = nullptr);
+
+// Compute g = clamp(softplus(alpha + dt_b) * ssm_a, decay_min, 0) and beta = sigmoid(beta_raw)
+void launch_gdp_alpha_beta(
+    hipStream_t stream,
+    const float * alpha_raw,  // [M, 24]
+    const float * dt_bias,    // [24]
+    const float * ssm_a,      // [24]
+    float * g_out,            // [M, 24]
+    const float * beta_raw,   // [M, 72]
+    float * beta_out,         // [M, 72]
+    int32_t M, float decay_min);
+
+// 100% VGPR-resident rectangular GDP recurrence: state S[24, 64, 128] (2x smaller & faster than square 128x128!)
+void launch_gdp_recurrence(
+    hipStream_t stream,
+    const float * q,          // [M, 24, 128]
+    const float * k,          // [M, 3, 24, 128]
+    const float * v,          // [M, 3, 24, 64]
+    const float * g,          // [M, 24]
+    const float * beta,       // [M, 3, 24]
+    float * state,            // [24, 64, 128] in/out
+    float * out,              // [M, 1536]
+    int32_t M, float * first_state = nullptr);
+
+void launch_gdp_recurrence_fused(
+    hipStream_t stream, const float* q, const float* k, const float* v,
+    const float* alpha_raw, const float* beta_raw, const float* dt_bias, const float* ssm_a,
+    float decay_min, float* state, float* out, int32_t M, float* first_state);
+
+// out = rms_norm_per_head_64(gdp_out * silu(gate), rms_eps) * ssm_norm
+void launch_gdp_gate_rmsnorm(
+    hipStream_t stream,
+    const float * gdp_out,    // [M, 1536]
+    const float * gate,       // [M, 1536]
+    const float * ssm_norm,   // [1536]
+    float * out,              // [M, 1536]
+    int32_t M, float rms_eps);
+
+// ---- Sparse-Indexer NoPE MQA (16 Q heads, 1 KV head, D=256, indexer 4 heads D=128 top_k=2048) ----
+// q8_cells: 0 = FP16 K/V caches; > 0 = Q8_0 caches (kv_q8.hpp) of that many token cells (the session context).
+// The indexer K cache is always FP16, so the sparse top-K routing does not depend on the K/V format.
+void launch_mqa_kv_store(
+    hipStream_t stream,
+    const float * k_in,       // [M, 256]
+    const float * v_in,       // [M, 256]
+    void * k_cache,           // [ctx, 256]
+    void * v_cache,           // [ctx, 256]
+    int32_t q8_cells,
+    int32_t pos, int32_t M, const DecodeStepArgs* step = nullptr);
+
+void launch_indexer_k_store_f16(
+    hipStream_t stream,
+    const float * ik_raw,     // [M, 128]
+    const float * norm_w,     // [128]
+    const float * norm_b,     // [128]
+    uint16_t * idx_k_cache,   // [ctx, 128] FP16
+    int32_t pos, int32_t M, float ln_eps, const DecodeStepArgs* step = nullptr);
+
+// Compute sparse top-K indices [M, top_k] when pos + M > top_k.
+// select_scratch (nc::topk::kScratchBytes, zero-filled once at allocation; see topk_select.hpp)
+// enables the multi-workgroup selector for long rows (kv_len > 8192, or context > 8192 under a
+// graph step). nullptr or MOFU_NEMO_TOPK_MULTI=0 keeps the single-workgroup radix selector.
+// Both selectors return the identical ascending index set.
+void launch_indexer_topk(
+    hipStream_t stream,
+    const float * iq,         // [M, 4, 128]
+    const float * iw,         // [M, 4] (pre-scaled or scaled inside by 1/sqrt(512))
+    const uint16_t * idx_k,   // [ctx, 128] FP16
+    int32_t * out_indices,    // [M, top_k]
+    float * score_scratch,    // [M, max_kv]
+    int32_t pos, int32_t M, int32_t top_k,
+    const DecodeStepArgs* step = nullptr, int32_t context = 0,
+    void * select_scratch = nullptr);
+
+// NoPE MQA attention (D=256, 16 Q heads, 1 KV head, scale=1/16). If sparse_idx != nullptr, attends only to top_k keys.
+// Optional partial_scratch ([32 * min(M,4) * 16 * 258] floats) enables Split-K FlashDecoding for M <= 4.
+void launch_mqa_attn_d256(
+    hipStream_t stream,
+    const float * q,          // [M, 16, 256]
+    const void * k_cache,     // [ctx, 256]
+    const void * v_cache,     // [ctx, 256]
+    int32_t q8_cells,         // as in launch_mqa_kv_store
+    const int32_t * sparse_idx, // nullptr or [M, top_k]
+    float * out,              // [M, 16, 256]
+    int32_t pos, int32_t M, int32_t top_k,
+    float * partial_scratch = nullptr, const DecodeStepArgs* step = nullptr);
+
+// ---- MoE Router (512 experts, sigmoid, +bias, top-10, norm + scale 3.16) ----
+void launch_moe_router_top10(
+    hipStream_t stream,
+    const float * logits,     // [M, 512]
+    const float * exp_bias,   // [512]
+    int32_t * out_ids,        // [M, 10]
+    float * out_weights,      // [M, 10]
+    int32_t M, float weight_scale, bool bias_on_logits);
+
+// ---- Hot VRAM MXFP4 Expert Kernels (GPU 0 & GPU 1 peer) ----
+void launch_mxfp4_expert_up_act(
+    hipStream_t stream,
+    const block_mxfp4 * w_up, // [4096, 768/32]
+    const float * x,          // [768]
+    float * h_out,            // [4096] (after relu_clamp_sqr)
+    int32_t latent_dim, int32_t ff_dim, float relu_clamp);
+
+void launch_mxfp4_expert_down_accum(
+    hipStream_t stream,
+    const block_mxfp4 * w_down, // [768, 4096/32]
+    const float * h,            // [4096]
+    float * y_accum,            // [768] (accumulates y += weight * W_down @ h)
+    int32_t latent_dim, int32_t ff_dim, float weight);
+
+// Persistent GPU1 M=1/M=2 decode doorbell block (coherent mapped host memory).
+// Eliminates per-layer WDDM submit latency (708 us -> ~30-50 us RTT!).
+struct alignas(64) PeerDoorbell {
+    static constexpr int max_tokens = 2;
+    static constexpr int max_routes = 20;
+
+    int32_t cmd_seq;          // host release-stores >0 for work, -1 for clean exit
+    int32_t n_routes;         // 1..20 GPU1 routes for this layer
+    int32_t done_seq;         // GPU1 release-stores cmd_seq on completion, -1 on exit
+    int32_t timed_out;        // GPU1 sets 1 on wall_clock64() safety timeout
+    ExpertRoute routes[max_routes];   // [n_routes] slot, token, weight
+    alignas(16) float x_in[max_tokens][768];
+    alignas(16) float y_out[max_tokens][768];
+};
+
+// Launch persistent MXFP4 expert worker on the secondary GPU.
+void launch_peer_persistent_mxfp4(
+    hipStream_t stream,
+    const uint8_t * base,
+    size_t pair_bytes,
+    size_t up_bytes,
+    PeerDoorbell * d_db,
+    float * h_scratch,        // [20, ff_dim] in GPU1 VRAM
+    float * d_x_cache,        // [M, latent_dim] in GPU1 VRAM (input cache + output staging)
+    ExpertRoute * d_r_cache,  // [20] in GPU1 VRAM (Block-0 PCIe leader cache)
+    uint32_t * d_bar,         // [4] device barrier/broadcast counters (zeroed before launch)
+    int32_t M, int32_t latent_dim,
+    int32_t ff_dim,
+    float relu_clamp,
+    int32_t n_blocks,
+    uint64_t timeout_ticks, const ExpertSlotDesc* slots = nullptr);
+
+// ---- Greedy Argmax & Nonfinite Check ----
+inline constexpr int32_t kArgmaxScratchPerRow = 129;
+void launch_argmax_f32(
+    hipStream_t stream,
+    const float * logits, int32_t n_vocab,
+    int32_t * out_id, float * out_val, int32_t * out_nonfinite, int32_t rows = 1);
+
+} // namespace nc

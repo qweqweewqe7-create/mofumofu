@@ -1,0 +1,733 @@
+{
+ "schema": "mofu-phase1/1",
+ "date": "2026-12-19",
+ "scope": "Phase 1 tracks T1 (DeepSeek config parity), T2 (Gemma config parity), T3 (CPU expert ISA tables), T5 (TokenEpoch placement, reset scopes, RAM tier options). Branch feat/p1-ds-gemma-isa.",
+ "machine": {
+  "cpu": "AMD EPYC 4585PX 16C/32T (2 CCD), AVX-512 VBMI/VNNI + AVX-VNNI",
+  "ram_gib": 191.5,
+  "gpus": {
+   "hip0": "RX 9060 XT 16 GB gfx1200 (display, PCIe 4.0 x4 chipset)",
+   "hip1": "RX 9070 XT 16 GB gfx1201"
+  },
+  "os": "Windows 11 Pro 26300",
+  "rocm": "TheRock SDK (_rocm_sdk_devel)"
+ },
+ "modes": {
+  "single-gpu": "HIP_VISIBLE_DEVICES=1: RX 9070 XT alone (16 GB), --primary 0 --secondary -1",
+  "dual-gpu": "HIP_VISIBLE_DEVICES=0,1: --primary 1 (9070 XT) --secondary 0 (9060 XT expert lane)"
+ },
+ "method": "ABBA, 2 pairs (4 runs) per comparison, medians. DeepSeek: 512-token synthetic prompt (deepseek_512), 128 decode steps, first 16 excluded, DSV41_WIN_CPU_RAM_GIB=0 on both sides. Reference = dsv41_parity (dsv41_engine build-win-hip) with the lossless production flags: --expert-profile --offload-now 4 --fast-decode --threads 14 --warm 1 --max-ctx 8192, single --gpu 0 --vram-reserve-mb 1536 --prefill-batch 1024, dual --gpus 1,0 --dual-mode expert --lane-chain 1 --vram-reserve-mb 1536,3072 --prefill-batch 4096; frozen adds --dyn 0. Gemma: g4_bench (gemma4_engine build-fitq) --fast --kv-single --ctx 8192 --ub 1024 --pp 1024 --tg 128 vs mofu --ctx 8192 with the same 1024-token prompt.",
+ "mofu_defaults": {
+  "deepseek": "expert-profile auto-discovered (<shard dir>, then parent), fast_decode, offload_now 4, warm_experts, vram_dynamic unless --placement frozen, reserve 1536 (single) / 1536,3072 (dual), threads 14 on >=24 logical CPUs else 12 (when --threads is left at 12), prefill_batch chunk 1024 single / 4096 dual (<= ctx) for every prompt > 1 token, batch scratch = min(chunk, 16), lane_chain on for dual (off with --placement epoch)",
+  "gemma": "ubatch (max_batch) 1024, prefill chunked by it, ctx from --ctx, single GPU only when the engine estimate + 0.5 GiB fits, Q4_0 QAT notice"
+ },
+ "parity": {
+  "deepseek_single_frozen": {
+   "vs": "dsv41_parity --dyn 0 + production flags, --prefill-batch 1024, prompt 1 100 200",
+   "result": "V=129280 compared=16 identical=16 first_diff=-1"
+  },
+  "deepseek_dual_frozen": {
+   "vs": "dsv41_parity --dyn 0 + production flags, --lane-chain 1, --prefill-batch 1024, prompt 1 100 200",
+   "result": "V=129280 compared=16 identical=16 first_diff=-1"
+  },
+  "gemma31b_tp2": {
+   "vs": "Phase 0 dumps (ub128, ctx 4096, = gemma4_gfx12.dll steps 0-3), prompt 2 100 ... 700, ubatch now 1024",
+   "result": "32/32 steps byte-identical"
+  },
+  "gemma31b_single_16gb": {
+   "behavior": "rejected before load",
+   "message": "Gemma 31B single-GPU: needs 18.94 GiB (weights 17.39 + KV 0.60 at ctx 4096 + scratch 0.45 + margin 0.50) vs device 0 free 15.77 / 15.92 GiB (shortfall 3.16 GiB). Pass --secondary ID for TP2, or use a smaller quantization"
+  }
+ },
+ "deepseek": {
+  "frozen_single": {
+   "runs_per_side": 2,
+   "dsv41_parity": [
+    {
+     "prefill_tok_s": 87.01,
+     "decode_mean_ms": 47.9,
+     "decode_p50_ms": 46.56,
+     "decode_p95_ms": 54.19,
+     "vram_hit_pct": 18.1,
+     "lane_chain_timeouts": 0
+    },
+    {
+     "prefill_tok_s": 87.48,
+     "decode_mean_ms": 47.6,
+     "decode_p50_ms": 46.3,
+     "decode_p95_ms": 52.65,
+     "vram_hit_pct": 18.1,
+     "lane_chain_timeouts": 0
+    }
+   ],
+   "mofu": [
+    {
+     "prefill_tok_s": 88.034,
+     "decode_mean_ms": 47.6489,
+     "decode_p50_ms": 46.5312,
+     "decode_p95_ms": 54.8508,
+     "vram_hit_pct": 17.8,
+     "lane_chain_timeouts": 0
+    },
+    {
+     "prefill_tok_s": 88.37,
+     "decode_mean_ms": 46.835,
+     "decode_p50_ms": 46.442,
+     "decode_p95_ms": 51.8169,
+     "vram_hit_pct": 17.8,
+     "lane_chain_timeouts": 0
+    }
+   ],
+   "median": {
+    "prefill_tok_s": {
+     "dsv41_parity": 87.25,
+     "mofu": 88.2,
+     "delta_pct": 1.1
+    },
+    "decode_mean_ms": {
+     "dsv41_parity": 47.75,
+     "mofu": 47.24,
+     "delta_pct": -1.06
+    },
+    "decode_p50_ms": {
+     "dsv41_parity": 46.43,
+     "mofu": 46.49,
+     "delta_pct": 0.12
+    }
+   }
+  },
+  "frozen_dual": {
+   "runs_per_side": 2,
+   "dsv41_parity": [
+    {
+     "prefill_tok_s": 99.63,
+     "decode_mean_ms": 42.6,
+     "decode_p50_ms": 41.84,
+     "decode_p95_ms": 49.43,
+     "vram_hit_pct": 31.4,
+     "lane_chain_timeouts": 0
+    },
+    {
+     "prefill_tok_s": 98.5,
+     "decode_mean_ms": 44.0,
+     "decode_p50_ms": 41.89,
+     "decode_p95_ms": 51.88,
+     "vram_hit_pct": 31.4,
+     "lane_chain_timeouts": 1
+    }
+   ],
+   "mofu": [
+    {
+     "prefill_tok_s": 98.752,
+     "decode_mean_ms": 42.7249,
+     "decode_p50_ms": 41.7419,
+     "decode_p95_ms": 48.9091,
+     "vram_hit_pct": 31.0,
+     "lane_chain_timeouts": 0
+    },
+    {
+     "prefill_tok_s": 97.76,
+     "decode_mean_ms": 42.5075,
+     "decode_p50_ms": 41.7202,
+     "decode_p95_ms": 49.6879,
+     "vram_hit_pct": 31.0,
+     "lane_chain_timeouts": 0
+    }
+   ],
+   "median": {
+    "prefill_tok_s": {
+     "dsv41_parity": 99.06,
+     "mofu": 98.26,
+     "delta_pct": -0.82
+    },
+    "decode_mean_ms": {
+     "dsv41_parity": 43.3,
+     "mofu": 42.62,
+     "delta_pct": -1.58
+    },
+    "decode_p50_ms": {
+     "dsv41_parity": 41.87,
+     "mofu": 41.73,
+     "delta_pct": -0.32
+    }
+   }
+  },
+  "async_single": {
+   "runs_per_side": 2,
+   "dsv41_parity": [
+    {
+     "prefill_tok_s": 53.92,
+     "decode_mean_ms": 57.5,
+     "decode_p50_ms": 44.17,
+     "decode_p95_ms": 146.79,
+     "vram_hit_pct": 39.8,
+     "lane_chain_timeouts": 0
+    },
+    {
+     "prefill_tok_s": 85.93,
+     "decode_mean_ms": 51.4,
+     "decode_p50_ms": 46.68,
+     "decode_p95_ms": 73.21,
+     "vram_hit_pct": 39.8,
+     "lane_chain_timeouts": 0
+    }
+   ],
+   "mofu": [
+    {
+     "prefill_tok_s": 87.994,
+     "decode_mean_ms": 44.886,
+     "decode_p50_ms": 42.6483,
+     "decode_p95_ms": 65.3537,
+     "vram_hit_pct": null,
+     "lane_chain_timeouts": null
+    },
+    {
+     "prefill_tok_s": 88.337,
+     "decode_mean_ms": 45.224,
+     "decode_p50_ms": 42.5802,
+     "decode_p95_ms": 66.508,
+     "vram_hit_pct": null,
+     "lane_chain_timeouts": null
+    }
+   ],
+   "median": {
+    "prefill_tok_s": {
+     "dsv41_parity": 69.93,
+     "mofu": 88.17,
+     "delta_pct": 26.09
+    },
+    "decode_mean_ms": {
+     "dsv41_parity": 54.45,
+     "mofu": 45.05,
+     "delta_pct": -17.25
+    },
+    "decode_p50_ms": {
+     "dsv41_parity": 45.42,
+     "mofu": 42.61,
+     "delta_pct": -6.19
+    }
+   }
+  },
+  "async_dual": {
+   "runs_per_side": 2,
+   "dsv41_parity": [
+    {
+     "prefill_tok_s": 86.16,
+     "decode_mean_ms": 47.6,
+     "decode_p50_ms": 37.16,
+     "decode_p95_ms": 101.16,
+     "vram_hit_pct": 56.7,
+     "lane_chain_timeouts": 1
+    },
+    {
+     "prefill_tok_s": 90.54,
+     "decode_mean_ms": 37.3,
+     "decode_p50_ms": 33.92,
+     "decode_p95_ms": 57.94,
+     "vram_hit_pct": 63.5,
+     "lane_chain_timeouts": 0
+    }
+   ],
+   "mofu": [
+    {
+     "prefill_tok_s": 91.871,
+     "decode_mean_ms": 42.5458,
+     "decode_p50_ms": 38.9139,
+     "decode_p95_ms": 62.4881,
+     "vram_hit_pct": null,
+     "lane_chain_timeouts": null
+    },
+    {
+     "prefill_tok_s": 90.8,
+     "decode_mean_ms": 46.136,
+     "decode_p50_ms": 41.9076,
+     "decode_p95_ms": 74.1666,
+     "vram_hit_pct": null,
+     "lane_chain_timeouts": null
+    }
+   ],
+   "median": {
+    "prefill_tok_s": {
+     "dsv41_parity": 88.35,
+     "mofu": 91.34,
+     "delta_pct": 3.38
+    },
+    "decode_mean_ms": {
+     "dsv41_parity": 42.45,
+     "mofu": 44.34,
+     "delta_pct": 4.45
+    },
+    "decode_p50_ms": {
+     "dsv41_parity": 35.54,
+     "mofu": 40.41,
+     "delta_pct": 13.7
+    }
+   }
+  },
+  "note_async": "async placement promotes on wall-clock completion, so generated tokens (and expert hit rates) differ between runs of either engine (dsv41_parity alone: VRAM hit 56.7% vs 63.5%, decode 47.6 vs 37.3 ms). Frozen runs produce identical tokens on both sides and are the like-for-like overhead check.",
+  "phase0_mofu_before": {
+   "single": {
+    "prefill_tok_s": 11.42,
+    "decode_mean_ms": 131.6,
+    "decode_p50_ms": 96.84
+   },
+   "dual": {
+    "prefill_tok_s": 7.28,
+    "decode_mean_ms": 109.65,
+    "decode_p50_ms": 92.11
+   }
+  },
+  "token_epoch": {
+   "single": {
+    "epoch_full_x3": {
+     "passes": [
+      {
+       "pass_": 0,
+       "decode_p50_ms": 34.542,
+       "decode_p95_ms": 51.3117,
+       "first_mismatch_step": -1
+      },
+      {
+       "pass_": 1,
+       "decode_p50_ms": 33.1741,
+       "decode_p95_ms": 40.7283,
+       "first_mismatch_step": -1
+      },
+      {
+       "pass_": 2,
+       "decode_p50_ms": 33.4169,
+       "decode_p95_ms": 42.5267,
+       "first_mismatch_step": -1
+      }
+     ],
+     "greedy_consistent": true,
+     "pooled_decode": {
+      "n": 720,
+      "mean_ms": 35.464,
+      "min_ms": 28.6919,
+      "p50_ms": 33.8045,
+      "p95_ms": 44.1104,
+      "max_ms": 101.0152,
+      "tok_s": 28.198
+     },
+     "reset_full_slots": [
+      501,
+      501
+     ],
+     "reset_full_ms": [
+      1313.4,
+      459.7
+     ],
+     "epoch": {
+      "tokens": 2304,
+      "waits": 0,
+      "stall_ms": 0.0,
+      "max_stall_ms": 0.0
+     }
+    },
+    "async_full_x3": {
+     "passes": [
+      {
+       "pass_": 0,
+       "decode_p50_ms": 39.1382,
+       "decode_p95_ms": 65.6037,
+       "first_mismatch_step": -1
+      },
+      {
+       "pass_": 1,
+       "decode_p50_ms": 37.0438,
+       "decode_p95_ms": 44.4704,
+       "first_mismatch_step": -1
+      },
+      {
+       "pass_": 2,
+       "decode_p50_ms": 37.1231,
+       "decode_p95_ms": 43.8646,
+       "first_mismatch_step": -1
+      }
+     ],
+     "greedy_consistent": true,
+     "pooled_decode": {
+      "n": 720,
+      "mean_ms": 39.1482,
+      "min_ms": 29.4224,
+      "p50_ms": 37.8136,
+      "p95_ms": 49.6186,
+      "max_ms": 105.0223,
+      "tok_s": 25.544
+     },
+     "reset_full_slots": [
+      500,
+      500
+     ],
+     "reset_full_ms": [
+      1133.3,
+      470.2
+     ],
+     "epoch": null
+    }
+   },
+   "dual": {
+    "epoch_full_x3": {
+     "passes": [
+      {
+       "pass_": 0,
+       "decode_p50_ms": 36.3367,
+       "decode_p95_ms": 57.3216,
+       "first_mismatch_step": -1
+      },
+      {
+       "pass_": 1,
+       "decode_p50_ms": 35.2846,
+       "decode_p95_ms": 51.6598,
+       "first_mismatch_step": -1
+      },
+      {
+       "pass_": 2,
+       "decode_p50_ms": 36.1472,
+       "decode_p95_ms": 65.0671,
+       "first_mismatch_step": -1
+      }
+     ],
+     "greedy_consistent": true,
+     "pooled_decode": {
+      "n": 720,
+      "mean_ms": 38.957,
+      "min_ms": 31.1576,
+      "p50_ms": 35.9451,
+      "p95_ms": 59.0848,
+      "max_ms": 110.1546,
+      "tok_s": 25.669
+     },
+     "reset_full_slots": [
+      1268,
+      1268
+     ],
+     "reset_full_ms": [
+      6716.8,
+      4759.1
+     ],
+     "epoch": {
+      "tokens": 2304,
+      "waits": 0,
+      "stall_ms": 0.0,
+      "max_stall_ms": 0.0
+     }
+    },
+    "epoch_full_x3_rerun_pinned_restore": {
+     "passes": [
+      {
+       "pass_": 0,
+       "decode_p50_ms": 36.3547,
+       "decode_p95_ms": 53.1217,
+       "first_mismatch_step": -1
+      },
+      {
+       "pass_": 1,
+       "decode_p50_ms": 35.376,
+       "decode_p95_ms": 49.9136,
+       "first_mismatch_step": -1
+      },
+      {
+       "pass_": 2,
+       "decode_p50_ms": 35.6998,
+       "decode_p95_ms": 68.0243,
+       "first_mismatch_step": -1
+      }
+     ],
+     "greedy_consistent": true,
+     "pooled_decode": {
+      "n": 720,
+      "mean_ms": 38.7948,
+      "min_ms": 31.4396,
+      "p50_ms": 35.7735,
+      "p95_ms": 57.6975,
+      "max_ms": 102.4524,
+      "tok_s": 25.777
+     },
+     "reset_full_slots": [
+      1268,
+      1268
+     ],
+     "reset_full_ms": [
+      2572.1,
+      1611.4
+     ],
+     "epoch": {
+      "tokens": 2304,
+      "waits": 0,
+      "stall_ms": 0.0,
+      "max_stall_ms": 0.0
+     }
+    },
+    "async_full_x3": {
+     "passes": [
+      {
+       "pass_": 0,
+       "decode_p50_ms": 32.2084,
+       "decode_p95_ms": 50.8383,
+       "first_mismatch_step": -1
+      },
+      {
+       "pass_": 1,
+       "decode_p50_ms": 30.9014,
+       "decode_p95_ms": 39.819,
+       "first_mismatch_step": 27
+      },
+      {
+       "pass_": 2,
+       "decode_p50_ms": 30.7454,
+       "decode_p95_ms": 39.6682,
+       "first_mismatch_step": 27
+      }
+     ],
+     "greedy_consistent": false,
+     "pooled_decode": {
+      "n": 720,
+      "mean_ms": 32.978,
+      "min_ms": 26.4084,
+      "p50_ms": 31.2508,
+      "p95_ms": 44.6028,
+      "max_ms": 85.2613,
+      "tok_s": 30.323
+     },
+     "reset_full_slots": [
+      849,
+      846
+     ],
+     "reset_full_ms": [
+      3715.9,
+      2486.6
+     ],
+     "epoch": null
+    },
+    "cross_process_identical": true
+   },
+   "config": "--placement epoch --reset-mode full --repeat 2 --steps 257 --warmup 16, prompt deepseek_512, lag 2; dual epoch runs without the lane chain",
+   "epoch_vs_async_abba": {
+    "single": {
+     "async": [
+      {
+       "prefill_tok_s": 85.203,
+       "decode_mean_ms": 44.9992,
+       "decode_p50_ms": 42.4553,
+       "decode_p95_ms": 62.3936,
+       "vram_hit_pct": 38.8,
+       "lane_chain_timeouts": 0
+      },
+      {
+       "prefill_tok_s": 87.627,
+       "decode_mean_ms": 44.1773,
+       "decode_p50_ms": 42.5399,
+       "decode_p95_ms": 61.8631,
+       "vram_hit_pct": 38.8,
+       "lane_chain_timeouts": 0
+      }
+     ],
+     "epoch": [
+      {
+       "prefill_tok_s": 87.363,
+       "decode_mean_ms": 39.1993,
+       "decode_p50_ms": 37.0431,
+       "decode_p95_ms": 56.5021,
+       "vram_hit_pct": 51.2,
+       "lane_chain_timeouts": 0
+      },
+      {
+       "prefill_tok_s": 88.36,
+       "decode_mean_ms": 38.5969,
+       "decode_p50_ms": 37.224,
+       "decode_p95_ms": 48.9513,
+       "vram_hit_pct": 51.2,
+       "lane_chain_timeouts": 0
+      }
+     ],
+     "median": {
+      "prefill_tok_s": {
+       "async": 86.41,
+       "epoch": 87.86,
+       "delta_pct": 1.67
+      },
+      "decode_mean_ms": {
+       "async": 44.59,
+       "epoch": 38.9,
+       "delta_pct": -12.76
+      },
+      "decode_p50_ms": {
+       "async": 42.5,
+       "epoch": 37.13,
+       "delta_pct": -12.62
+      }
+     }
+    },
+    "dual_lane_chain_off_both": {
+     "async": [
+      {
+       "prefill_tok_s": 90.567,
+       "decode_mean_ms": 42.8056,
+       "decode_p50_ms": 39.8694,
+       "decode_p95_ms": 64.1465,
+       "vram_hit_pct": 59.0,
+       "lane_chain_timeouts": 0
+      },
+      {
+       "prefill_tok_s": 91.018,
+       "decode_mean_ms": 44.8022,
+       "decode_p50_ms": 41.284,
+       "decode_p95_ms": 65.4036,
+       "vram_hit_pct": 55.9,
+       "lane_chain_timeouts": 0
+      }
+     ],
+     "epoch": [
+      {
+       "prefill_tok_s": 90.834,
+       "decode_mean_ms": 42.771,
+       "decode_p50_ms": 40.4158,
+       "decode_p95_ms": 60.5682,
+       "vram_hit_pct": 56.3,
+       "lane_chain_timeouts": 0
+      },
+      {
+       "prefill_tok_s": 91.416,
+       "decode_mean_ms": 42.7533,
+       "decode_p50_ms": 40.0897,
+       "decode_p95_ms": 62.1506,
+       "vram_hit_pct": 56.3,
+       "lane_chain_timeouts": 0
+      }
+     ],
+     "median": {
+      "prefill_tok_s": {
+       "async": 90.79,
+       "epoch": 91.12,
+       "delta_pct": 0.37
+      },
+      "decode_mean_ms": {
+       "async": 43.8,
+       "epoch": 42.76,
+       "delta_pct": -2.38
+      },
+      "decode_p50_ms": {
+       "async": 40.58,
+       "epoch": 40.25,
+       "delta_pct": -0.8
+      }
+     }
+    },
+    "note": "epoch and async generate different text after a few tokens, so decode time also reflects content (VRAM hit rate); the epoch cost itself is the stall: 0 waits in every run."
+   }
+  },
+  "cpu_isa": {
+   "single_gpu_e2e": {
+    "avx512": [
+     {
+      "prefill_tok_s": 85.155,
+      "decode_mean_ms": 47.8492,
+      "decode_p50_ms": 46.6418,
+      "decode_p95_ms": 53.2337,
+      "vram_hit_pct": 17.8,
+      "lane_chain_timeouts": 0
+     },
+     {
+      "prefill_tok_s": 87.708,
+      "decode_mean_ms": 47.2248,
+      "decode_p50_ms": 46.4773,
+      "decode_p95_ms": 53.1217,
+      "vram_hit_pct": 17.8,
+      "lane_chain_timeouts": 0
+     }
+    ],
+    "avx2": [
+     {
+      "prefill_tok_s": 86.143,
+      "decode_mean_ms": 48.8537,
+      "decode_p50_ms": 47.3453,
+      "decode_p95_ms": 58.8113,
+      "vram_hit_pct": 15.7,
+      "lane_chain_timeouts": 0
+     },
+     {
+      "prefill_tok_s": 86.791,
+      "decode_mean_ms": 49.9202,
+      "decode_p50_ms": 47.2697,
+      "decode_p95_ms": 62.5874,
+      "vram_hit_pct": 15.7,
+      "lane_chain_timeouts": 0
+     }
+    ],
+    "median": {
+     "prefill_tok_s": {
+      "avx512": 86.43,
+      "avx2": 86.47,
+      "delta_pct": 0.04
+     },
+     "decode_mean_ms": {
+      "avx512": 47.54,
+      "avx2": 49.39,
+      "delta_pct": 3.89
+     },
+     "decode_p50_ms": {
+      "avx512": 46.56,
+      "avx2": 47.31,
+      "delta_pct": 1.61
+     }
+    }
+   },
+   "e2e_note": "--placement frozen, MOFU_CPU_ISA=avx512 (A) vs avx2 (B); both ran cleanly.",
+   "kernel_1thread_gbs": "scalar-q8k IQ2_XXS 0.83 IQ2_XS 0.93 IQ3_XXS 1.06 IQ2_S 1.28 IQ1_S 0.85 Q2_K 3.86; avx2 IQ2_XXS 8.05 IQ2_XS 8.00 IQ3_XXS 6.38 IQ2_S 9.05 IQ1_S 4.72 Q2_K 17.56; avx-vnni IQ2_XXS 7.90 IQ2_XS 7.98 IQ3_XXS 6.45 IQ2_S 9.02 IQ1_S 4.80 Q2_K 17.72; avx512 IQ2_XXS 9.90 IQ2_XS 9.31 IQ3_XXS 7.47 IQ2_S 9.08 IQ1_S 4.63 Q2_K 26.67 (GB/s, 1 thread, gemv_rows 32-row tiles, 96 MiB set; avx2/avx512 = 81/86/85/100/102/66%)",
+   "numerics": "cpu_experts_isa_test: Q8_K bytes identical, superblock integer sums identical, rel L2 vs exact <= 1.9e-7 for scalar/avx2/avx-vnni/avx512 on all six formats. On real UD-IQ2_XXS weights every table matches the exact integer reference per row (only float-order noise on near-zero rows). The engine amplifies rounding-level differences: scaling the AVX-512 CPU expert output by (1+1e-6) changes a 1-token prompt's first logits by KLD 1.52; on the 512-token prompt avx2 vs avx512 KLD is 0.003-0.077 over 4 steps with the same top-1, the same size as the 1e-6 perturbation (0.001-0.054). Greedy text can therefore differ between ISAs.",
+   "p512_kld": "avx2 vs avx512 steps 0-3: KLD 0.0066 / 0.0026 / 0.0195 / 0.0770, top-1 equal; avx512 x(1+1e-6) vs avx512: 0 (prefill not perturbed) / 0.0009 / 0.0153 / 0.0540"
+  },
+  "ram_tier_options": {
+   "run": "single, MOFU_DS_RAM_TIER_GIB=8 (EngineOptions::ram_tier_bytes), DSV41_WIN_CPU_RAM_GIB unset, prompt 1 100 200",
+   "minws": [
+    "[Engine] Tier-2.5 budget: max 8.00 GiB, avail=102.3 GiB, commit=110.0 GiB, reserve=32.0 GiB (commit 16.0, engram 1.00, transient 2.0), remaining=76.78 GiB -> 8.00 GiB",
+    "[Engine] Tier-2.5 CPU: 838 experts, 8.00 GiB, 1 slabs, pages=4K, io=unbuf, 1.5 s",
+    "[Engine] Tier-2.5 lock=minws: hard minimum working set 11.2 GiB (8.00 GiB of 4K slabs)"
+   ],
+   "lock": [
+    "[Engine] Tier-2.5 budget: max 8.00 GiB, avail=102.3 GiB, commit=110.0 GiB, reserve=32.0 GiB (commit 16.0, engram 1.00, transient 2.0), remaining=76.78 GiB -> 8.00 GiB",
+    "[Engine] Tier-2.5 CPU: 838 experts, 8.00 GiB, 1 slabs, pages=4K, io=unbuf, 1.5 s",
+    "[Engine] Tier-2.5 lock=lock: hard minimum working set 11.2 GiB (8.00 GiB of 4K slabs), 1 slabs VirtualLocked"
+   ],
+   "result": "both load and decode; greedy top-1 of the first 3 steps equals the frozen parity run (10031, 18588, 200)"
+  }
+ },
+ "gemma31b_tp2": {
+  "runs_per_side": 2,
+  "g4_bench_ub1024": [
+   {
+    "prefill_tok_s": 1518.65,
+    "decode_mean_ms": 23.93
+   },
+   {
+    "prefill_tok_s": 1589.56,
+    "decode_mean_ms": 23.96
+   }
+  ],
+  "mofu": [
+   {
+    "prefill_tok_s": 1605.636,
+    "decode_mean_ms": 23.7453
+   },
+   {
+    "prefill_tok_s": 1597.816,
+    "decode_mean_ms": 23.7864
+   }
+  ],
+  "median": {
+   "prefill_tok_s": {
+    "g4_bench_ub1024": 1554.11,
+    "mofu": 1601.73,
+    "delta_pct": 3.06
+   },
+   "decode_mean_ms": {
+    "g4_bench_ub1024": 23.95,
+    "mofu": 23.77,
+    "delta_pct": -0.75
+   }
+  },
+  "phase0_mofu_ub128_prefill_tok_s": 1025.97
+ }
+}

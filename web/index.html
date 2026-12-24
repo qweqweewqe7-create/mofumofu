@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>mofu</title>
+<link rel="icon" type="image/webp" href="{{art:face}}">
+<style>
+{{file:style.css}}</style>
+</head>
+<body class="greeting">
+<aside class="rail">
+  <div class="brand"><img data-art="face" alt="" width="46" height="46"><div><span class="word">mofu</span><span class="ver" id="ver">v—</span></div></div>
+  <nav class="tabs" role="tablist">
+    <button class="tab" role="tab" data-view="chat" aria-selected="true">Chat</button>
+    <button class="tab" role="tab" data-view="dashboard" aria-selected="false">Dashboard</button>
+    <button class="tab" role="tab" data-view="api" aria-selected="false">API</button>
+  </nav>
+  <div class="loaded"><span class="model" id="modelName" title="">—</span><span id="modePill">RDNA 4</span><span id="specPill" hidden></span></div>
+  <div class="buddy">
+    <div class="say">
+      <div class="conn off" id="conn" role="status"><span class="dot"></span><span id="connText">Connecting</span></div>
+      <div class="strip" aria-label="Live telemetry"><span>Speed <b id="sTg">—</b></span><span>First token <b id="sTtft">—</b></span><span>VRAM <b id="sVram">—</b></span></div>
+    </div>
+    <img id="pose" alt="">
+    <div class="foot"><button class="btn sm" id="themeBtn">Dark</button><button class="btn sm" id="keyBtn" hidden>API key</button></div>
+  </div>
+</aside>
+<main>
+<section class="view" id="view-chat">
+  <div class="chat" id="chatGrid">
+    <div class="col">
+      <div class="bar">
+        <button class="btn sm" id="newChat" title="Clear the conversation">New chat</button>
+        <span id="turnInfo"></span>
+        <span class="grow"></span>
+        <button class="btn sm ghost" id="sideBtn" aria-expanded="true">Hide settings</button>
+      </div>
+      <div class="msgs" id="msgs"><div class="wrap" id="thread"></div></div>
+      <div class="composer"><div class="wrap">
+        <div class="shots" id="shots" hidden></div>
+        <div class="box">
+          <button class="btn ghost" id="attachBtn" title="Add images (you can also paste or drop them)" aria-label="Add images" hidden><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true"><rect x="3.5" y="4.5" width="17" height="15" rx="2.5"/><circle cx="9" cy="10" r="1.6"/><path d="m4 17.5 5-4.5 3.5 3 3-2.6 5 4.4"/></svg></button>
+          <input type="file" id="files" accept="image/*" multiple hidden>
+          <textarea id="input" rows="1" placeholder="Message the model…" aria-label="Message"></textarea>
+          <button class="btn primary" id="sendBtn">Send</button>
+          <button class="btn stop" id="stopBtn" hidden>Stop</button>
+        </div>
+        <div class="hint"><span>Enter to send · Shift+Enter for a new line</span><span class="num" id="live" aria-live="polite"></span></div>
+      </div></div>
+    </div>
+    <aside class="side" id="side">
+      <h3>System prompt</h3>
+      <textarea id="sys" placeholder="Optional instructions for the assistant"></textarea>
+      <h3>Sampling</h3>
+      <div class="presets"><button class="btn sm" data-preset="greedy">Greedy</button><button class="btn sm" data-preset="balanced">Balanced</button><button class="btn sm" data-preset="creative">Creative</button></div>
+      <div id="fields"></div>
+      <p class="note warn" id="specNote" role="status" hidden></p>
+      <p class="note">Leave seed empty for the server default. If max tokens exceeds the remaining context, the request is retried with the server default.</p>
+    </aside>
+  </div>
+</section>
+<section class="view dash" id="view-dashboard" hidden>
+  <div class="dhead">
+    <h2>Dashboard</h2><span class="sub" id="uptime"></span>
+    <span class="grow"></span>
+    <span class="sub" id="updated">waiting for data</span>
+    <button class="btn sm" id="pauseBtn">Pause</button>
+  </div>
+  <div class="grid"><div class="card now">
+    <div>
+      <h4>Last answer</h4>
+      <div class="big" id="kTg">—</div>
+      <dl class="facts">
+        <div><dt>First token</dt><dd id="kTtft">—</dd></div>
+        <div><dt>Prompt reading</dt><dd id="kPp">—</dd></div>
+        <div><dt id="k4h">Generated in total</dt><dd id="k4">—</dd></div>
+      </dl>
+    </div>
+    <div class="chart"><h4>Generation speed, recent requests (tok/s)</h4><div id="chTg"></div></div>
+  </div></div>
+  <div class="grid gpus" id="gpus"></div>
+  <div class="grid two">
+    <div class="card chart"><h4>Prompt reading speed, recent requests (tok/s)</h4><div id="chPp"></div></div>
+    <div class="card"><h4>This PC</h4><div id="host"></div></div>
+  </div>
+  <div class="grid"><div class="card"><h4>Recent requests</h4><div id="hist"></div></div></div>
+  <div class="card"><h4>Model and placement</h4><div id="placement"></div></div>
+</section>
+<section class="view api" id="view-api" hidden>
+  <div class="wrap">
+    <h2>API</h2>
+    <div class="note">OpenAI-compatible. Responses and the final streamed chunk also carry a <code>timings</code> object with speed, time to first token and draft statistics.</div>
+    <div class="ep" id="eps"></div>
+    <div id="snips"></div>
+  </div>
+</section>
+</main>
+<dialog id="keyDlg">
+  <h3>API key</h3>
+  <div class="note">This server was started with <code>--api-key</code>. The key is kept in this browser's local storage and sent as a Bearer token.</div>
+  <input id="keyIn" type="password" autocomplete="off" spellcheck="false" placeholder="Bearer key">
+  <div class="row"><button class="btn ghost" id="keyClear">Forget</button><button class="btn" id="keyCancel">Cancel</button><button class="btn primary" id="keySave">Save</button></div>
+</dialog>
+<div class="tip" id="tip" hidden></div>
+<div class="toast" id="toast"></div>
+<script>
+"use strict";
+const ART={hello:"{{art:hello}}",read:"{{art:read}}",type:"{{art:type}}",sleep:"{{art:sleep}}",face:"{{art:face}}"};
+{{file:app.js}}</script>
+</body>
+</html>

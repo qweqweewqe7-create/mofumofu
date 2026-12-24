@@ -1,0 +1,1123 @@
+#include "kernels.hpp"
+
+#include "device.hpp"
+#include "formats.hpp"
+
+#include <stdexcept>
+#include <string>
+#include <type_traits>
+
+namespace qx {
+namespace {
+using namespace rdna4::kernels::slices;
+
+struct Block8 {
+    int q[8];
+    float d;
+};
+__device__ __forceinline__ Block8 weights_at(const Mat8& w, int row, int block, int k) {
+    Block8 b;
+    __builtin_memcpy(b.q, reinterpret_cast<const uint4*>(w.q + size_t(row) * k) + 2 * block, 32);
+    b.d = __half2float(reinterpret_cast<const __half*>(w.d)[size_t(row) * (k / 32) + block]);
+    return b;
+}
+__device__ __forceinline__ Block8 input_at(const Act& a) {
+    Block8 b;
+    __builtin_memcpy(b.q, reinterpret_cast<const uint4*>(a.qs), 32);
+    b.d = a.d;
+    return b;
+}
+__device__ __forceinline__ float dot(const Block8& a, const Block8& b) {
+    int s = 0;
+    for (int i = 0; i < 8; ++i) s = dot4(a.q[i], b.q[i], s);
+    return a.d * b.d * float(s);
+}
+
+__constant__ int8_t kNl[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
+
+template <bool Super>
+__global__ void k_embed(const uint8_t* table, const int* tokens, float* x, int streams, int E) {
+    const auto* row = table + size_t(tokens[blockIdx.x]) * (Super ? E / 256 * 136 : E / 32 * 18);
+    for (int i = threadIdx.x; i < E; i += blockDim.x) {
+        int nibble;
+        float d;
+        if constexpr (Super) {
+            const auto* b = row + i / 256 * 136;
+            const int part = i % 256 / 32;
+            nibble = b[8 + part * 16 + i % 16] >> (i % 32 / 16 * 4) & 15;
+            const int high = *reinterpret_cast<const uint16_t*>(b + 2) >> 2 * part & 3, low = b[4 + part / 2] >> part % 2 * 4 & 15;
+            d = __half2float(*reinterpret_cast<const __half*>(b)) * float((high << 4 | low) - 32);
+        } else {
+            const auto* b = row + i / 32 * 18;
+            nibble = b[2 + i % 16] >> (i % 32 / 16 * 4) & 15;
+            d = __half2float(*reinterpret_cast<const __half*>(b));
+        }
+        for (int c = 0; c < streams; ++c) x[(size_t(blockIdx.x) * streams + c) * E + i] = d * float(kNl[nibble]);
+    }
+}
+
+// One workgroup a stream.
+template <bool Add, int Turns>
+__global__ __launch_bounds__(256) void k_mix_in(float* __restrict__ x, const float* __restrict__ b, const float* __restrict__ low,
+                                              int low_rank, const float* __restrict__ gamma, float* __restrict__ n,
+                                              Act* __restrict__ q, int E, float eps) {
+    __shared__ float lds[8];
+    const int m = blockIdx.x / kStreams, c = blockIdx.x % kStreams;
+    const size_t at = (size_t(m) * kStreams + c) * E;
+    float v[Turns], sum = 0;
+    if constexpr (Add) {
+        const float w = 2.0f * sigmoid(0.25f * low[m * (low_rank + kStreams) + low_rank + c]);
+        for (int t = 0; t < Turns; ++t) {
+            const int i = t * 256 + threadIdx.x;
+            v[t] = fmaf(w, b[size_t(m) * E + i], x[at + i]);
+            x[at + i] = v[t];
+        }
+    } else {
+        for (int t = 0; t < Turns; ++t) v[t] = x[at + t * 256 + threadIdx.x];
+    }
+    for (int t = 0; t < Turns; ++t) sum = fmaf(v[t], v[t], sum);
+    const float scale = 1.0f / sqrtf(group_sum(sum, lds) / float(E) + eps);
+    for (int t = 0; t < Turns; ++t) {
+        const int i = t * 256 + threadIdx.x;
+        const float y = v[t] * scale * gamma[c * E + i];
+        n[at + i] = y;
+        store_act(y, q[(at + i) / 32]);
+    }
+}
+
+// A workgroup makes 32 outputs. Eight lanes share the dot products of one output, one stream after the other.
+template <int Blocks, bool Columns>
+__global__ __launch_bounds__(256) void k_mix_out(const float* __restrict__ low, Mat8 up, const float* __restrict__ n,
+                                               float* __restrict__ mixed, Act* __restrict__ q, int E) {
+    // The inputs stay in FP16: rounding them to int8 would be the largest error of the whole layer.
+    constexpr int K = Blocks * 32, kSets = Columns ? kStreams : 1;
+    constexpr float kLift = 64.0f; // Keeps products with small scales in the range of FP16.
+    __shared__ __half in[kSets][K];
+    __shared__ float out[32];
+    const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5, groups = E / 32, m = blockIdx.x / groups, first = blockIdx.x % groups * 32;
+    const auto* l = low + size_t(m) * (K + kStreams);
+    for (int k = threadIdx.x; k < K; k += 256) {
+        const float v = kLift * silu(0.25f * l[k]);
+        for (int c = 0; c < kSets; ++c) in[c][k] = __float2half(Columns ? v * get(up.d, size_t(c * E + first) / 32 * K + k) : v);
+    }
+    __syncthreads();
+    const int o = threadIdx.x / 8, i = first + o;
+    float sum = 0;
+    for (int c = 0; c < kStreams; ++c) {
+        float gate = 0;
+        const size_t row = size_t(c) * E + i;
+        for (int b = lane & 7; b < Blocks; b += 8) {
+            int8_t q[32];
+            __builtin_memcpy(q, reinterpret_cast<const uint4*>(up.q + row * K) + 2 * b, sizeof(q));
+            float part = 0;
+#pragma unroll
+            for (int k = 0; k < 32; k += 2) {
+                __half2 v;
+                __builtin_memcpy(&v, &in[Columns ? c : 0][b * 32 + k], sizeof(v));
+                part = dot2(__builtin_bit_cast(__half2, Pair16{_Float16(q[k]), _Float16(q[k + 1])}), v, part);
+            }
+            gate += Columns ? part : part * get(up.d, row * Blocks + b);
+        }
+        for (int s = 4; s; s >>= 1) gate += __shfl_xor(gate, s, 32);
+        sum = fmaf(n[(size_t(m) * kStreams + c) * E + i], sigmoid(gate / kLift), sum);
+    }
+    if (!(lane & 7)) out[o] = 0.25f * sum;
+    __syncthreads();
+    if (!wave) {
+        const float v = out[lane];
+        const size_t at = size_t(m) * E + blockIdx.x % groups * 32;
+        mixed[at + lane] = v;
+        store_act(v, q[at / 32]);
+    }
+}
+
+// Each wave takes Rows rows. A lane loads an activation block once for all of them.
+template <int M, int Rows>
+__global__ void k_gemv8(Part8 a, Part8 b, Part8 c, const Act* __restrict__ x, int k) {
+    const int lane = threadIdx.x & 31;
+    int first = (blockIdx.x * blockDim.x + threadIdx.x) / 32 * Rows;
+    Part8 p = a;
+    const auto padded = [](int rows) { return (rows + Rows - 1) / Rows * Rows; };
+    if (first >= padded(a.w.rows)) {
+        first -= padded(a.w.rows);
+        p = b;
+        if (first >= padded(b.w.rows)) {
+            first -= padded(b.w.rows);
+            p = c;
+        }
+    }
+    if (first >= p.w.rows) return;
+    float sum[M][Rows] = {};
+    for (int blk = lane; blk < k / 32; blk += 32) {
+        Block8 in[M];
+        for (int m = 0; m < M; ++m) in[m] = input_at(x[size_t(m) * (k / 32) + blk]);
+        for (int r = 0; r < Rows; ++r) {
+            const auto w = weights_at(p.w, min(first + r, p.w.rows - 1), blk, k);
+            for (int m = 0; m < M; ++m) sum[m][r] += dot(w, in[m]);
+        }
+    }
+    for (int m = 0; m < M; ++m) {
+        const float v = sum_each(sum[m]);
+        if (lane < Rows && first + lane < p.w.rows) p.y[size_t(m) * p.w.rows + first + lane] = v;
+    }
+}
+
+// One workgroup a value head. First all convolved inputs go to the LDS, a wave for 32 channels of one token. Then the
+// tokens update the state in order: lane j of a half of the workgroup holds 64 columns of row j, so a product with a key
+// takes one broadcast a column and one sum over the two halves. Last come the output norms.
+__global__ __launch_bounds__(256) void k_linear(Linear l, const Step* __restrict__ step, const float* __restrict__ qkvz,
+                                              const float* __restrict__ gates, Act* __restrict__ out, int M, int heads,
+                                              int key_heads, float eps) {
+    enum { Key, Value, Query };
+    __shared__ float in[2 * kMaxRows][3][kState]; // Values of a finished token make room for its output.
+    __shared__ float squares[2 * kMaxRows][3][4];
+    __shared__ float half_k[2][2 * kState], half_q[2 * kState];
+    const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5, head = blockIdx.x, key = head % key_heads;
+    const int inputs = 2 * key_heads * kState + heads * kState, width = inputs + heads * kState;
+    const int first[3] = {(key_heads + key) * kState, (2 * key_heads + head) * kState, key * kState};
+    const int pos = step->pos, replay = step->replay, total = replay + M;
+    // Tokens before pos come from the ring.
+    const auto input = [&](int t) { return t >= replay ? qkvz + size_t(t - replay) * width : l.ring_in + size_t((pos + t - replay) & (kRing - 1)) * inputs; };
+    for (int i = wave; i < total * 12; i += 8) {
+        const int t = i / 12, part = i / 4 % 3, at = (i & 3) * 32 + lane, ch = first[part] + at;
+        if (part == Query && t < replay) continue;
+        float taps[4], v = 0;
+        __builtin_memcpy(taps, reinterpret_cast<const float4*>(l.conv) + ch, sizeof(taps));
+        for (int j = 0; j < 4; ++j)
+            if (pos + t - replay - 3 + j >= 0) v = fmaf(taps[j], input(t - 3 + j)[ch], v);
+        v = silu(v);
+        in[t][part][at] = v;
+        v = wave_sum(v * v);
+        if (!lane) squares[t][part][i & 3] = v;
+    }
+    const int row = threadIdx.x & (kState - 1), half = threadIdx.x / kState;
+    float s[64];
+    auto* state = reinterpret_cast<float4*>(l.state + size_t(head) * kState * kState + row * kState + half * 64);
+#pragma unroll
+    for (int c = 0; c < 16; ++c) __builtin_memcpy(s + 4 * c, state + c, 16);
+    const auto store = [&] {
+#pragma unroll
+        for (int c = 0; c < 16; ++c) __builtin_memcpy(state + c, s + 4 * c, 16);
+    };
+    __syncthreads();
+    for (int t = 0; t < total; ++t) {
+        const float* g = t >= replay ? gates + size_t(t - replay) * 2 * heads : l.ring_gate + size_t((pos + t - replay) & (kRing - 1)) * 2 * heads;
+        const float a = g[heads + head] + l.shift[head];
+        const float learn = sigmoid(g[head]), keep = expf((a > 0 ? a + log1pf(expf(-a)) : log1pf(expf(a))) * l.rate[head]);
+        const auto unit = [&](int part, float (&v)[2]) {
+            const float* q = squares[t][part];
+            const float scale = 1.0f / sqrtf(q[0] + q[1] + q[2] + q[3] + eps);
+            v[0] = in[t][part][half * 64 + lane] * scale;
+            v[1] = in[t][part][half * 64 + 32 + lane] * scale;
+        };
+        const auto times = [&](const float (&v)[2]) {
+            float d = 0;
+#pragma unroll
+            for (int c = 0; c < 64; ++c) d = fmaf(s[c], __shfl(v[c / 32], c & 31, 32), d);
+            return d;
+        };
+        float v[2];
+        unit(Key, v);
+        half_k[t & 1][threadIdx.x] = times(v);
+        __syncthreads();
+        const float d = (in[t][Value][row] - keep * (half_k[t & 1][row] + half_k[t & 1][row + kState])) * learn;
+#pragma unroll
+        for (int c = 0; c < 64; ++c) s[c] = fmaf(s[c], keep, d * __shfl(v[c / 32], c & 31, 32));
+        if (t < replay) {
+            if (t == replay - 1 && !step->commit) store(); // The replayed tokens are certain, this step's are not.
+            continue;
+        }
+        unit(Query, v);
+        half_q[threadIdx.x] = times(v);
+        __syncthreads();
+        if (!half) in[t][Key][row] = (half_q[row] + half_q[row + kState]) * (1.0f / 11.313708498984761f);
+    }
+    if (step->commit) store();
+    __syncthreads();
+    for (int i = wave; i < M * 4; i += 8) {
+        const float v = in[replay + i / 4][Key][(i & 3) * 32 + lane], sum = wave_sum(v * v);
+        if (!lane) squares[replay + i / 4][Key][i & 3] = sum;
+    }
+    __syncthreads();
+    for (int i = wave; i < M * 4; i += 8) {
+        const int m = i / 4, at = (i & 3) * 32 + lane;
+        const float* q = squares[replay + m][Key];
+        const float scale = 1.0f / sqrtf((q[0] + q[1] + q[2] + q[3]) / kState + eps);
+        store_act(in[replay + m][Key][at] * scale * l.norm[at] * sigmoid(qkvz[size_t(m) * width + inputs + head * kState + at]),
+                  out[(size_t(m) * heads + head) * 4 + (i & 3)]);
+    }
+    // Keep the raw inputs. Key heads also store their query and key channels.
+    for (int t = 0; t < M; ++t) {
+        auto* ring = l.ring_in + size_t((pos + t) & (kRing - 1)) * inputs;
+        const auto* from = qkvz + size_t(t) * width;
+        if (!half) ring[first[Value] + row] = from[first[Value] + row];
+        if (head < key_heads) ring[first[half ? Key : Query] + row] = from[first[half ? Key : Query] + row];
+        if (!threadIdx.x) {
+            auto* rg = l.ring_gate + size_t((pos + t) & (kRing - 1)) * 2 * heads;
+            rg[head] = gates[size_t(t) * 2 * heads + head];
+            rg[heads + head] = gates[size_t(t) * 2 * heads + heads + head];
+        }
+    }
+}
+
+__global__ __launch_bounds__(256) void k_ngram_a(const Step* __restrict__ step, const float* __restrict__ x, const float* __restrict__ key,
+                                               const float* __restrict__ value, const float* __restrict__ norm_key,
+                                               const float* __restrict__ norm_query, const float* __restrict__ norm_conv,
+                                               float* __restrict__ gated, float* __restrict__ ring, int E, float eps) {
+    __shared__ float lds[8];
+    const int m = blockIdx.x / kStreams, c = blockIdx.x % kStreams;
+    const auto *k = key + (size_t(m) * kStreams + c) * E, *h = x + (size_t(m) * kStreams + c) * E, *v = value + size_t(m) * E;
+    float kk = 0, hh = 0, kh = 0, vv = 0;
+    for (int i = threadIdx.x; i < E; i += 256) {
+        kk = fmaf(k[i], k[i], kk);
+        hh = fmaf(h[i], h[i], hh);
+        vv = fmaf(v[i], v[i], vv);
+        kh = fmaf(k[i] * norm_key[c * E + i], h[i] * norm_query[c * E + i], kh);
+    }
+    kk = group_sum(kk, lds) / E + eps;
+    hh = group_sum(hh, lds) / E + eps;
+    vv = group_sum(vv, lds) / E;
+    const float s = group_sum(kh, lds) / sqrtf(kk * hh * E), gate = sigmoid(copysignf(sqrtf(fmaxf(fabsf(s), 1e-6f)), s));
+    const float scale = gate / sqrtf(vv * gate * gate + eps);
+    for (int i = threadIdx.x; i < E; i += 256) {
+        gated[(size_t(m) * kStreams + c) * E + i] = v[i] * gate;
+        ring[(size_t((step->pos + m) & (kRing - 1)) * kStreams + c) * E + i] = v[i] * scale * norm_conv[c * E + i];
+    }
+}
+__global__ void k_ngram_b(const Step* __restrict__ step, float* __restrict__ x, const float* __restrict__ gated,
+                          const float* __restrict__ ring, const float* __restrict__ conv, int width, int total) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= total) return;
+    const int ch = i % width, pos = step->pos + i / width;
+    float v = 0;
+    for (int j = 0; j < 4; ++j) {
+        const int from = pos - 3 * (3 - j);
+        if (from >= 0) v = fmaf(conv[ch * 4 + j], ring[size_t(from & (kRing - 1)) * width + ch], v);
+    }
+    x[i] += gated[i] + silu(v);
+}
+
+// Rotates the first 64 values: value i pairs with i + 32. A lane holds both.
+__device__ __forceinline__ void rotate(float& a, float& b, const int* rope, const float* freqs) {
+    const int i = threadIdx.x & 31;
+    const float angle = float(rope[i % 3]) * freqs[i], c = cosf(angle), s = sinf(angle), x = a;
+    a = x * c - b * s;
+    b = x * s + b * c;
+}
+// One wave a vector: queries, then keys with their values, then index keys.
+__global__ __launch_bounds__(256) void k_attn_store(Attention a, const Step* __restrict__ step, const int (*rope_of)[3], const float* __restrict__ qg,
+                                                  const float* __restrict__ k, const float* __restrict__ v,
+                                                  const float* __restrict__ index_k, float* __restrict__ index_q,
+                                                  uint16_t* __restrict__ q, int M, int heads, float eps) {
+    const int lane = threadIdx.x & 31, id = blockIdx.x * 8 + (threadIdx.x >> 5);
+    const int each = heads + kKvHeads + 1 + (index_q ? kIndexHeads : 0);
+    const int m = id / each, h = id % each;
+    if (m >= M) return;
+    const int cell = step->pos + m;
+    if (h < heads + kKvHeads) {
+        const bool query = h < heads;
+        const auto* from = query ? qg + (size_t(m) * heads + h) * 2 * kHeadDim : k + (size_t(m) * kKvHeads + h - heads) * kHeadDim;
+        const auto* gamma = query ? a.q_norm : a.k_norm;
+        float x[8], sum = 0;
+        for (int i = 0; i < 8; ++i) {
+            x[i] = from[i * 32 + lane];
+            sum = fmaf(x[i], x[i], sum);
+        }
+        const float scale = 1.0f / sqrtf(wave_sum(sum) / kHeadDim + eps);
+        for (int i = 0; i < 8; ++i) x[i] *= scale * gamma[i * 32 + lane];
+        rotate(x[0], x[1], rope_of[m], a.freqs);
+        if (query) {
+            for (int i = 0; i < 8; ++i) reinterpret_cast<__half*>(q)[(size_t(m) * heads + h) * kHeadDim + i * 32 + lane] = __float2half(x[i]);
+        } else {
+            const size_t at = (size_t(h - heads) * a.cells + cell) * kHeadDim + lane;
+            const auto* value = v + (size_t(m) * kKvHeads + h - heads) * kHeadDim + lane;
+            auto* pool = reinterpret_cast<__half*>(a.v) + (size_t(h - heads) * a.cells + cell / kPool * kPool) * kHeadDim + cell % kPool;
+            for (int i = 0; i < 8; ++i) {
+                reinterpret_cast<__half*>(a.k)[at + i * 32] = __float2half(x[i]);
+                pool[(i * 32 + lane) * kPool] = __float2half(value[i * 32]);
+            }
+        }
+        return;
+    }
+    float x[4] = {}, sum = 0;
+    if (h > heads + kKvHeads) {
+        auto* query = index_q + (size_t(m) * kIndexHeads + h - heads - kKvHeads - 1) * kIndexDim + lane;
+        for (int i = 0; i < 4; ++i) {
+            x[i] = query[i * 32];
+            sum = fmaf(x[i], x[i], sum);
+        }
+        const float scale = 1.0f / sqrtf(wave_sum(sum) / kIndexDim + eps);
+        for (int i = 0; i < 4; ++i) x[i] *= scale * a.index_q_norm[i * 32 + lane];
+        rotate(x[0], x[1], rope_of[m], a.freqs);
+        for (int i = 0; i < 4; ++i) query[i * 32] = x[i];
+        return;
+    }
+    if (m >= M - kRing)
+        for (int i = 0; i < 4; ++i) a.raw[size_t(cell & (kRing - 1)) * kIndexDim + i * 32 + lane] = index_k[size_t(m) * kIndexDim + i * 32 + lane];
+    if (cell % kPool != kPool - 1) return;
+    for (int i = 0; i < 4; ++i) {
+        for (int c = cell - 3; c <= cell; ++c) // Rows of this step are not in the cache yet.
+            x[i] += (c < step->pos ? a.raw + size_t(c & (kRing - 1)) * kIndexDim : index_k + size_t(c - step->pos) * kIndexDim)[i * 32 + lane];
+        x[i] *= 0.25f;
+        sum = fmaf(x[i], x[i], sum);
+    }
+    const float scale = 1.0f / sqrtf(wave_sum(sum) / kIndexDim + eps);
+    for (int i = 0; i < 4; ++i) x[i] *= scale * a.index_k_norm[i * 32 + lane];
+    rotate(x[0], x[1], rope_of[m - 3], a.freqs); // A pool stands at its first cell.
+    for (int i = 0; i < 4; ++i) a.pooled[size_t(cell / kPool) * kIndexDim + i * 32 + lane] = x[i];
+}
+
+// Scores of the finished pools: the positive parts of the products with the index queries, added up over the heads. A
+// wave does eight pools at a time.
+__global__ __launch_bounds__(256) void k_pool_score(Attention a, const Step* __restrict__ step, const float* __restrict__ index_q,
+                                                  float* __restrict__ score, int stride) {
+    const int lane = threadIdx.x & 31, m = blockIdx.y, pools = (step->pos + m + 1) / kPool;
+    float4 q[kIndexHeads];
+    for (int h = 0; h < kIndexHeads; ++h) q[h] = reinterpret_cast<const float4*>(index_q + (size_t(m) * kIndexHeads + h) * kIndexDim)[lane];
+    for (int first = (blockIdx.x * 8 + (threadIdx.x >> 5)) * 8; first < pools; first += gridDim.x * 64) {
+        float v[32];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const float4 k = reinterpret_cast<const float4*>(a.pooled + size_t(min(first + i, pools - 1)) * kIndexDim)[lane];
+            for (int h = 0; h < kIndexHeads; ++h) v[i * 4 + h] = q[h].x * k.x + q[h].y * k.y + q[h].z * k.z + q[h].w * k.w;
+        }
+        float sum = fmaxf(sum_each(v), 0.0f);
+        for (int o = 1; o < 4; o *= 2) sum += __shfl_xor(sum, o, 32);
+        if (!(lane & 3) && first + lane / 4 < pools) score[size_t(m) * stride + first + lane / 4] = sum;
+    }
+}
+// One workgroup a token lists the kPicked best pools in ascending order, then the unfinished pool, then -1. The limit is
+// found byte by byte: a histogram of the next byte of all scores that still match the bytes before.
+__global__ __launch_bounds__(256) void k_pool_pick(const Step* __restrict__ step, const float* __restrict__ score, int* __restrict__ list,
+                                                 int stride) {
+    __shared__ unsigned bins[256], limit, need;
+    __shared__ unsigned above[8], equal[8];
+    const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5, m = blockIdx.x, last = step->pos + m, pools = (last + 1) / kPool;
+    const auto* key = reinterpret_cast<const unsigned*>(score + size_t(m) * stride); // Scores are not negative.
+    auto* out = list + size_t(m) * kListed;
+    const bool all = pools <= kPicked;
+    if (!threadIdx.x) limit = 0, need = kPicked;
+    if (!all)
+        for (int shift = 24; shift >= 0; shift -= 8) {
+            bins[threadIdx.x] = 0;
+            __syncthreads();
+            const unsigned high = limit;
+            for (int p = threadIdx.x; p < pools; p += 256)
+                if (shift == 24 || (key[p] ^ high) >> (shift + 8) == 0) atomicAdd(&bins[key[p] >> shift & 255], 1u);
+            __syncthreads();
+            if (!threadIdx.x) {
+                unsigned left = need;
+                int b = 255;
+                for (; b > 0 && bins[b] < left; --b) left -= bins[b];
+                limit = high | unsigned(b) << shift;
+                need = left; // Still wanted out of this byte value.
+            }
+            __syncthreads();
+        }
+    const unsigned at = limit, quota = need;
+    int listed = 0, matched = 0;
+    if (all) __syncthreads();
+    for (int first = 0; first < pools; first += 256) {
+        const int p = first + threadIdx.x;
+        const bool valid = p < pools;
+        const unsigned v = valid && !all ? key[p] : 0;
+        equal[wave] = unsigned(__ballot(valid && !all && v == at));
+        __syncthreads();
+        int before = matched;
+        for (int i = 0; i < 8; ++i) {
+            if (i < wave) before += __popc(equal[i]);
+            matched += __popc(equal[i]);
+        }
+        before += __popc(equal[wave] & ((1u << lane) - 1));
+        const bool take = valid && (all || v > at || (v == at && before < int(quota)));
+        above[wave] = unsigned(__ballot(take));
+        __syncthreads();
+        int to = listed;
+        for (int i = 0; i < 8; ++i) {
+            if (i < wave) to += __popc(above[i]);
+            listed += __popc(above[i]);
+        }
+        if (take) out[to + __popc(above[wave] & ((1u << lane) - 1))] = p;
+        __syncthreads();
+    }
+    if (threadIdx.x) return;
+    if ((last + 1) % kPool) out[listed++] = pools;
+    for (; listed < kListed; ++listed) out[listed] = -1;
+}
+
+constexpr int kCells = kChunkPools * kPool;
+static_assert(kCells == 32);
+// Eight FP16 values, dimensions 8 * lane .. 8 * lane + 7 of a cell.
+struct Half8 {
+    __half2 v[4];
+};
+__device__ __forceinline__ Half8 cell_at(const uint16_t* cells, size_t cell) {
+    Half8 h;
+    __builtin_memcpy(&h, reinterpret_cast<const uint4*>(cells + cell * kHeadDim) + (threadIdx.x & 31), sizeof(h));
+    return h;
+}
+// One wave goes through `each` chunks of a key/value head for all queries that share it. Scores come out of the WMMA with
+// a query a lane and eight cells in registers, which is how the product with the values takes them. The wave leaves the
+// weighted value sum, the largest score and the sum of weights relative to it: [M][kv][wave][queries][256 + 2].
+template <int Queries>
+__global__ __launch_bounds__(32) void k_attn_read(Attention a, const Step* __restrict__ step, const uint16_t* __restrict__ q,
+                                                const int* __restrict__ list, float* __restrict__ part, int chunks, int each, int parts) {
+    __shared__ uint4 shared[16][32]; // Queries, 16 bytes a place. Rows start in different banks.
+    const int lane = threadIdx.x, line = lane & 15, half = lane >> 4;
+    const int m = blockIdx.z, kv = blockIdx.y, last = step->pos + m;
+    const auto* keys = reinterpret_cast<const uint4*>(a.k + size_t(kv) * a.cells * kHeadDim);
+    const auto* values = reinterpret_cast<const uint4*>(a.v + size_t(kv) * a.cells * kHeadDim);
+    const auto* own = reinterpret_cast<const uint4*>(q + (size_t(m) * kKvHeads + kv) * Queries * kHeadDim);
+#pragma unroll
+    for (int i = 0; i < 16; ++i) shared[line][(i * 2 + half) ^ (line & 7)] = line < Queries ? own[line * 32 + i * 2 + half] : make_uint4(0, 0, 0, 0);
+    __syncthreads();
+    Float8v y[8][2];
+    for (auto& g : y)
+        for (auto& v : g) v = Float8v(0.0f);
+    float top = -INFINITY, total = 0;
+    const auto pool_at = [&](int i) { return list ? list[size_t(m) * kListed + i] : i; };
+    for (int c = blockIdx.x * each; c < min(chunks, int(blockIdx.x + 1) * each); ++c) {
+        float s[2][8];
+        int pool[2][2]; // The two pools this lane's eight cells of a tile belong to.
+        float most = -INFINITY;
+#pragma unroll
+        for (int t = 0; t < 2; ++t) {
+            const int row_pool = pool_at(c * kChunkPools + t * 4 + line / kPool);
+            const auto* k = keys + size_t(max(0, min(row_pool * kPool + line % kPool, last))) * 32 + half;
+            uint4 cell[16];
+#pragma unroll
+            for (int i = 0; i < 16; ++i) cell[i] = k[i * 2];
+            Float8v sum(0.0f);
+#pragma unroll
+            for (int i = 0; i < 16; ++i)
+                sum = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(__builtin_bit_cast(Half8v, cell[i]),
+                                                                      __builtin_bit_cast(Half8v, shared[line][(i * 2 + half) ^ (line & 7)]), sum);
+            for (int i = 0; i < 2; ++i) pool[t][i] = pool_at(c * kChunkPools + t * 4 + half * 2 + i);
+#pragma unroll
+            for (int l = 0; l < 8; ++l) {
+                const int p = pool[t][l / kPool];
+                s[t][l] = p >= 0 && p * kPool + l % kPool <= last ? sum[l] * 0.0625f : -INFINITY;
+                most = fmaxf(most, s[t][l]);
+            }
+        }
+        most = fmaxf(most, __shfl_xor(most, 16, 32));
+        const float next = fmaxf(top, most);
+        if (__ballot(next > top)) {
+            const float shrink = top > -INFINITY ? __expf(top - next) : 0.0f;
+            total *= shrink;
+#pragma unroll
+            for (int l = 0; l < 8; ++l) {
+                const float f = __shfl(shrink, half * 8 + l, 32);
+#pragma unroll
+                for (int g = 0; g < 16; ++g) y[g / 2][g % 2][l] *= f;
+            }
+            top = next;
+        }
+        float added = 0;
+#pragma unroll
+        for (int t = 0; t < 2; ++t) {
+            Half8v p;
+#pragma unroll
+            for (int l = 0; l < 8; ++l) {
+                const float v = s[t][l] > -INFINITY ? __expf(s[t][l] - top) : 0.0f;
+                p[l] = _Float16(v);
+                added += v;
+            }
+            // Values of a pool lie together for each dimension. A load brings two dimensions of four cells.
+            uint4 v[8][2];
+#pragma unroll
+            for (int g = 0; g < 8; ++g)
+                for (int i = 0; i < 2; ++i) v[g][i] = values[size_t(max(pool[t][i], 0)) * (kPool * kHeadDim / 8) + g * 16 + line];
+#pragma unroll
+            for (int g = 0; g < 8; ++g) {
+                const uint4 even = make_uint4(v[g][0].x, v[g][0].y, v[g][1].x, v[g][1].y), odd = make_uint4(v[g][0].z, v[g][0].w, v[g][1].z, v[g][1].w);
+                y[g][0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(p, __builtin_bit_cast(Half8v, even), y[g][0]);
+                y[g][1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(p, __builtin_bit_cast(Half8v, odd), y[g][1]);
+            }
+        }
+        total += added + __shfl_xor(added, 16, 32);
+    }
+    auto* to = part + ((size_t(m) * kKvHeads + kv) * parts + blockIdx.x) * Queries * (kHeadDim + 2);
+#pragma unroll
+    for (int l = 0; l < 8; ++l)
+        if (half * 8 + l < Queries)
+            for (int g = 0; g < 8; ++g)
+                *reinterpret_cast<float2*>(to + (half * 8 + l) * (kHeadDim + 2) + g * 32 + line * 2) = make_float2(y[g][0][l], y[g][1][l]);
+    if (lane < Queries) *reinterpret_cast<float2*>(to + lane * (kHeadDim + 2) + kHeadDim) = make_float2(top, total);
+}
+// One wave a query head: joins the chunks and applies the gate.
+template <int Queries>
+__global__ __launch_bounds__(256) void k_attn_join(const float* __restrict__ part, const float* __restrict__ qg, Act* __restrict__ out, __half* __restrict__ out16,
+                                                 int M, int chunks) {
+    __shared__ float lds[8 * kHeadDim];
+    const int lane = threadIdx.x & 31, id = blockIdx.x * 8 + (threadIdx.x >> 5), heads = Queries * kKvHeads;
+    const int m = id / heads, h = id % heads;
+    if (m >= M) { // The other waves of the workgroup still wait at the barrier.
+        __syncthreads();
+        return;
+    }
+    const auto at = [&](int c) { return part + (((size_t(m) * kKvHeads + h / Queries) * chunks + c) * Queries + h % Queries) * (kHeadDim + 2); };
+    float top = -INFINITY;
+    for (int c = lane; c < chunks; c += 32) top = fmaxf(top, at(c)[kHeadDim]);
+    top = wave_max(top);
+    float y[8] = {}, total = 0;
+    for (int c = 0; c < chunks; ++c) {
+        const auto* p = at(c);
+        const float w = __expf(p[kHeadDim] - top);
+        float v[8];
+        __builtin_memcpy(v, reinterpret_cast<const float4*>(p + lane * 8), sizeof(v));
+        total = fmaf(w, p[kHeadDim + 1], total);
+        for (int i = 0; i < 8; ++i) y[i] = fmaf(w, v[i], y[i]);
+    }
+    // A wave has 8 neighbouring values a lane, a block needs one a lane: four lanes hold a block, handed out over the LDS.
+    const int at_lds = (threadIdx.x >> 5) * kHeadDim;
+    for (int i = 0; i < 8; ++i) lds[at_lds + lane * 8 + i] = y[i] / total;
+    __syncthreads();
+    const auto* gate = qg + ((size_t(m) * heads + h) * 2 + 1) * kHeadDim + lane;
+    for (int i = 0; i < 8; ++i) {
+        const float value = lds[at_lds + i * 32 + lane] * sigmoid(gate[i * 32]);
+        if (out16) out16[(size_t(m) * heads + h) * kHeadDim + i * 32 + lane] = __float2half(value);
+        else store_act(value, out[(size_t(m) * heads + h) * 8 + i]);
+    }
+}
+
+// Waits until the host has read the listed experts. A driver reset comes after two seconds, so this gives up before.
+__device__ __forceinline__ void ask(Faults* f, int layer, int count) {
+    const unsigned number = f->asked + 1;
+    f->layer = layer;
+    f->count = count;
+    __hip_atomic_store(&f->asked, number, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+    const uint64_t start = wall_clock64();
+    while (__hip_atomic_load(&f->answered, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) != number) {
+        if (__hip_atomic_load(&f->failed, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM)) break;
+        if (wall_clock64() - start > 150000000ull) { // 1.5 s at 100 MHz
+            __hip_atomic_store(&f->failed, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+            break;
+        }
+        __builtin_amdgcn_s_sleep(8);
+    }
+}
+// Finds room in host memory. The list is as old as the step: somebody may have moved since.
+__device__ __forceinline__ uint64_t host_place(const Spares& s, uint64_t* table, int layer, int& moved_to) {
+    for (unsigned n; (n = atomicAdd(&s.host_head->taken, 1u)) < s.host_head->count;) {
+        const Spare place = s.host_list[n];
+        if (place.index != ~0u) {
+            if (place.layer == layer || table[place.index] != place.home) continue;
+            table[place.index] = kAbsent;
+        }
+        moved_to = int(n);
+        return place.slot;
+    }
+    return 0;
+}
+
+// Eight router rows a workgroup, the shared expert's gate behind the last one. The workgroup that finishes last picks
+// the experts and lists each of them once with the tokens it serves. The softmax over all experts cancels out once the
+// picked weights are scaled to a sum of one.
+template <int Top>
+__global__ __launch_bounds__(256) void k_router(const uint16_t* __restrict__ w, const float* __restrict__ h, float* __restrict__ logits, unsigned* counter,
+                                              Routes r, uint64_t* __restrict__ table, Spares spares, Faults* faults, int layer, int M, int E, int experts) {
+    __shared__ float best[8];
+    __shared__ int where[8], last, job_of[1024], picked[kMaxRows * Top], found, asked;
+    const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5, row = blockIdx.x * 8 + wave, rows = experts + 1;
+    if (row < rows) {
+        const auto* wr = reinterpret_cast<const uint4*>(w + size_t(row) * E);
+        float sum[kMaxRows] = {};
+        for (int i = lane; i < E / 8; i += 32) {
+            __half v[8];
+            __builtin_memcpy(v, wr + i, sizeof(v));
+            for (int m = 0; m < M; ++m) {
+                float x[8];
+                __builtin_memcpy(x, reinterpret_cast<const float4*>(h + size_t(m) * E) + 2 * i, sizeof(x));
+                for (int c = 0; c < 8; ++c) sum[m] = fmaf(__half2float(v[c]), x[c], sum[m]);
+            }
+        }
+        for (int m = 0; m < M; ++m) {
+            const float v = wave_sum(sum[m]);
+            if (!lane) logits[size_t(m) * rows + row] = v;
+        }
+    }
+    __syncthreads();
+    __threadfence();
+    if (!threadIdx.x) last = atomicInc(counter, gridDim.x - 1) == gridDim.x - 1;
+    __syncthreads();
+    if (!last) return;
+    __threadfence();
+    const volatile float* seen = logits;
+    for (int e = threadIdx.x; e < experts; e += 256) job_of[e] = -1;
+    int jobs = 0;
+    for (int m = 0; m < M; ++m) {
+        float mine[4];
+        for (int t = 0; t < 4; ++t) {
+            const int e = t * 256 + threadIdx.x;
+            mine[t] = e < experts ? seen[size_t(m) * rows + e] : -INFINITY;
+        }
+        float value[Top], total = 0;
+        for (int k = 0; k < Top; ++k) {
+            float v = -INFINITY;
+            int t = 0;
+            for (int i = 0; i < 4; ++i)
+                if (mine[i] > v) v = mine[i], t = i;
+            const float top = wave_max(v);
+            const unsigned holds = unsigned(__ballot(v == top));
+            const int first = holds ? __ffs(holds) - 1 : 0;
+            if (!lane) best[wave] = top;
+            if (lane == first) where[wave] = t * 256 + threadIdx.x;
+            __syncthreads();
+            float all = best[0];
+            int e = where[0];
+            for (int i = 1; i < 8; ++i)
+                if (best[i] > all) all = best[i], e = where[i];
+            value[k] = all;
+            if ((e & 255) == int(threadIdx.x)) mine[e >> 8] = -INFINITY;
+            if (!threadIdx.x) {
+                const int route = m * (Top + 1) + k;
+                r.ids[m * Top + k] = e;
+                if (job_of[e] < 0) {
+                    job_of[e] = jobs;
+                    picked[jobs] = e;
+                    auto& job = r.jobs[jobs++];
+                    job.expert = e;
+                    job.count = 1;
+                    job.route[0] = route;
+                } else {
+                    auto& job = r.jobs[job_of[e]];
+                    job.route[job.count++] = route;
+                }
+            }
+            __syncthreads();
+        }
+        const float top = value[0];
+        for (int k = 0; k < Top; ++k) total += value[k] = expf(value[k] - top);
+        if (!threadIdx.x) {
+            for (int k = 0; k < Top; ++k) r.weights[m * (Top + 1) + k] = value[k] / total;
+            r.weights[m * (Top + 1) + Top] = sigmoid(seen[size_t(m) * rows + experts]);
+        }
+    }
+    if (!threadIdx.x) found = jobs, asked = 0;
+    __syncthreads();
+    const int j = threadIdx.x;
+    const size_t index = j < found ? size_t(layer) * experts + picked[j] : 0;
+    uint64_t record = j < found ? table[index] : 0, from = 0, to = 0;
+    const bool absent = faults && record == kAbsent;
+    if (faults) {
+        int place = 0;
+        if (absent) {
+            place = atomicAdd(&asked, 1);
+            faults->expert[place] = picked[j];
+        }
+        __syncthreads();
+        if (!threadIdx.x && asked) ask(faults, layer, asked);
+        __syncthreads();
+        if (absent) record = faults->address[place] | 1;
+    }
+    if (j < found) {
+        if (record & 1) {
+            record -= 1;
+            for (unsigned n; (n = atomicAdd(&spares.head->taken, 1u)) < spares.head->count;) {
+                const Spare spare = spares.list[n];
+                if (spare.layer == layer) continue;
+                uint64_t home = spare.home;
+                if (faults && home == kAbsent) { // No copy of it was made in advance.
+                    to = absent ? host_place(spares, table, layer, spares.moved_to[n]) : record;
+                    home = to | 1;
+                }
+                from = record;
+                record = spare.slot;
+                table[spare.index] = home;
+                table[index] = record;
+                spares.taken_by[n] = int(index);
+                break;
+            }
+        }
+        r.jobs[j].record = record;
+        r.jobs[j].from = from;
+        r.jobs[j].to = to;
+    }
+    if (threadIdx.x) return;
+    for (int j = jobs; j < M * Top; ++j) r.jobs[j].count = 0;
+    auto& shared = r.jobs[M * Top]; // The shared expert serves every token.
+    shared.expert = -1;
+    shared.count = M;
+    for (int m = 0; m < M; ++m) shared.route[m] = m * (Top + 1) + Top;
+}
+
+template <typename Format>
+__device__ __forceinline__ float slice_dot(const Slice<Format::kParts>& s, int slice, const Act* x) {
+    float sum = 0;
+    for (int p = 0; p < Format::kParts; ++p) {
+        const auto& in = x[Format::block(slice, p)];
+        const auto* q = reinterpret_cast<const int*>(in.qs) + Format::word(slice, p);
+        int v = 0;
+        for (int i = 0; i < Slice<Format::kParts>::kWords; ++i) v = dot4(int(s.q[p][i]), q[i], v);
+        sum = fmaf(s.scale[p] * in.d, float(v), sum);
+        if constexpr (Format::kOffset) sum = fmaf(s.offset[p], in.s, sum);
+    }
+    return sum;
+}
+
+// Calls run<count>() for a count from 1 to Max, so its loops have a fixed length.
+template <int Max, int N = 1, class F>
+__device__ __forceinline__ void exactly(int count, F&& run) {
+    if (count == N) run.template operator()<N>();
+    else if constexpr (N < Max) exactly<Max, N + 1>(count, run);
+}
+
+constexpr int kDownParts = 16; // Workgroups that copy the down matrix of an expert.
+// Copies part of an expert to its slot, and what was there to host memory if somebody wants it.
+__device__ __forceinline__ void copy_in(const Job& job, size_t at, size_t bytes) {
+    auto* slot = reinterpret_cast<uint4*>(job.record + at);
+    const auto* from = reinterpret_cast<const uint4*>(job.from + at);
+    auto* to = job.to ? reinterpret_cast<uint4*>(job.to + at) : nullptr;
+    for (size_t i = threadIdx.x; i < bytes / 16; i += 256) {
+        const uint4 v = from[i];
+        if (to) to[i] = slot[i];
+        slot[i] = v;
+    }
+}
+// A workgroup makes 32 activations silu(gate) * up of one expert for each token it serves. A wave has four of them.
+// Weights in host memory that have a slot go there first. Workgroups behind the activations do that for the down matrix.
+template <typename Format, int M>
+__global__ __launch_bounds__(256) void k_experts_up(Experts e, Routes r, const Act* __restrict__ x, Act* __restrict__ act, int E) {
+    __shared__ float out[M][32];
+    __shared__ Codes<Format> codes;
+    const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5, part = blockIdx.x, first = part * 32 + wave * 4;
+    const Job& job = r.jobs[blockIdx.y];
+    const int expert = job.expert;
+    if (part >= e.ff / 32) {
+        const size_t each = (e.down_bytes + kDownParts * 16 - 1) / (kDownParts * 16) * 16, at = (part - e.ff / 32) * each;
+        if (job.count && expert >= 0 && job.from && at < e.down_bytes) copy_in(job, e.down_at + at, min(each, e.down_bytes - at));
+        return;
+    }
+    if (job.count && expert >= 0) {
+        if (job.from) {
+            const size_t rows = size_t(E / 256) * kSuper<Format> * 32, at = part * rows;
+            copy_in(job, at, rows);
+            copy_in(job, e.up_at + at, rows);
+            __syncthreads();
+        }
+        codes.load();
+    }
+    exactly<M>(job.count, [&]<int N> {
+        const Act* in[N];
+        for (int m = 0; m < N; ++m) in[m] = x + size_t(job.route[m] / (e.top + 1)) * (E / 32);
+        float v[N][8] = {};
+        if (expert < 0) {
+            for (int b = lane; b < E / 32; b += 32) {
+                Block8 xb[N];
+                for (int m = 0; m < N; ++m) xb[m] = input_at(in[m][b]);
+#pragma unroll
+                for (int n = 0; n < 8; ++n) {
+                    const auto w = weights_at(n < 4 ? e.shared_gate : e.shared_up, first + (n & 3), b, E);
+                    for (int m = 0; m < N; ++m) v[m][n] += dot(w, xb[m]);
+                }
+            }
+        } else {
+            const auto* record = reinterpret_cast<const uint8_t*>(job.record);
+            const size_t row = size_t(E / 256) * kSuper<Format>;
+            // Eight slices left over for 32 lanes: a lane takes one of them in two of the eight rows.
+            const bool spread = E / kSlice % 32 == 8;
+            if (spread) {
+                const int s = E / kSlice - 8 + (lane & 7), pair = lane >> 3;
+                float left[N][2] = {};
+#pragma unroll
+                for (int i = 0; i < 2; ++i) {
+                    const int n = pair * 2 + i;
+                    Slice<Format::kParts> w;
+                    read_slice<Format>(record + (n < 4 ? 0 : e.up_at) + size_t(first + (n & 3)) * row, s, w, codes);
+                    for (int m = 0; m < N; ++m) left[m][i] = slice_dot<Format>(w, s, in[m]);
+                }
+#pragma unroll
+                for (int n = 0; n < 8; ++n)
+                    for (int m = 0; m < N; ++m) v[m][n] = n >> 1 == pair ? left[m][n & 1] : 0.0f;
+            }
+            for (int s = lane; s < E / kSlice - (spread ? 8 : 0); s += 32)
+#pragma unroll
+                for (int n = 0; n < 8; ++n) {
+                    Slice<Format::kParts> w;
+                    read_slice<Format>(record + (n < 4 ? 0 : e.up_at) + size_t(first + (n & 3)) * row, s, w, codes);
+                    for (int m = 0; m < N; ++m) v[m][n] += slice_dot<Format>(w, s, in[m]);
+                }
+        }
+#pragma unroll
+        for (int m = 0; m < N; ++m) {
+            sum_each(v[m]); // Lanes 0-3 have the gates, 4-7 the up values.
+            const float up = __shfl_xor(v[m][0], 4, 32);
+            if (lane < 4) out[m][wave * 4 + lane] = silu(v[m][0]) * up;
+        }
+    });
+    __syncthreads();
+    if (wave < job.count) store_act(out[wave][lane], act[size_t(job.route[wave]) * (e.ff / 32) + part]);
+}
+
+// Eight lanes make one output of every token. Each row of weights is read once, whatever the number of tokens. The
+// weighted sum runs in the order of the ranks, so a token's result does not depend on the others in the step.
+template <typename Format, int M>
+__global__ __launch_bounds__(256) void k_experts_down(Experts e, Routes r, const Act* __restrict__ act, float* __restrict__ out, int E) {
+    __shared__ float each[M * kMaxTop][32];
+    const int lane = threadIdx.x & 7, o = threadIdx.x / 8, n = blockIdx.x * 32 + o, jobs = e.top + 1;
+    const size_t row = size_t(e.ff) * kSuper<Format> / 256;
+    __shared__ Codes<Format> codes;
+    codes.load();
+    for (int j = 0; j <= M * e.top; ++j) {
+        const Job& job = r.jobs[j];
+        exactly<M>(job.count, [&]<int N> {
+            const Act* in[N];
+            for (int m = 0; m < N; ++m) in[m] = act + size_t(job.route[m]) * (e.ff / 32);
+            float v[N] = {};
+            if (job.expert < 0) {
+                for (int b = lane; b < e.ff / 32; b += 8) {
+                    const auto w = weights_at(e.shared_down, n, b, e.ff);
+                    for (int m = 0; m < N; ++m) v[m] += dot(w, input_at(in[m][b]));
+                }
+            } else {
+                const auto* from = reinterpret_cast<const uint8_t*>(job.record) + e.down_at + size_t(n) * row;
+                for (int s = lane; s < e.ff / kSlice; s += 8) {
+                    Slice<Format::kParts> w;
+                    read_slice<Format>(from, s, w, codes);
+                    for (int m = 0; m < N; ++m) v[m] += slice_dot<Format>(w, s, in[m]);
+                }
+            }
+#pragma unroll
+            for (int m = 0; m < N; ++m) {
+                for (int i = 4; i; i >>= 1) v[m] += __shfl_xor(v[m], i, 32);
+                if (!lane) each[job.route[m]][o] = v[m];
+            }
+        });
+    }
+    __syncthreads();
+    if (lane >= M) return;
+    float sum = 0;
+    for (int k = 0; k < jobs; ++k) sum = fmaf(r.weights[lane * jobs + k], each[lane * jobs + k][o], sum);
+    out[size_t(lane) * E + n] = sum;
+}
+
+// Each workgroup folds its best logit into one 64-bit maximum: the logit as an ordered integer, then the smaller index.
+// scratch: [M]{best, counter, not finite, sum of exp(logit)}, zero between calls. The workgroup that finishes last reports and clears it.
+struct Best {
+    unsigned long long key;
+    unsigned done, broken;
+    float mass, unused[3];
+};
+__global__ __launch_bounds__(256) void k_pick(const float* __restrict__ x, Best* __restrict__ scratch, Pick* __restrict__ out, int* __restrict__ next,
+                                            float* __restrict__ best_logit, Candidates* __restrict__ candidates, int n) {
+    __shared__ unsigned long long key[8];
+    __shared__ float lds[8];
+    const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5, m = blockIdx.y;
+    const auto* row = x + size_t(m) * n;
+    float top = -INFINITY, mass = 0;
+    int at = 0;
+    bool finite = true;
+    for (int i = blockIdx.x * 256 + threadIdx.x; i < n; i += gridDim.x * 256) {
+        const float v = row[i];
+        finite = finite && isfinite(v);
+        mass += __expf(v);
+        if (v > top) top = v, at = i;
+    }
+    mass = group_sum(mass, lds);
+    const int bits = __float_as_int(top);
+    unsigned long long mine = (unsigned long long)(unsigned(bits < 0 ? ~bits : bits | int(0x80000000))) << 32 | unsigned(~at);
+    for (int o = 16; o; o >>= 1) {
+        const auto other = __shfl_xor(mine, o, 32);
+        mine = other > mine ? other : mine;
+    }
+    if (!lane) key[wave] = mine;
+    auto& best = scratch[m];
+    if (__ballot(!finite) && !lane) atomicOr(&best.broken, 1u);
+    __syncthreads();
+    if (threadIdx.x) return;
+    for (int i = 1; i < 8; ++i) mine = key[i] > mine ? key[i] : mine;
+    atomicMax(&best.key, mine);
+    atomicAdd(&best.mass, mass);
+    __threadfence();
+    if (atomicInc(&best.done, gridDim.x - 1) != gridDim.x - 1) return;
+    const auto won = atomicExch(&best.key, 0ull);
+    const unsigned order = unsigned(won >> 32);
+    const float logit = __int_as_float(int(order & 0x80000000u ? order & 0x7fffffffu : ~order));
+    const int token = int(~unsigned(won));
+    out[m] = {token, int(atomicExch(&best.broken, 0u)), __expf(logit) / atomicExch(&best.mass, 0.0f)};
+    if (next) next[m] = token;
+    if (best_logit) best_logit[m] = logit;
+    if (candidates && !m) candidates->count = 0, candidates->tail = 0;
+}
+__global__ __launch_bounds__(256) void k_candidates(const float* __restrict__ x, const float* __restrict__ best, float gap, float inverse_temperature,
+                                                  Candidates* __restrict__ out, int n) {
+    __shared__ float lds[8];
+    const int lane = threadIdx.x & 31;
+    const float top = *best, cut = nextafterf(top - gap, -INFINITY);
+    float tail = 0;
+    for (int i = blockIdx.x * 256 + threadIdx.x; i - int(threadIdx.x) < n; i += gridDim.x * 256) {
+        const float v = i < n ? x[i] : -INFINITY;
+        const unsigned taken = unsigned(__ballot(v >= cut));
+        if (v < cut) tail += __expf((v - top) * inverse_temperature);
+        if (!taken) continue;
+        const int leader = __ffs(taken) - 1;
+        const unsigned first = __shfl(lane == leader ? atomicAdd(&out->count, unsigned(__popc(taken))) : 0u, leader, 32);
+        const unsigned at = first + __popc(taken & ((1u << lane) - 1));
+        if (v >= cut && at < Candidates::kMost) out->entries[at] = {i, v};
+    }
+    tail = group_sum(tail, lds);
+    if (threadIdx.x) return;
+    atomicAdd(&out->tail, tail);
+    if (!blockIdx.x) out->cut = cut;
+}
+
+__global__ void k_draft_join(const float* __restrict__ token, const float* __restrict__ hidden, float* __restrict__ x, int E, int total) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < total) x[i] = hidden[i] + token[i / (kStreams * E) * E + i % E];
+}
+
+__global__ void k_patch(uint64_t* table, const Patch* list, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) table[list[i].index] = list[i].address;
+}
+
+[[noreturn]] void no_kernel(const char* what) { throw std::invalid_argument(std::string("qwen4exp has no ") + what + " kernel for this shape"); }
+
+template <int Rows, int M = 1>
+void gemv8(hipStream_t s, const Part8& a, const Part8& b, const Part8& c, const Act* x, int m, int k) {
+    if constexpr (M < kMaxRows)
+        if (m != M) return gemv8<Rows, M + 1>(s, a, b, c, x, m, k);
+    const int waves = groups(a.w.rows, Rows) + groups(b.w.rows, Rows) + groups(c.w.rows, Rows);
+    k_gemv8<M, Rows><<<dim3(groups(waves, 8)), dim3(256), 0, s>>>(a, b, c, x, k);
+}
+template <int R = 1, class F>
+void with_rows(int M, F&& run) {
+    if (M == R) return run(std::integral_constant<int, R>{});
+    if constexpr (R < kMaxRows) return with_rows<R + 1>(M, run);
+    else no_kernel("expert");
+}
+} // namespace
+
+bool expert_format(std::uint32_t type, ExpertFormat& f) {
+    switch (type) {
+    case 2: f = ExpertFormat::Q4_0; return true;
+    case 8: f = ExpertFormat::Q8_0; return true;
+    case 12: f = ExpertFormat::Q4_K; return true;
+    case 13: f = ExpertFormat::Q5_K; return true;
+    case 14: f = ExpertFormat::Q6_K; return true;
+    case 18: f = ExpertFormat::IQ3_XXS; return true;
+    case 20: f = ExpertFormat::IQ4_NL; return true;
+    case 21: f = ExpertFormat::IQ3_S; return true;
+    case 22: f = ExpertFormat::IQ2_S; return true;
+    case 23: f = ExpertFormat::IQ4_XS; return true;
+    case 42: f = ExpertFormat::Q2_0; return true;
+    default: return false;
+    }
+}
+
+void launch_embed(hipStream_t s, const void* table, bool superblocks, const int* tokens, float* x, int streams, int M, int E) {
+    const auto* t = static_cast<const uint8_t*>(table);
+    if (superblocks) k_embed<true><<<dim3(M), dim3(256), 0, s>>>(t, tokens, x, streams, E);
+    else k_embed<false><<<dim3(M), dim3(256), 0, s>>>(t, tokens, x, streams, E);
+    ok("embed");
+}
+void launch_mix_in(hipStream_t s, float* x, const float* b, const float* low, int low_rank, const float* gamma, float* n, Act* q,
+                   int M, int E, float eps) {
+    const dim3 grid(M * kStreams), block(256);
+    if (E == 2048 && b) k_mix_in<true, 8><<<grid, block, 0, s>>>(x, b, low, low_rank, gamma, n, q, E, eps);
+    else if (E == 2048) k_mix_in<false, 8><<<grid, block, 0, s>>>(x, b, low, low_rank, gamma, n, q, E, eps);
+    else if (E == 2560 && b) k_mix_in<true, 10><<<grid, block, 0, s>>>(x, b, low, low_rank, gamma, n, q, E, eps);
+    else if (E == 2560) k_mix_in<false, 10><<<grid, block, 0, s>>>(x, b, low, low_rank, gamma, n, q, E, eps);
+    else no_kernel("mixer");
+    ok("mixer input");
+}
+void launch_mix_out(hipStream_t s, const float* low, int low_rank, Mat8 up, const float* n, float* mixed, Act* q, int M, int E) {
+    const dim3 grid(M * (E / 32)), block(256);
+    if (low_rank == 256) up.columns ? k_mix_out<8, true><<<grid, block, 0, s>>>(low, up, n, mixed, q, E) : k_mix_out<8, false><<<grid, block, 0, s>>>(low, up, n, mixed, q, E);
+    else if (low_rank == 320) up.columns ? k_mix_out<10, true><<<grid, block, 0, s>>>(low, up, n, mixed, q, E) : k_mix_out<10, false><<<grid, block, 0, s>>>(low, up, n, mixed, q, E);
+    else no_kernel("mixer");
+    ok("mixer output");
+}
+void launch_gemv8(hipStream_t s, Part8 a, Part8 b, Part8 c, const Act* x, int M, int K) {
+    if (M < 1 || M > kMaxRows || K % 32) no_kernel("matrix");
+    if (K > 4096) gemv8<1>(s, a, b, c, x, M, K);
+    else gemv8<4>(s, a, b, c, x, M, K);
+    ok("matrix");
+}
+void launch_linear(hipStream_t s, const Linear& l, const Step* step, const float* qkvz, const float* gates, Act* out, int M,
+                   int heads, int key_heads, float eps) {
+    k_linear<<<dim3(heads), dim3(256), 0, s>>>(l, step, qkvz, gates, out, M, heads, key_heads, eps);
+    ok("linear attention");
+}
+void launch_ngram_a(hipStream_t s, const Step* step, const float* x, const float* key, const float* value, const float* norm_key,
+                    const float* norm_query, const float* norm_conv, float* gated, float* ring, int M, int E, float eps) {
+    k_ngram_a<<<dim3(M * kStreams), dim3(256), 0, s>>>(step, x, key, value, norm_key, norm_query, norm_conv, gated, ring, E, eps);
+    ok("n-gram");
+}
+void launch_ngram_b(hipStream_t s, const Step* step, float* x, const float* gated, const float* ring, const float* conv, int M, int E) {
+    const int total = M * kStreams * E;
+    k_ngram_b<<<dim3(groups(total, 256)), dim3(256), 0, s>>>(step, x, gated, ring, conv, kStreams * E, total);
+    ok("n-gram convolution");
+}
+void launch_attn_store(hipStream_t s, const Attention& a, const Step* step, const int (*rope)[3], const float* qg, const float* k, const float* v,
+                       const float* index_k, float* index_q, uint16_t* q, int M, int heads, float eps) {
+    const int each = heads + kKvHeads + 1 + (index_q ? kIndexHeads : 0);
+    k_attn_store<<<dim3(groups(M * each, 8)), dim3(256), 0, s>>>(a, step, rope, qg, k, v, index_k, index_q, q, M, heads, eps);
+    ok("attention input");
+}
+std::size_t attn_scratch(int M, int heads, int chunks) { return std::size_t(M) * heads * chunks * (kHeadDim + 2); }
+void launch_pools(hipStream_t s, const Attention& a, const Step* step, const float* index_q, float* score, int* list, int M, int cells) {
+    const int stride = a.cells / kPool + 1;
+    k_pool_score<<<dim3(min(64, groups(cells / kPool, 64)), M), dim3(256), 0, s>>>(a, step, index_q, score, stride);
+    k_pool_pick<<<dim3(M), dim3(256), 0, s>>>(step, score, list, stride);
+    ok("pools");
+}
+void launch_attn(hipStream_t s, const Attention& a, const Step* step, const uint16_t* q, const int* list, const float* qg, float* scratch, Act* out,
+                 std::uint16_t* out16, int M, int heads, int chunks, int each) {
+    // How the chunks are shared out must not depend on the number of tokens, or results would.
+    const int parts = groups(chunks, each);
+    const dim3 grid(parts, kKvHeads, M), join(groups(M * heads, 8));
+    if (heads == 16) {
+        k_attn_read<8><<<grid, dim3(32), 0, s>>>(a, step, q, list, scratch, chunks, each, parts);
+        k_attn_join<8><<<join, dim3(256), 0, s>>>(scratch, qg, out, reinterpret_cast<__half*>(out16), M, parts);
+    } else if (heads == 24) {
+        k_attn_read<12><<<grid, dim3(32), 0, s>>>(a, step, q, list, scratch, chunks, each, parts);
+        k_attn_join<12><<<join, dim3(256), 0, s>>>(scratch, qg, out, reinterpret_cast<__half*>(out16), M, parts);
+    } else no_kernel("attention");
+    ok("attention");
+}
+void launch_router(hipStream_t s, const std::uint16_t* w, const float* h, float* logits, unsigned* counter,
+                   const Routes& r, std::uint64_t* table, const Spares& spares, Faults* faults, int layer, int M, int E, int experts, int top) {
+    const dim3 grid(groups(experts + 1, 8)), block(256);
+    if (experts > 1024) no_kernel("router");
+    if (top == 8) k_router<8><<<grid, block, 0, s>>>(w, h, logits, counter, r, table, spares, faults, layer, M, E, experts);
+    else if (top == 10) k_router<10><<<grid, block, 0, s>>>(w, h, logits, counter, r, table, spares, faults, layer, M, E, experts);
+    else no_kernel("router");
+    ok("router");
+}
+void launch_experts_up(hipStream_t s, const Experts& e, const Routes& r, const Act* x, Act* act, int M, int E) {
+    with_format(e.gate_up, [&]<class F>(F) {
+        with_rows(M, [&]<int R>(std::integral_constant<int, R>) {
+            k_experts_up<F, R><<<dim3(e.ff / 32 + kDownParts, M * e.top + 1), dim3(256), 0, s>>>(e, r, x, act, E);
+        });
+    });
+    ok("experts");
+}
+void launch_experts_down(hipStream_t s, const Experts& e, const Routes& r, const Act* act, float* out, int M, int E) {
+    with_format(e.down, [&]<class F>(F) {
+        with_rows(M, [&]<int R>(std::integral_constant<int, R>) {
+            k_experts_down<F, R><<<dim3(E / 32), dim3(256), 0, s>>>(e, r, act, out, E);
+        });
+    });
+    ok("experts");
+}
+void launch_candidates(hipStream_t s, const float* logits, const float* best, float gap, float inverse_temperature, Candidates* out, int n) {
+    k_candidates<<<dim3(64), dim3(256), 0, s>>>(logits, best, gap, inverse_temperature, out, n);
+    ok("candidates");
+}
+void launch_draft_join(hipStream_t s, const float* token, const float* hidden, float* x, int M, int E) {
+    const int total = M * kStreams * E;
+    k_draft_join<<<dim3(groups(total, 256)), dim3(256), 0, s>>>(token, hidden, x, E, total);
+    ok("draft input");
+}
+void launch_patch(hipStream_t s, std::uint64_t* table, const Patch* list, int n) {
+    k_patch<<<dim3(groups(n, 32)), dim3(32), 0, s>>>(table, list, n);
+    ok("expert table");
+}
+void launch_pick(hipStream_t s, const float* logits, void* scratch, Pick* out, int* next, float* best, Candidates* candidates, int M, int n) {
+    static_assert(sizeof(Best) == kPickScratch);
+    k_pick<<<dim3(64, M), dim3(256), 0, s>>>(logits, static_cast<Best*>(scratch), out, next, best, candidates, n);
+    ok("pick");
+}
+} // namespace qx

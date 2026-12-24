@@ -1,0 +1,430 @@
+{
+ "schema": "mofu-baseline/1",
+ "date": "2026-12-19",
+ "scope": "Phase 0 baseline: dedicated engines vs mofu 0.3.0 after the inference.cpp split. Token-level runs, greedy, no sampling.",
+ "source": {
+  "mofu_base_commit": "dbc78db",
+  "mofu_tree": "Phase 0 commit containing this file",
+  "gemma4_engine": "e08eebf + uncommitted FITQ (build-fitq, G4_FITQ unset)",
+  "dsv41_engine": "build-win-hip (dsv41_parity)"
+ },
+ "machine": {
+  "cpu": "AMD EPYC 4585PX 16C/32T (2 CCD), AVX-512 VBMI/VNNI, AVX-VNNI",
+  "ram_gib": 191.5,
+  "gpus": {
+   "hip0": "RX 9060 XT 16 GB gfx1200 (display, PCIe 4.0 x4 chipset)",
+   "hip1": "RX 9070 XT 16 GB gfx1201"
+  },
+  "os": "Windows 11 Pro 26300",
+  "rocm": "TheRock SDK (_rocm_sdk_devel, amdhip64_7)"
+ },
+ "modes": {
+  "single-gpu": "HIP_VISIBLE_DEVICES=1, RX 9070 XT alone as device 0, --primary 0 --secondary -1",
+  "dual-gpu": "HIP_VISIBLE_DEVICES=0,1, --primary 1 (9070 XT) --secondary 0 (9060 XT)"
+ },
+ "prompts": {
+  "gemma_1024": "g4_bench pattern: seed [2,818,5279,529,7001,563]; i<6 -> seed[i], else seed[1+(i%5)]",
+  "deepseek_512": "0, then x=(x*1103515245+12345) mod 2^31 from x=12345, id=1000+x%99000 (511 ids; synthetic, poor expert locality)",
+  "deepseek_3": "1 100 200 (parity / H1 prompt)"
+ },
+ "build": {
+  "result": "build-local.cmd: 25/25 targets, 0 compiler warnings",
+  "ctest": "4/4 passed (core, cpu-only, runner-help, reject-missing)"
+ },
+ "parity": {
+  "method": "raw FP32 logits per step, byte compare (cmp). Frozen placement, DSV41_WIN_CPU_RAM_GIB=0, batch 1 for DeepSeek, batch 128 for Gemma.",
+  "gemma31b_dual": {
+   "presplit_vs_postsplit": "32/32 steps identical (2 passes, greedy consistent)",
+   "vs_original_engine": "steps 0-3 identical to gemma4_gfx12.dll (build-fitq) refs; 32/32 identical to 12/18 mofu dumps"
+  },
+  "gemma31b_single": {
+   "behavior": "rejected before load (no GPU allocation)",
+   "message": "Gemma 31B single-GPU: weights 17.39 GiB vs device 0 free 15.77 / 15.92 GiB (shortfall 1.61 GiB before KV and scratch). This backend requires TP2: pass --secondary ID",
+   "dedicated_engine": "g4_bench --single not run: the engine has no pre-load VRAM check and 31B Q4_K_M would overcommit into WDDM shared memory"
+  },
+  "deepseek_dual": {
+   "presplit_vs_postsplit": "16/16 steps identical",
+   "vs_dsv41_parity": "16/16 steps identical (same options: --gpus 1,0 --dual-mode expert --warm 0 --dyn 0, default reserves 1536/3072)",
+   "note": "placement depends on free VRAM on the 9060 (display) at load: 12/18 lane 41/47 chunks (2230 VRAM experts), today 40/47 (2197). Decode-step references must be regenerated with the same coverage line; step 0 still matched the 12/18 dsv41_parity dump."
+  },
+  "deepseek_single": {
+   "presplit_vs_postsplit": "16/16 steps identical",
+   "vs_dsv41_parity": "16/16 steps identical (--gpu 0 --vram-reserve-mb 2048 --warm 0 --dyn 0)"
+  }
+ },
+ "gemma31b_dual": {
+  "config": "ctx 8192, prompt gemma_1024, 128 decode steps, fast 7, kv single-V, TP2",
+  "abba": {
+   "pairs": 2,
+   "metric": "decode ms/step (mean over 128 steps)",
+   "g4_bench_ub128": {
+    "n": 4,
+    "median": 23.915,
+    "mean": 23.9325,
+    "min": 23.89,
+    "max": 24.01,
+    "p95": 23.998,
+    "stdev": 0.05439056290693661
+   },
+   "mofu_batch128": {
+    "n": 4,
+    "median": 23.778100000000002,
+    "mean": 23.822725,
+    "min": 23.7144,
+    "max": 24.0203,
+    "p95": 23.985305,
+    "stdev": 0.13529152166094174
+   },
+   "delta_pct_median": -0.57,
+   "paired_delta_pct": {
+    "n": 4,
+    "median": -0.572,
+    "mean": -0.459,
+    "min": -0.735,
+    "max": 0.043,
+    "p95": -0.034,
+    "stdev": 0.353
+   },
+   "verdict": "within noise (paired deltas straddle 0)"
+  },
+  "prefill_tok_s": {
+   "g4_bench_ub128": {
+    "n": 4,
+    "median": 1024.95,
+    "min": 1010.13,
+    "max": 1026.54
+   },
+   "mofu_batch128": {
+    "n": 4,
+    "median": 1025.97,
+    "min": 1014.32,
+    "max": 1027.66
+   },
+   "g4_bench_ub1024": {
+    "n": 2,
+    "median": 1558.07,
+    "min": 1535.88,
+    "max": 1580.25
+   }
+  },
+  "decode_ms_g4_bench_ub1024": [
+   24.27,
+   23.98
+  ],
+  "gap": "decode equal within noise; prefill loses ~35% because mofu forces batch 128 (PP overlap needs M>=512)"
+ },
+ "deepseek_v41_flash": {
+  "config": "UD-IQ2_XXS 1214, prompt deepseek_512, 128 decode steps, stats exclude the first 16 decode steps, DSV41_WIN_CPU_RAM_GIB=0",
+  "dedicated_lossless": {
+   "options": "dsv41_parity --expert-profile --offload-now 4 --fast-decode --threads 14 --max-ctx 8192 --prefill-batch 512 --warm 1 (dyn on); dual adds --gpus 1,0 --dual-mode expert --lane-chain 1; single --gpu 0 --vram-reserve-mb 1536",
+   "dual": {
+    "prefill_ms": 5879.765,
+    "prefill_tok_s": 87.08,
+    "decode": {
+     "mean_ms": 68.8,
+     "tok_s": 14.53,
+     "n": 112,
+     "p50_ms": 49.77,
+     "p95_ms": 127.9
+    },
+    "vram_expert_hit_pct": 51.4,
+    "coverage": "VRAM=1618, pinned=6761, cpu_ram=0, mmap=6981 (total 15360)",
+    "lane_chain_timeouts": 4,
+    "load_s": 26.03
+   },
+   "single": {
+    "prefill_ms": 6860.927,
+    "prefill_tok_s": 74.63,
+    "decode": {
+     "mean_ms": 51.7,
+     "tok_s": 19.35,
+     "n": 112,
+     "p50_ms": 41.89,
+     "p95_ms": 97.23
+    },
+    "vram_expert_hit_pct": 49.5,
+    "coverage": "VRAM=583, pinned=6772, cpu_ram=0, mmap=8005 (total 15360)",
+    "lane_chain_timeouts": 0,
+    "load_s": 18.19
+   },
+   "dual_first_attempt": "failed at decode step 26: 'Primary GPU pre-router chain timed out' (while the background expert warm-up finished); retry passed with 4 lane chain timeouts"
+  },
+  "mofu_phase0": {
+   "options": "current mofu defaults: frozen placement, uniform profile, no warm-up, no fast decode/lane chain/offload, threads 12, batch 1 (token-by-token prefill), reserve 2048 (dual ignores it: 1536/3072)",
+   "dual": {
+    "mode": "dual-gpu",
+    "load_s": 9.03,
+    "prompt_tokens": 512,
+    "ctx": 8192,
+    "batch": 1,
+    "threads": 12,
+    "placement": "frozen",
+    "warmup_steps_excluded": 16,
+    "prefill_ms": 70361.5,
+    "prefill_tok_s": 7.28,
+    "decode": {
+     "n": 112,
+     "mean_ms": 109.65,
+     "min_ms": 58.7,
+     "p50_ms": 92.11,
+     "p95_ms": 203.75,
+     "max_ms": 365.22,
+     "tok_s": 9.12
+    },
+    "pf_per_decode_step_median": 11258.5,
+    "ws_mib_end": 82669.8,
+    "private_mib_end": 8626.9,
+    "env": {
+     "DSV41_WIN_CPU_RAM_GIB": "0",
+     "HIP_VISIBLE_DEVICES": "0,1"
+    }
+   },
+   "single": {
+    "mode": "single-gpu",
+    "load_s": 4.3,
+    "prompt_tokens": 512,
+    "ctx": 8192,
+    "batch": 1,
+    "threads": 12,
+    "placement": "frozen",
+    "warmup_steps_excluded": 16,
+    "prefill_ms": 44824.9,
+    "prefill_tok_s": 11.42,
+    "decode": {
+     "n": 112,
+     "mean_ms": 131.6,
+     "min_ms": 58.29,
+     "p50_ms": 96.84,
+     "p95_ms": 296.66,
+     "max_ms": 1118.2,
+     "tok_s": 7.6
+    },
+    "pf_per_decode_step_median": 24706.0,
+    "ws_mib_end": 91737.4,
+    "private_mib_end": 15236.5,
+    "env": {
+     "DSV41_WIN_CPU_RAM_GIB": "0",
+     "HIP_VISIBLE_DEVICES": "1"
+    }
+   }
+  }
+ },
+ "h1_ram_tier_diagnostic": {
+  "question": "Does the Tier-2.5 RAM tier (auto, ~130 GiB private 4K pages, no lock) lose pages to working-set trim and cause decode spikes (12/18: 711 ms at pass 1 step 2)?",
+  "method": "mofu frozen placement, prompt deepseek_3, 64 steps x 3 passes (reset kv between); plus 2 dual auto runs with the original 4 steps x 2 passes. PageFaultCount / WorkingSetSize sampled outside timed regions.",
+  "runs": {
+   "single_tier_0": {
+    "mode": "single-gpu",
+    "tier": "disabled",
+    "passes": [
+     {
+      "pass": 0,
+      "decode_p50_ms": 176.1,
+      "decode_p95_ms": 474.37,
+      "decode_max_ms": 517.11,
+      "max_over_p50": 2.936,
+      "pf_total": 5482315,
+      "pf_at_slowest_step": 293526
+     },
+     {
+      "pass": 1,
+      "decode_p50_ms": 56.06,
+      "decode_p95_ms": 75.45,
+      "decode_max_ms": 90.11,
+      "max_over_p50": 1.607,
+      "pf_total": 2,
+      "pf_at_slowest_step": 0
+     },
+     {
+      "pass": 2,
+      "decode_p50_ms": 56.61,
+      "decode_p95_ms": 70.02,
+      "decode_max_ms": 87.05,
+      "max_over_p50": 1.538,
+      "pf_total": 0,
+      "pf_at_slowest_step": 0
+     }
+    ],
+    "ws_mib_end": 22135.5,
+    "greedy_consistent": true
+   },
+   "single_tier_auto": {
+    "mode": "single-gpu",
+    "tier": "auto (131.12 GiB, 13641 experts, build 17 s)",
+    "passes": [
+     {
+      "pass": 0,
+      "decode_p50_ms": 59.47,
+      "decode_p95_ms": 75.17,
+      "decode_max_ms": 83.11,
+      "max_over_p50": 1.397,
+      "pf_total": 348989,
+      "pf_at_slowest_step": 27797
+     },
+     {
+      "pass": 1,
+      "decode_p50_ms": 58.47,
+      "decode_p95_ms": 60.21,
+      "decode_max_ms": 78.42,
+      "max_over_p50": 1.341,
+      "pf_total": 0,
+      "pf_at_slowest_step": 0
+     },
+     {
+      "pass": 2,
+      "decode_p50_ms": 58.4,
+      "decode_p95_ms": 61.14,
+      "decode_max_ms": 86.6,
+      "max_over_p50": 1.483,
+      "pf_total": 0,
+      "pf_at_slowest_step": 0
+     }
+    ],
+    "ws_mib_end": 136408.5,
+    "greedy_consistent": true
+   },
+   "dual_tier_0": {
+    "mode": "dual-gpu",
+    "tier": "disabled",
+    "passes": [
+     {
+      "pass": 0,
+      "decode_p50_ms": 69.24,
+      "decode_p95_ms": 152.15,
+      "decode_max_ms": 262.27,
+      "max_over_p50": 3.788,
+      "pf_total": 4552852,
+      "pf_at_slowest_step": 354558
+     },
+     {
+      "pass": 1,
+      "decode_p50_ms": 54.01,
+      "decode_p95_ms": 72.47,
+      "decode_max_ms": 86.45,
+      "max_over_p50": 1.601,
+      "pf_total": 21,
+      "pf_at_slowest_step": 0
+     },
+     {
+      "pass": 2,
+      "decode_p50_ms": 54.05,
+      "decode_p95_ms": 83.07,
+      "decode_max_ms": 90.14,
+      "max_over_p50": 1.668,
+      "pf_total": 16,
+      "pf_at_slowest_step": 0
+     }
+    ],
+    "ws_mib_end": 18539.6,
+    "greedy_consistent": true
+   },
+   "dual_tier_auto": {
+    "mode": "dual-gpu",
+    "tier": "auto (130.09 GiB, 13162 experts, build 17 s)",
+    "passes": [
+     {
+      "pass": 0,
+      "decode_p50_ms": 59.79,
+      "decode_p95_ms": 106.54,
+      "decode_max_ms": 141.48,
+      "max_over_p50": 2.366,
+      "pf_total": 5931,
+      "pf_at_slowest_step": 0
+     },
+     {
+      "pass": 1,
+      "decode_p50_ms": 58.66,
+      "decode_p95_ms": 85.35,
+      "decode_max_ms": 121.37,
+      "max_over_p50": 2.069,
+      "pf_total": 22,
+      "pf_at_slowest_step": 0
+     },
+     {
+      "pass": 2,
+      "decode_p50_ms": 55.21,
+      "decode_p95_ms": 78.17,
+      "decode_max_ms": 100.75,
+      "max_over_p50": 1.825,
+      "pf_total": 2,
+      "pf_at_slowest_step": 0
+     }
+    ],
+    "ws_mib_end": 134039.9,
+    "greedy_consistent": true
+   }
+  },
+  "dual_auto_short_repro": [
+   {
+    "steps_ms": [
+     [
+      216.4,
+      62.8,
+      57.3,
+      65.3
+     ],
+     [
+      175.4,
+      58.3,
+      56.8,
+      57.7
+     ]
+    ],
+    "pf": [
+     [
+      5768,
+      0,
+      16,
+      1
+     ],
+     [
+      10,
+      1,
+      0,
+      0
+     ]
+    ]
+   },
+   {
+    "steps_ms": [
+     [
+      209.5,
+      55.5,
+      56.0,
+      56.0
+     ],
+     [
+      167.8,
+      55.7,
+      57.2,
+      55.7
+     ]
+    ],
+    "pf": [
+     [
+      5943,
+      22,
+      0,
+      17
+     ],
+     [
+      1,
+      1,
+      0,
+      0
+     ]
+    ]
+   }
+  ],
+  "finding": "Not reproduced. With the auto tier the working set stays ~134 GB, page faults after pass 0 are 0-22 per pass, and the slowest steps have pf=0; no step exceeds 3x p50 (max 2.37x, pass 0). H1 is not supported under these conditions; keep ram_tier_lock as an option defaulting to Off. Tier 0 (mmap) instead pays 4.5-5.5M soft faults in the first pass (p95 152-474 ms) and none afterwards."
+ },
+ "placement_async_drift": {
+  "run": "single-gpu, --placement async, 48 steps x 2 passes, reset kv",
+  "first_mismatch_step_after_reset": 1,
+  "decode_p50_ms": [
+   183.44,
+   67.64
+  ],
+  "note": "expected until token-epoch publishing and placement snapshots land (plan section 2.1); --reset-mode full with async and --placement epoch are rejected for now"
+ }
+}

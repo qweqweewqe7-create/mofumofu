@@ -1,0 +1,887 @@
+#include <rdna4/server.hpp>
+
+#include "dashboard_ui.hpp"
+#include "tokenizer_detail.hpp"
+#include <algorithm>
+#include <charconv>
+#include <chrono>
+#include <cmath>
+#include <stdexcept>
+#include <type_traits>
+
+namespace rdna4::json {
+namespace {
+class Parser {
+public:
+    explicit Parser(std::string_view text) : rest_(text) {}
+
+    Value parse() {
+        auto value = read_value(0);
+        skip_space();
+        if (!rest_.empty()) fail();
+        return value;
+    }
+
+private:
+    std::string_view rest_;
+
+    [[noreturn]] static void fail() { throw std::invalid_argument("malformed JSON"); }
+    char peek() const { return rest_.empty() ? '\0' : rest_.front(); }
+
+    bool take(char c) {
+        if (peek() != c) return false;
+        rest_.remove_prefix(1);
+        return true;
+    }
+
+    void expect(char c) { if (!take(c)) fail(); }
+
+    void skip_space() {
+        while (!rest_.empty() && std::string_view(" \t\r\n").find(peek()) != std::string_view::npos)
+            rest_.remove_prefix(1);
+    }
+
+    void literal(std::string_view spelling) {
+        if (!rest_.starts_with(spelling)) fail();
+        rest_.remove_prefix(spelling.size());
+    }
+
+    static bool digit(char c) { return c >= '0' && c <= '9'; }
+
+    void digits() {
+        if (!digit(peek())) fail();
+        do { rest_.remove_prefix(1); } while (digit(peek()));
+    }
+
+    Number number() {
+        const auto start = rest_;
+        take('-');
+        if (!take('0')) digits();
+        if (take('.')) digits();
+        if (take('e') || take('E')) {
+            if (!take('+')) take('-');
+            digits();
+        }
+        return {std::string(start.substr(0, start.size() - rest_.size()))};
+    }
+
+    char32_t hex4() {
+        if (rest_.size() < 4) fail();
+        char32_t code = 0;
+        for (const char c : rest_.substr(0, 4)) {
+            code <<= 4;
+            if (c >= '0' && c <= '9') code += c - '0';
+            else if (c >= 'a' && c <= 'f') code += c - 'a' + 10;
+            else if (c >= 'A' && c <= 'F') code += c - 'A' + 10;
+            else fail();
+        }
+        rest_.remove_prefix(4);
+        return code;
+    }
+
+    std::string string() {
+        expect('"');
+        std::string out;
+        while (!take('"')) {
+            if (static_cast<unsigned char>(peek()) < 0x20) fail();
+            if (!take('\\')) {
+                // Long plain runs, such as base64 images, in one step.
+                const auto plain = std::ranges::find_if_not(rest_, [](unsigned char c) {
+                    return c >= 0x20 && c < 0x80 && c != '"' && c != '\\';
+                });
+                if (const auto run = static_cast<std::size_t>(plain - rest_.begin())) {
+                    out.append(rest_.substr(0, run));
+                    rest_.remove_prefix(run);
+                    continue;
+                }
+                const auto rune = tokenizer_detail::read_utf8(rest_);
+                if (!rune.width) fail();
+                out.append(rest_.substr(0, rune.width));
+                rest_.remove_prefix(rune.width);
+                continue;
+            }
+            if (rest_.empty()) fail();
+            const char escape = peek();
+            rest_.remove_prefix(1);
+            switch (escape) {
+            case '"': case '\\': case '/': out += escape; break;
+            case 'b': out += '\b'; break;
+            case 'f': out += '\f'; break;
+            case 'n': out += '\n'; break;
+            case 'r': out += '\r'; break;
+            case 't': out += '\t'; break;
+            case 'u': {
+                auto code = hex4();
+                if (code >= 0xd800 && code <= 0xdbff) {
+                    literal("\\u");
+                    const auto low = hex4();
+                    if (low < 0xdc00 || low > 0xdfff) fail();
+                    code = 0x10000 + ((code - 0xd800) << 10) + (low - 0xdc00);
+                } else if (code >= 0xdc00 && code <= 0xdfff) fail();
+                out += tokenizer_detail::utf8(code);
+                break;
+            }
+            default: fail();
+            }
+        }
+        return out;
+    }
+
+    Value read_value(unsigned depth) {
+        if (depth > 64) throw std::invalid_argument("JSON nesting exceeds 64 levels");
+        skip_space();
+        switch (peek()) {
+        case '"': return string();
+        case 't': literal("true"); return true;
+        case 'f': literal("false"); return false;
+        case 'n': literal("null"); return nullptr;
+        case '[': {
+            take('[');
+            Value::Array items;
+            skip_space();
+            if (take(']')) return items;
+            do {
+                items.push_back(read_value(depth + 1));
+                skip_space();
+            } while (take(','));
+            expect(']');
+            return items;
+        }
+        case '{': {
+            take('{');
+            Value::Object items;
+            skip_space();
+            if (take('}')) return items;
+            do {
+                skip_space();
+                auto key = string();
+                skip_space();
+                expect(':');
+                auto value = read_value(depth + 1);
+                if (!items.emplace(std::move(key), std::move(value)).second) fail();
+                skip_space();
+            } while (take(','));
+            expect('}');
+            return items;
+        }
+        default: return number();
+        }
+    }
+};
+
+void write_string(std::string& out, std::string_view value) {
+    constexpr std::string_view hex = "0123456789abcdef";
+    out += '"';
+    for (const unsigned char c : value) {
+        if (c == '"' || c == '\\') {
+            out += '\\';
+            out += static_cast<char>(c);
+        } else if (c < 0x20) {
+            out += "\\u00";
+            out += hex[c >> 4];
+            out += hex[c & 0x0f];
+        } else {
+            out += static_cast<char>(c);
+        }
+    }
+    out += '"';
+}
+
+void write(std::string& out, const Value& value) {
+    if (std::holds_alternative<std::nullptr_t>(value.data)) out += "null";
+    else if (const auto* boolean = value.get_if<bool>()) out += *boolean ? "true" : "false";
+    else if (const auto* number = value.get_if<Number>()) out += number->spelling;
+    else if (const auto* string = value.get_if<std::string>()) write_string(out, *string);
+    else if (const auto* array = value.get_if<Value::Array>()) {
+        out += '[';
+        bool comma = false;
+        for (const auto& item : *array) {
+            if (comma) out += ',';
+            write(out, item);
+            comma = true;
+        }
+        out += ']';
+    } else {
+        out += '{';
+        bool comma = false;
+        for (const auto& [key, item] : std::get<Value::Object>(value.data)) {
+            if (comma) out += ',';
+            write_string(out, key);
+            out += ':';
+            write(out, item);
+            comma = true;
+        }
+        out += '}';
+    }
+}
+} // namespace
+
+Value parse(std::string_view text) { return Parser(text).parse(); }
+std::string serialize(const Value& value) {
+    std::string out;
+    write(out, value);
+    return out;
+}
+} // namespace rdna4::json
+
+namespace rdna4 {
+namespace {
+using json::Value;
+using Object = Value::Object;
+using Array = Value::Array;
+
+const Value* field(const Object& object, std::string_view key) {
+    const auto it = object.find(key);
+    return it == object.end() ? nullptr : &it->second;
+}
+
+// A field that is absent or JSON null; clients often send null for options they do not set.
+const Value* option(const Object& object, std::string_view key) {
+    const auto* value = field(object, key);
+    return value && !value->get_if<std::nullptr_t>() ? value : nullptr;
+}
+
+template<class T>
+const T& require(const Value* value, std::string_view description) {
+    if (value) {
+        if (const auto* typed = value->get_if<T>()) return *typed;
+    }
+    throw std::invalid_argument(std::string(description));
+}
+
+template<class T>
+void read_number(const Object& object, std::string_view key, T& out) {
+    const auto* value = option(object, key);
+    if (!value) return;
+    const auto message = "invalid " + std::string(key);
+    const auto& spelling = require<json::Number>(value, message).spelling;
+    const auto [end, error] = std::from_chars(spelling.data(), spelling.data() + spelling.size(), out);
+    if (error != std::errc{} || end != spelling.data() + spelling.size())
+        throw std::invalid_argument(message);
+    if constexpr (std::is_floating_point_v<T>) {
+        if (!std::isfinite(out)) throw std::invalid_argument(message);
+    }
+}
+
+std::string lower_ascii(std::string_view text) {
+    std::string out(text);
+    for (auto& c : out) if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
+    return out;
+}
+
+// Host part of "host[:port]" (IPv6 keeps its brackets); empty when malformed.
+std::string_view authority_host(std::string_view authority) {
+    if (authority.starts_with('[')) {
+        const auto end = authority.find(']');
+        if (end == authority.npos || (end + 1 < authority.size() && authority[end + 1] != ':')) return {};
+        return authority.substr(0, end + 1);
+    }
+    const auto colon = authority.find(':');
+    if (colon != authority.npos && authority.find(':', colon + 1) != authority.npos) return {};
+    return authority.substr(0, colon);
+}
+
+bool ipv4_literal(std::string_view host, bool* loopback = nullptr) {
+    unsigned parts = 0, first = 0;
+    while (!host.empty()) {
+        const auto dot = host.find('.');
+        const auto part = host.substr(0, dot);
+        unsigned value = 0;
+        const auto [end, error] = std::from_chars(part.data(), part.data() + part.size(), value);
+        if (part.empty() || part.size() > 3 || error != std::errc{} || end != part.data() + part.size() || value > 255)
+            return false;
+        if (!parts) first = value;
+        ++parts;
+        if (dot == host.npos) break;
+        host.remove_prefix(dot + 1);
+        if (host.empty()) return false;
+    }
+    if (loopback) *loopback = first == 127;
+    return parts == 4;
+}
+
+bool ip_literal(std::string_view host) {
+    if (ipv4_literal(host)) return true;
+    return host.size() > 2 && host.front() == '[' && host.back() == ']' &&
+           std::ranges::all_of(host.substr(1, host.size() - 2), [](unsigned char c) {
+               return c == ':' || c == '.' || (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+           });
+}
+
+bool loopback_host(std::string_view host) {
+    bool loopback = false;
+    return host == "localhost" || host.ends_with(".localhost") || host == "[::1]" ||
+           (ipv4_literal(host, &loopback) && loopback);
+}
+
+// Authority of "http(s)://authority" with no path; empty when the origin has another shape.
+std::string_view origin_authority(std::string_view origin) {
+    for (std::string_view scheme : {"http://", "https://"}) {
+        if (!origin.starts_with(scheme)) continue;
+        const auto authority = origin.substr(scheme.size());
+        if (authority.empty() || authority.find_first_of("/?#@") != authority.npos) return {};
+        return authority;
+    }
+    return {};
+}
+
+// Compares in time that depends only on the lengths.
+bool same_secret(std::string_view a, std::string_view b) {
+    if (a.size() != b.size()) return false;
+    unsigned char diff = 0;
+    for (std::size_t i = 0; i < a.size(); ++i) diff |= static_cast<unsigned char>(a[i] ^ b[i]);
+    return diff == 0;
+}
+
+// RFC 4648 with optional padding; line breaks are skipped.
+std::vector<std::byte> decode_base64(std::string_view text) {
+    std::vector<std::byte> out;
+    out.reserve(text.size() / 4 * 3 + 3);
+    std::uint32_t bits = 0;
+    unsigned held = 0, padding = 0;
+    for (const char c : text) {
+        unsigned value;
+        if (c >= 'A' && c <= 'Z') value = c - 'A';
+        else if (c >= 'a' && c <= 'z') value = c - 'a' + 26;
+        else if (c >= '0' && c <= '9') value = c - '0' + 52;
+        else if (c == '+' || c == '-') value = 62;
+        else if (c == '/' || c == '_') value = 63;
+        else if (c == '\r' || c == '\n') continue;
+        else if (c == '=' && ++padding <= 2) continue;
+        else throw std::invalid_argument("image data is not valid base64");
+        if (padding) throw std::invalid_argument("image data is not valid base64");
+        bits = bits << 6 | value;
+        if ((held += 6) >= 8) {
+            held -= 8;
+            out.push_back(std::byte(bits >> held & 0xFF));
+        }
+    }
+    if (held >= 6) throw std::invalid_argument("image data is not valid base64");
+    return out;
+}
+
+// The file inside "data:image/...;base64,...". Links are not fetched: the server makes no outgoing requests.
+std::vector<std::byte> image_file(std::string_view url) {
+    const auto comma = url.find(',');
+    if (lower_ascii(url.substr(0, 5)) != "data:" || comma == url.npos ||
+        !lower_ascii(url.substr(0, comma)).ends_with(";base64"))
+        throw std::invalid_argument("images must be sent as data:image/...;base64 URLs; links are not downloaded");
+    return decode_base64(url.substr(comma + 1));
+}
+
+// Chat content: a string, null, or an array of parts: {"type":"text","text":...} and, where `image` is set,
+// {"type":"image_url","image_url":{"url":...}}. `image` takes the URL and returns the text that stands for the image.
+std::string message_content(const Value* value, const std::function<std::string(std::string_view)>& image) {
+    if (!value || value->get_if<std::nullptr_t>()) return {};
+    if (const auto* text = value->get_if<std::string>()) return *text;
+    const auto* parts = value->get_if<Array>();
+    if (!parts) throw std::invalid_argument("message content must be a string or an array of parts");
+    std::string out;
+    bool after_text = false;
+    for (const auto& item : *parts) {
+        const auto& part = require<Object>(&item, "message content parts must be objects");
+        const auto& type = require<std::string>(field(part, "type"), "message content parts need a string type");
+        if (type == "image_url" || type == "input_image") {
+            if (!image) throw std::invalid_argument("this server reads no images; start it with --mmproj FILE");
+            const auto* source = field(part, "image_url");
+            if (const auto* object = source ? source->get_if<Object>() : nullptr) source = field(*object, "url");
+            out += image(require<std::string>(source, "image parts need an image_url with a url string"));
+            after_text = false;
+            continue;
+        }
+        if (type != "text" && type != "input_text")
+            throw std::invalid_argument("content part type '" + type + "' is not supported; send text or image_url parts");
+        if (after_text) out += '\n';
+        after_text = true;
+        out += require<std::string>(field(part, "text"), "text content parts need a string text");
+    }
+    return out;
+}
+
+// Every image was written as one pad token: repeats it once per image token and notes where the image starts.
+void place_images(GenerationRequest& generation, std::int32_t pad) {
+    auto& tokens = generation.prompt_tokens;
+    const auto pads = static_cast<std::size_t>(std::ranges::count(tokens, pad));
+    if (pads != generation.images.size())
+        throw std::invalid_argument("the text contains the model's image placeholder token");
+    if (!pads) return;
+    std::size_t size = tokens.size() - pads;
+    for (const auto& image : generation.images) size += image.image.tokens();
+    std::vector<std::int32_t> placed;
+    placed.reserve(size);
+    auto next = generation.images.begin();
+    for (const auto id : tokens) {
+        if (id != pad) {
+            placed.push_back(id);
+            continue;
+        }
+        next->begin = placed.size();
+        placed.insert(placed.end(), next++->image.tokens(), pad);
+    }
+    tokens = std::move(placed);
+}
+
+template<class T> Value integer(T value) { return json::Number{std::to_string(value)}; }
+
+// Finite decimal with up to three fractional digits. Non-finite values become 0 to keep JSON valid.
+Value real(double value) {
+    if (!std::isfinite(value)) value = 0;
+    char buffer[64];
+    const auto [end, error] = std::to_chars(buffer, buffer + sizeof(buffer), value, std::chars_format::fixed, 3);
+    if (error != std::errc{}) return json::Number{"0"};
+    std::string text(buffer, end);
+    if (text.find('.') != text.npos) {
+        while (text.back() == '0') text.pop_back();
+        if (text.back() == '.') text.pop_back();
+    }
+    if (text == "-0") text = "0";
+    return json::Number{std::move(text)};
+}
+
+double per_second(std::size_t tokens, double ms) { return tokens && ms > 0 ? double(tokens) * 1000.0 / ms : 0; }
+
+std::uint64_t epoch_ms() {
+    return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count());
+}
+
+// llama.cpp-style timing block plus speculative counters. Extra top-level members leave the
+// OpenAI schema intact for standard clients.
+Object timings(const ServerTurn& turn) {
+    return {{"prompt_n", integer(turn.prompt_tokens)}, {"prompt_ms", real(turn.prompt_ms)},
+            {"prompt_reused_tokens", integer(turn.prompt_reused_tokens)},
+            {"prompt_prefilled_tokens", integer(turn.prompt_prefilled_tokens)},
+            {"prompt_per_second", real(turn.pp_tok_s)}, {"prompt_tok_s", real(turn.pp_tok_s)},
+            {"predicted_n", integer(turn.generated_tokens)}, {"predicted_ms", real(turn.decode_ms)},
+            {"predicted_per_second", real(turn.tg_tok_s)}, {"decode_ms", real(turn.decode_ms)},
+            {"decode_tok_s", real(turn.tg_tok_s)}, {"ttft_ms", real(turn.ttft_ms)},
+            {"speculative", turn.speculative}, {"draft_steps", integer(turn.draft_steps)},
+            {"accepted_draft_tokens", integer(turn.accepted_draft_tokens)},
+            {"acceptance_rate", real(turn.acceptance_rate)}, {"tokens_per_verify", real(turn.tokens_per_verify)},
+            {"image_tokens", integer(turn.image_tokens)}, {"image_ms", real(turn.image_ms)}};
+}
+
+Object turn_json(const ServerTurn& turn) {
+    auto out = timings(turn);
+    out["timestamp_ms"] = integer(turn.timestamp_ms);
+    out["prompt_tokens"] = integer(turn.prompt_tokens);
+    out["generated_tokens"] = integer(turn.generated_tokens);
+    out["pp_tok_s"] = real(turn.pp_tok_s);
+    out["tg_tok_s"] = real(turn.tg_tok_s);
+    out["stop_reason"] = turn.stop_reason;
+    out["stream"] = turn.stream;
+    out["chat"] = turn.chat;
+    return out;
+}
+
+HttpResponse response(unsigned status, Object body) { return {status, json::serialize(std::move(body))}; }
+
+Object usage(std::size_t prompt, std::size_t completion) {
+    return {{"prompt_tokens", integer(prompt)}, {"completion_tokens", integer(completion)},
+            {"total_tokens", integer(prompt + completion)}};
+}
+
+Object completion_base(std::string_view model, bool chat, bool stream) {
+    static std::atomic<std::uint64_t> next_id{0};
+    const auto now = std::chrono::system_clock::now().time_since_epoch();
+    const auto seconds = std::chrono::duration_cast<std::chrono::seconds>(now).count();
+    const auto id = std::string(chat ? "chatcmpl-" : "cmpl-") + std::to_string(seconds) + "-" +
+                    std::to_string(next_id.fetch_add(1, std::memory_order_relaxed));
+    return {{"id", id}, {"model", model}, {"created", integer(seconds)},
+            {"object", chat ? (stream ? "chat.completion.chunk" : "chat.completion") : "text_completion"}};
+}
+} // namespace
+
+ServerTurn make_turn(const GenerationResult& result, std::size_t prompt_tokens, bool chat, bool stream) {
+    ServerTurn turn;
+    turn.timestamp_ms = epoch_ms();
+    turn.prompt_tokens = prompt_tokens;
+    turn.prompt_reused_tokens = result.reused_prompt_tokens;
+    turn.prompt_prefilled_tokens = result.prefilled_prompt_tokens;
+    turn.generated_tokens = result.generated_tokens;
+    turn.prompt_ms = result.prompt_ms;
+    turn.decode_ms = result.decode_ms;
+    turn.ttft_ms = result.generated_tokens ? result.ttft_ms : 0;
+    turn.pp_tok_s = per_second(result.prefilled_prompt_tokens, result.prompt_ms);
+    // Tokens produced by decode calls over decode time. The prefill-sampled token has no decode cost.
+    // Sub-microsecond timings (mock sessions) are clamped instead of reporting infinity.
+    turn.tg_tok_s = result.decode_count ? per_second(result.decode_count, std::max(result.decode_ms, 1e-3)) : 0;
+    turn.speculative = result.draft_steps > 0;
+    turn.draft_steps = result.draft_steps;
+    turn.accepted_draft_tokens = result.accepted_draft_tokens;
+    turn.acceptance_rate = result.acceptance_rate;
+    turn.tokens_per_verify = result.tokens_per_verify;
+    turn.image_tokens = result.image_tokens;
+    turn.image_ms = result.image_ms;
+    turn.stop_reason = result.finish_reason;
+    turn.stream = stream;
+    turn.chat = chat;
+    return turn;
+}
+
+ServerTelemetry::ServerTelemetry(ServerModelInfo info, std::function<HardwareProfile()> hardware,
+                                 std::chrono::milliseconds hardware_cache)
+    : info_(std::move(info)), hardware_(std::move(hardware)), hardware_cache_(hardware_cache) {}
+
+void ServerTelemetry::begin() {
+    std::lock_guard lock(mutex_);
+    busy_ = true;
+}
+
+void ServerTelemetry::finish(const ServerTurn& turn) {
+    std::lock_guard lock(mutex_);
+    busy_ = false;
+    ++total_requests_;
+    prompt_tokens_ += turn.prompt_tokens;
+    generated_tokens_ += turn.generated_tokens;
+    history_.push_back(turn);
+    while (history_.size() > history_limit) history_.pop_front();
+}
+
+void ServerTelemetry::fail() {
+    std::lock_guard lock(mutex_);
+    busy_ = false;
+    ++total_requests_;
+    ++failed_requests_;
+}
+
+ServerStatusSnapshot ServerTelemetry::snapshot(std::size_t pending_requests) const {
+    ServerStatusSnapshot out;
+    out.model = info_;
+    // Keep the idle check and the provider call under the same lock as begin().
+    std::lock_guard lock(mutex_);
+    if (hardware_) {
+        const auto now = Clock::now();
+        if (!busy_ && (!cached_ || now - cached_at_ >= hardware_cache_)) {
+            try {
+                cached_ = hardware_();
+            } catch (const std::exception&) {
+                // Keep the previous sample; a failed refresh retries after the cache interval.
+            }
+            cached_at_ = now;
+        }
+        if (cached_) {
+            const auto& h = *cached_;
+            out.hardware_known = true;
+            out.ram_total = h.total_ram;
+            out.ram_available = h.available_ram;
+            out.commit_available = h.available_commit;
+            out.commit_limit = h.commit_limit;
+            out.logical_threads = h.threads;
+            for (const auto& gpu : h.gpus) {
+                ServerGpuStatus g;
+                g.hip_ordinal = gpu.hip_ordinal;
+                g.name = gpu.name;
+                g.arch = gpu.arch;
+                g.drives_display = gpu.drives_display;
+                g.wddm_known = gpu.wddm_known;
+                g.wddm_nonlocal_known = gpu.wddm_shared_known;
+                g.vram_total = gpu.vram_total;
+                g.vram_free = gpu.vram_free;
+                g.wddm_budget = gpu.wddm_budget;
+                g.wddm_usage = gpu.wddm_usage;
+                g.wddm_nonlocal_budget = gpu.wddm_shared_budget;
+                g.wddm_nonlocal_usage = gpu.wddm_shared_usage;
+                out.gpus.push_back(std::move(g));
+            }
+        }
+    }
+    out.busy = busy_;
+    out.pending_requests = pending_requests;
+    out.total_requests = total_requests_;
+    out.failed_requests = failed_requests_;
+    out.total_prompt_tokens = prompt_tokens_;
+    out.total_generated_tokens = generated_tokens_;
+    out.uptime_seconds = std::chrono::duration<double>(Clock::now() - started_).count();
+    out.history.assign(history_.begin(), history_.end());
+    if (!history_.empty()) {
+        const auto& last = history_.back();
+        out.last_pp_tok_s = last.pp_tok_s;
+        out.last_tg_tok_s = last.tg_tok_s;
+        out.last_ttft_ms = last.ttft_ms;
+        out.last_acceptance_rate = last.acceptance_rate;
+        out.last_tokens_per_verify = last.tokens_per_verify;
+    }
+    return out;
+}
+
+std::string status_json(const ServerStatusSnapshot& s) {
+    const auto& m = s.model;
+    Array gpu_ids, rationale, gpus, history;
+    for (const auto id : m.gpu_ids) gpu_ids.push_back(integer(id));
+    for (const auto& line : m.rationale) rationale.push_back(line);
+    for (const auto& g : s.gpus) {
+        gpus.push_back(Object{{"hip_ordinal", integer(g.hip_ordinal)}, {"name", g.name}, {"arch", g.arch},
+            {"drives_display", g.drives_display}, {"wddm_known", g.wddm_known},
+            {"wddm_nonlocal_known", g.wddm_nonlocal_known}, {"vram_total", integer(g.vram_total)},
+            {"vram_free", integer(g.vram_free)}, {"wddm_budget", integer(g.wddm_budget)},
+            {"wddm_usage", integer(g.wddm_usage)}, {"wddm_nonlocal_budget", integer(g.wddm_nonlocal_budget)},
+            {"wddm_nonlocal_usage", integer(g.wddm_nonlocal_usage)}});
+    }
+    for (const auto& turn : s.history) history.push_back(turn_json(turn));
+    Object model{{"name", m.model_name}, {"family", m.family}, {"context", integer(m.context)},
+        {"max_batch", integer(m.max_batch)}, {"vocab_size", integer(m.vocab_size)},
+        {"draft_model", m.draft_model}, {"vision_model", m.vision_model}, {"speculative_active", m.speculative_active}, {"mode", m.mode},
+        {"threads", integer(m.threads)}, {"cpu_isa", m.cpu_isa}, {"gpu_ids", std::move(gpu_ids)},
+        {"rationale", std::move(rationale)}};
+    Object hardware{{"known", s.hardware_known}, {"gpus", std::move(gpus)},
+        {"host", Object{{"ram_total", integer(s.ram_total)}, {"ram_available", integer(s.ram_available)},
+                        {"commit_available", integer(s.commit_available)},
+                        {"commit_limit", integer(s.commit_limit)},
+                        {"logical_threads", integer(s.logical_threads)}}}};
+    Object metrics{{"busy", s.busy}, {"pending_requests", integer(s.pending_requests)},
+        {"total_requests", integer(s.total_requests)}, {"failed_requests", integer(s.failed_requests)},
+        {"total_prompt_tokens", integer(s.total_prompt_tokens)},
+        {"total_generated_tokens", integer(s.total_generated_tokens)},
+        {"uptime_seconds", real(s.uptime_seconds)}, {"last_pp_tok_s", real(s.last_pp_tok_s)},
+        {"last_tg_tok_s", real(s.last_tg_tok_s)}, {"last_ttft_ms", real(s.last_ttft_ms)},
+        {"last_acceptance_rate", real(s.last_acceptance_rate)},
+        {"last_tokens_per_verify", real(s.last_tokens_per_verify)}};
+    return json::serialize(Object{{"object", "mofu.status"}, {"version", m.version.empty() ? "unknown" : m.version},
+        {"model", std::move(model)}, {"hardware", std::move(hardware)}, {"metrics", std::move(metrics)},
+        {"history", std::move(history)}});
+}
+
+HttpResponse api_error(unsigned status, std::string_view message) {
+    return response(status, {{"error", Object{{"message", message}, {"type", "invalid_request_error"}}}});
+}
+
+OpenAiApi::OpenAiApi(const Tokenizer& tokenizer, std::string model, std::size_t context, std::string api_key)
+    : tokenizer_(tokenizer), model_(std::move(model)), api_key_(std::move(api_key)), context_(context) {}
+
+void OpenAiApi::set_vision(VisionEncoder* encoder) {
+    if (encoder) {
+        const auto ids = tokenizer_.encode(encoder->config().pad, false);
+        if (ids.size() != 1 || !tokenizer_.is_control(ids.front()))
+            throw std::invalid_argument("the model's vocabulary has no " + encoder->config().pad +
+                                        " token; this mmproj belongs to another model");
+        image_token_ = ids.front();
+    }
+    vision_ = encoder;
+}
+
+std::variant<HttpResponse, CompletionRequest> OpenAiApi::prepare(const HttpRequest& request) const {
+    if (request.body.size() > max_body())
+        return api_error(413, "request body exceeds " + std::to_string(max_body() >> 20) + " MiB");
+    if (api_key_.empty()) {
+        if (!host_allowed(request))
+            return api_error(403, "Host is not localhost or an IP address; set --api-key or --allow-origin");
+        if (!origin_allowed(request))
+            return api_error(403, "cross-origin request refused; set --api-key or --allow-origin");
+    }
+    if (request.method == "OPTIONS") return HttpResponse{204, {}};
+    // The UI page carries no secrets; it asks for the key and sends it on API calls.
+    if (request.method == "GET" && (request.path == "/" || request.path == "/index.html"))
+        return HttpResponse{200, dashboard_ui_html(), std::string(html_content_type)};
+    if (request.method == "GET" && request.path == "/favicon.ico") return HttpResponse{204, {}};
+    if (!authorized(request)) return api_error(401, "invalid bearer token");
+    if (request.method == "GET" && request.path == "/api/status") {
+        auto snapshot = status_ ? status_() : ServerStatusSnapshot{};
+        if (snapshot.model.model_name.empty()) snapshot.model.model_name = model_;
+        if (!snapshot.model.context) snapshot.model.context = context_;
+        return HttpResponse{200, status_json(snapshot)};
+    }
+    if (request.method == "GET" && request.path == "/health")
+        return response(200, {{"status", "ok"}, {"model", model_}});
+    if (request.method == "GET" && request.path == "/v1/models")
+        return response(200, {{"object", "list"},
+                             {"data", Array{Object{{"id", model_}, {"object", "model"}, {"owned_by", "mofu"}}}}});
+
+    CompletionRequest completion;
+    completion.chat = request.path == "/v1/chat/completions";
+    if (request.method != "POST" || (!completion.chat && request.path != "/v1/completions"))
+        return api_error(404, "unknown endpoint");
+
+    try {
+        const auto root = json::parse(request.body);
+        const auto& object = require<Object>(&root, "request body must be a JSON object");
+        auto& generation = completion.generation;
+        generation.context = context_;
+        if (const auto* stream = option(object, "stream"))
+            completion.stream = require<bool>(stream, "stream must be a boolean");
+        // max_completion_tokens replaces the deprecated max_tokens in the chat API.
+        const char* limit_key = option(object, "max_completion_tokens") ? "max_completion_tokens" : "max_tokens";
+        const bool explicit_limit = option(object, limit_key) != nullptr;
+        read_number(object, limit_key, generation.max_tokens);
+        if (option(object, "n")) {
+            unsigned n = 0;
+            read_number(object, "n", n);
+            if (n != 1) throw std::invalid_argument("n must be 1; one completion is generated per request");
+        }
+        if (const auto* tools = option(object, "tools")) {
+            const auto* list = tools->get_if<Array>();
+            if (!list) throw std::invalid_argument("tools must be an array");
+            if (!list->empty()) throw std::invalid_argument("tool calling is not supported");
+        }
+        if (const auto* format = option(object, "response_format")) {
+            const auto& spec = require<Object>(format, "response_format must be an object");
+            const auto* type = option(spec, "type");
+            if (type && require<std::string>(type, "response_format type must be a string") != "text")
+                throw std::invalid_argument("only response_format type 'text' is supported");
+        }
+        read_number(object, "temperature", generation.sampler.temperature);
+        read_number(object, "top_p", generation.sampler.top_p);
+        read_number(object, "top_k", generation.sampler.top_k);
+        read_number(object, "min_p", generation.sampler.min_p);
+        read_number(object, "repeat_penalty", generation.sampler.repeat_penalty);
+        read_number(object, "seed", generation.sampler.seed);
+        if (generation.sampler.temperature < 0) throw std::invalid_argument("temperature must be non-negative");
+        (void)Sampler(generation.sampler);
+        if (const auto* stop = option(object, "stop")) {
+            if (const auto* text = stop->get_if<std::string>()) generation.stop_strings.push_back(*text);
+            else for (const auto& item : require<Array>(stop, "stop must be a string or array of strings"))
+                generation.stop_strings.push_back(require<std::string>(&item, "stop entries must be strings"));
+        }
+
+        std::string text;
+        std::vector<ChatMessage> chat;
+        if (completion.chat) {
+            const auto& messages = require<Array>(field(object, "messages"), "messages must be an array");
+            if (messages.empty()) throw std::invalid_argument("messages must not be empty");
+            chat.reserve(messages.size());
+            std::function<std::string(std::string_view)> image;
+            if (vision_) image = [&](std::string_view url) {
+                if (generation.images.size() == max_prompt_images)
+                    throw std::invalid_argument("a request holds at most " + std::to_string(max_prompt_images) + " images");
+                const auto& c = vision_->config();
+                // Half the context stays free for text and the answer.
+                const auto limit = std::min<std::size_t>(vision_->max_tokens(), std::max<std::size_t>(context_ / 2, 1));
+                generation.images.push_back({0, prepare_image(c, image_file(url), std::uint32_t(limit))});
+                return c.begin + c.pad + c.end;
+            };
+            for (const auto& item : messages) {
+                const auto& message = require<Object>(&item, "messages entries must be objects");
+                auto role = require<std::string>(field(message, "role"), "message role must be a string");
+                // OpenAI's newer "developer" role carries system instructions.
+                if (role == "developer") role = "system";
+                if (role == "tool" || role == "function")
+                    throw std::invalid_argument("tool and function messages are not supported");
+                chat.push_back({std::move(role), message_content(field(message, "content"), image)});
+            }
+            text = format_chat(tokenizer_, chat);
+        } else {
+            const auto* prompt = field(object, "prompt");
+            // OpenAI also accepts a batch of prompts; one completion per request means a batch of one.
+            if (const auto* batch = prompt ? prompt->get_if<Array>() : nullptr) {
+                if (batch->size() != 1) throw std::invalid_argument("prompt arrays must hold exactly one string");
+                prompt = &batch->front();
+            }
+            text = require<std::string>(prompt, "prompt must be a string");
+        }
+        generation.prompt_tokens = tokenizer_.encode_prompt(text);
+        if (completion.chat) generation.reply_header = reply_header_tokens(tokenizer_, chat, text, generation.prompt_tokens);
+        if (vision_) place_images(generation, image_token_);
+        const auto prompt = generation.prompt_tokens.size();
+        if (!prompt || prompt > context_ || (prompt == context_ && generation.max_tokens) ||
+            (explicit_limit && generation.max_tokens > context_ - prompt))
+            throw std::invalid_argument("prompt and max_tokens must fit within the session context");
+        return completion;
+    } catch (const std::invalid_argument& e) {
+        return api_error(400, e.what());
+    }
+}
+
+bool OpenAiApi::authorized(const HttpRequest& request) const {
+    if (api_key_.empty()) return true;
+    const std::string_view authorization(request.authorization);
+    // The auth scheme is case-insensitive (RFC 9110).
+    return authorization.size() > 7 && lower_ascii(authorization.substr(0, 7)) == "bearer " &&
+           same_secret(authorization.substr(7), api_key_);
+}
+
+void OpenAiApi::set_allowed_origins(std::vector<std::string> origins) {
+    allowed_origins_ = normalize_allowed_origins(std::move(origins));
+}
+
+std::vector<std::string> normalize_allowed_origins(std::vector<std::string> origins) {
+    for (auto& origin : origins) {
+        origin = lower_ascii(origin);
+        while (origin.ends_with('/')) origin.pop_back();
+        if (origin != "*" && origin != "null" && authority_host(origin_authority(origin)).empty())
+            throw std::invalid_argument("allowed origin must be *, null or http(s)://host[:port]: " + origin);
+    }
+    return origins;
+}
+
+bool OpenAiApi::host_allowed(const HttpRequest& request) const {
+    if (!request.host) return true; // Non-browser clients; browsers always send Host.
+    const auto host = lower_ascii(authority_host(*request.host));
+    if (host.empty()) return false;
+    if (loopback_host(host) || ip_literal(host)) return true;
+    return std::ranges::any_of(allowed_origins_, [&](const std::string& origin) {
+        return origin == "*" || authority_host(origin_authority(origin)) == host;
+    });
+}
+
+bool OpenAiApi::origin_allowed(const HttpRequest& request) const {
+    if (!request.origin) return true; // Same-origin navigations and non-browser clients.
+    const auto origin = lower_ascii(*request.origin);
+    if (std::ranges::any_of(allowed_origins_, [&](const std::string& o) { return o == "*" || o == origin; }))
+        return true;
+    const auto authority = origin_authority(origin);
+    if (authority.empty()) return false; // "null" (file://, sandboxed frames) and other schemes.
+    if (loopback_host(authority_host(authority))) return true;
+    // The page this server served itself, reached through an address that passed host_allowed.
+    return request.host && lower_ascii(*request.host) == authority;
+}
+
+std::string OpenAiApi::cors_origin(const HttpRequest& request) const {
+    if (!api_key_.empty()) return "*";
+    if (std::ranges::find(allowed_origins_, "*") != allowed_origins_.end()) return "*";
+    if (!request.origin || !host_allowed(request) || !origin_allowed(request)) return {};
+    return *request.origin;
+}
+
+HttpResponse OpenAiApi::complete(Session& session, SpeculativeSession* spec, const CompletionRequest& request,
+                               const std::atomic<bool>& cancel, ServerTurn* turn) const {
+    const auto result = generate(session, tokenizer_, request.generation, {}, &cancel, spec, vision_);
+    const auto metrics = make_turn(result, request.generation.prompt_tokens.size(), request.chat, false);
+    if (turn) *turn = metrics;
+    auto body = completion_base(model_, request.chat, false);
+    Object choice{{"index", integer(0)}, {"finish_reason", result.finish_reason}};
+    if (request.chat) choice["message"] = Object{{"role", "assistant"}, {"content", result.text}};
+    else {
+        choice["text"] = result.text;
+        choice["logprobs"] = nullptr;
+    }
+    body["choices"] = Array{std::move(choice)};
+    body["usage"] = usage(request.generation.prompt_tokens.size(), result.generated_tokens);
+    body["timings"] = timings(metrics);
+    return response(200, std::move(body));
+}
+
+void OpenAiApi::stream(Session& session, SpeculativeSession* spec, const CompletionRequest& request,
+                       std::atomic<bool>& cancel, const std::function<bool(std::string_view)>& sink,
+                       ServerTurn* turn) const {
+    auto body = completion_base(model_, request.chat, true);
+    const auto send = [&](std::string_view frame) {
+        if (cancel.load(std::memory_order_relaxed)) return false;
+        if (sink(frame)) return true;
+        cancel.store(true, std::memory_order_relaxed);
+        return false;
+    };
+    const auto chunk = [&](Object choice) {
+        choice["index"] = integer(0);
+        body["choices"] = Array{std::move(choice)};
+        return send("data: " + json::serialize(body) + "\n\n");
+    };
+
+    if (request.chat && !chunk({{"delta", Object{{"role", "assistant"}}}, {"finish_reason", nullptr}})) return;
+    const auto result = generate(session, tokenizer_, request.generation, [&](std::string_view piece) {
+        if (request.chat) chunk({{"delta", Object{{"content", piece}}}, {"finish_reason", nullptr}});
+        else chunk({{"text", piece}, {"logprobs", nullptr}, {"finish_reason", nullptr}});
+    }, &cancel, spec, vision_);
+    const auto metrics = make_turn(result, request.generation.prompt_tokens.size(), request.chat, true);
+    if (turn) *turn = metrics;
+    if (cancel.load(std::memory_order_relaxed)) return;
+    body["usage"] = usage(request.generation.prompt_tokens.size(), result.generated_tokens);
+    body["timings"] = timings(metrics);
+    Object final{{"finish_reason", result.finish_reason}};
+    if (request.chat) final["delta"] = Object{};
+    else {
+        final["text"] = "";
+        final["logprobs"] = nullptr;
+    }
+    if (chunk(std::move(final))) send("data: [DONE]\n\n");
+}
+} // namespace rdna4

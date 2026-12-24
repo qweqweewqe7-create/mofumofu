@@ -1,0 +1,16 @@
+{
+  "version":"0.2.0",
+  "device":"RX 9070 XT gfx1201",
+  "scope":"Single-GPU calibration and one matrix per model with synthetic inputs. No token generation.",
+  "final_launcher_run":{"elapsed_seconds":1.44522,"cpu_isa":"avx512bw","chosen_threads":32,"ram_read_GBs":79.5097,"H2D_GBs":54.2524,"D2H_GBs":55.1361,"D2D_read_plus_write_GBs":622.928,"FP16_GEMV_GBs":640.314},
+  "method":"Host steady_clock through GPU completion. GB/s decimal. Each weight probe uses 11 groups of 32 launches after warmup. CPU double accumulation reference; all rows checked. Earlier copy event-only timing discarded.",
+  "weight_probes":[
+    {"model":"Gemma 4 31B","type":"Q4_K","tensor":"blk.0.attn_k.weight","shape":[4096,5376],"rel_l2":2.40864e-7,"median_us":27.3281},
+    {"model":"DeepSeek V4.1 Flash","type":"Q8_0","tensor":"blk.0.attn_kv.weight","shape":[512,5120],"rel_l2":1.17173e-7,"median_us":13.1938},
+    {"model":"GLM 5.3 Flash","type":"Q4_K","tensor":"blk.45.ffn_gate_exps.weight","slice":0,"shape":[2048,4096],"rel_l2":2.0178e-7,"median_us":13.1562},
+    {"model":"QFN","type":"Q4_K","tensor":"blk.0.attn_gate.weight","shape":[6144,2560],"rel_l2":1.86732e-7,"median_us":20.5219},
+    {"model":"Qwen4 35B","type":"Q4_K","tensor":"blk.0.ffn_gate_exps.weight","slice":0,"shape":[512,2048],"rel_l2":1.6418e-7,"median_us":5.26875}
+  ],
+  "q8_0_AB":{"sequence":"AB BA AB BA AB","one_wave_us":[74.7375,48.75,48.7,49.5656,49.6781],"eight_waves_us":[13.4,13.3469,12.9656,13.0687,13.1938]},
+  "limitations":"Separate runs, no controlled GPU clock. CPU thread recommendation varied from 16 to 32. Only the DeepSeek probe has a 5-pair comparison. No comparison to an external engine."
+}
