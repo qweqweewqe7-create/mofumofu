@@ -13,6 +13,7 @@ add_library(deepseek_backend STATIC ${gpu_d} ${d}/platform_win32.cpp
   ${d}/cpu_experts_avx2.cpp ${d}/cpu_experts_avxvnni.cpp ${d}/cpu_experts_scalar_q8k.cpp
   ${d}/cpu_experts.cpp ${d}/cpu_experts_prefill.cpp ${d}/engine.cpp
   ${d}/engine_batch.cpp ${d}/engine_prefill.cpp ${d}/expert_stager.cpp ${d}/prefill_streamer.cpp)
+target_include_directories(deepseek_backend PRIVATE include)
 # CPU expert kernel tables (cpu_experts_isa.hpp): one translation unit per ISA, selected at runtime by
 # CPUID + XGETBV in the baseline cpu_experts_scalar_q8k.cpp (no ISA flags there).
 set_source_files_properties(${d}/cpu_experts_avx512.cpp PROPERTIES
@@ -45,7 +46,7 @@ include(cmake/Gemma4Moe.cmake)
 set_source_files_properties(backends/vision/kernels.hip PROPERTIES LANGUAGE CXX
   COMPILE_OPTIONS "-x;hip;${flags};-O3;-ffast-math;-fno-gpu-rdc")
 add_library(vision_backend STATIC backends/vision/kernels.hip backends/vision/weights.cpp
-  backends/vision/encoder.cpp backends/vision/qwen.cpp backends/vision/gemma.cpp)
+  backends/vision/encoder.cpp backends/vision/prenorm.cpp backends/vision/gemma.cpp)
 target_link_libraries(vision_backend PUBLIC rdna4 hip::host)
 target_compile_definitions(vision_backend PRIVATE __HIP_PLATFORM_AMD__ NOMINMAX _CRT_SECURE_NO_WARNINGS WIN32_LEAN_AND_MEAN)
 target_link_options(vision_backend INTERFACE ${flags})

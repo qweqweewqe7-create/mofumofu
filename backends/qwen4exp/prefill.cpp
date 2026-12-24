@@ -2,6 +2,7 @@
 // same expert share its weights. The host sorts the routes of each layer, so it sees which experts the batch needs.
 #include "impl.hpp"
 
+#include <rdna4/runtime/image_batch.hpp>
 #include <cstring>
 
 namespace qx {
@@ -194,6 +195,7 @@ void EngineImpl::batch_experts(int l, int M) {
         if (!uses) continue;
         const Key key{l, e};
         cache_->use(key, stats_.steps, weight * float(uses));
+        count_uses(key, float(uses));
         stats_.batch_routes += std::uint64_t(uses);
         if (cache_->slot(key) >= 0) {
             stats_.batch_hits += std::uint64_t(uses);
@@ -279,15 +281,11 @@ void EngineImpl::batch(std::span<const std::int32_t> tokens, std::size_t behind)
         int first, count;
     };
     std::vector<Part> pictures;
-    for (const auto& image : images_) {
-        const int first = std::max(int(image.begin) - pos_, 0), last = std::min(int(image.begin + image.tokens()) - pos_, M);
-        if (first >= last) continue;
-        if (!image.rows) throw std::invalid_argument("image embeddings are missing");
-        std::memcpy(host.images.host<float>() + std::size_t(first) * E, image.rows + std::size_t(pos_ + first - int(image.begin)) * E,
-                    std::size_t(last - first) * E * sizeof(float));
-        std::fill_n(history_.begin() + pos_ + first, last - first, std::int32_t(c_.image_token));
-        pictures.push_back({first, last - first});
-    }
+    rdna4::runtime::for_image_cells(images_, pos_, M, E, [&](std::size_t first, const float* rows, std::size_t count) {
+        std::memcpy(host.images.host<float>() + first * E, rows, count * E * sizeof(float));
+        std::fill_n(history_.begin() + pos_ + first, count, std::int32_t(c_.image_token));
+        pictures.push_back({int(first), int(count)});
+    });
     const auto place_images = [&](float* x, int streams, int from) {
         for (auto p : pictures) {
             if (p.first < from) p.count -= from - p.first, p.first = from;
@@ -382,15 +380,22 @@ void EngineImpl::prefill(std::span<const std::int32_t> tokens) {
         step(tokens.first(1), true, {});
         tokens = tokens.subspan(1);
     }
-    if (tokens.size() > std::size_t(2 * kMaxRows) && opt_.batch) {
+    if (const auto length = tokens.size(); length > std::size_t(2 * kMaxRows) && opt_.batch) {
         borrow(int(align_up(std::min(tokens.size(), std::size_t(opt_.batch)), kTileRows)));
         while (tokens.size() > std::size_t(kMaxRows)) {
             ++stats_.steps;
             const auto part = std::min(tokens.size(), std::size_t(batch_.rows));
             batch(tokens.first(part), tokens.size() - part);
+            age_uses(int(part));
             tokens = tokens.subspan(part);
         }
         give_back();
+        if (peer_) {
+            patches_end_ = 0;
+            move_many(int(std::min<std::size_t>(length / 8, kMoves / 2)));
+            send_patches();
+            ok(hipStreamSynchronize(stream_), "expert table"); // The next step writes the list again.
+        }
     }
     for (std::size_t part; !tokens.empty(); tokens = tokens.subspan(part)) {
         part = std::min(tokens.size(), std::size_t(kMaxRows));

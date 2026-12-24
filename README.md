@@ -6,7 +6,7 @@
 
 **A native Windows GGUF inference engine for AMD Radeon RDNA 4 GPUs, with a built-in web UI and an OpenAI-compatible API.**
 
-[![Release v0.2.0](https://img.shields.io/badge/release-v0.2.0-f0604d)](https://github.com/qweqweewqe7-create/mofumofu/releases/tag/v0.2.0)
+[![Release v0.2.1](https://img.shields.io/badge/release-v0.2.1-f0604d)](https://github.com/qweqweewqe7-create/mofumofu/releases/tag/v0.2.1)
 ![Windows x64](https://img.shields.io/badge/Windows-x64-0078d4)
 ![AMD RDNA 4 gfx1200 / gfx1201](https://img.shields.io/badge/AMD_RDNA_4-gfx1200%2F1201-c8102e)
 ![ROCm 10.4 bundled](https://img.shields.io/badge/ROCm_10.4-bundled-2d7d46)
@@ -14,7 +14,7 @@
 
 **English** | [한국어](README.ko.md)
 
-**[Download v0.2.0](https://github.com/qweqweewqe7-create/mofumofu/releases/tag/v0.2.0)** · [Quick start](#quick-start) · [Performance](#performance) · [Supported models](#supported-models) · [Current limits](#current-limits)
+**[Download v0.2.1](https://github.com/qweqweewqe7-create/mofumofu/releases/tag/v0.2.1)** · [Quick start](#quick-start) · [Performance](#performance) · [Supported models](#supported-models) · [Current limits](#current-limits)
 
 </div>
 
@@ -26,16 +26,16 @@
 
 ## Highlights
 
-- **Fast on a single 16 GB card.** Gemma 4 26B A4B reaches **172.9 tok/s** in 4K chat on one RX 9070 XT and starts answering a 32K follow-up in **123 ms** — outpacing `llama.cpp` Vulkan and ROCm.
-- **Native MoE engine for 64 GB PCs.** Built-in `qwen4exp` runner drives **Qwen4-35B-A3B** at **132–134 tok/s** (**163–164 tok/s** with its built-in MTP layer) and **Qwen3.8-Flash-Next (QFN)** at **73 tok/s** (**82–92 tok/s** with DFlash-2) on one 16 GB GPU.
+- **Fast on a single 16 GB card.** On one RX 9070 XT, Gemma 4 26B A4B writes **291 tok/s** with its MTP draft, against 222 tok/s for the best `llama.cpp` setup on the same inputs.
+- **Native MoE engine for 64 GB PCs.** The built-in `qwen4exp` engine runs **Qwen4-35B-A3B** at **155 tok/s** and **Qwen3.8-Flash-Next (QFN)** at **95 tok/s** on one 16 GB GPU, both with drafts. A second RDNA 4 GPU takes QFN to **126 tok/s**.
 - **Speculative decoding in normal chat.** Gemma 4 / Qwen4 / NemoChonk MTP drafts and Muse-Glimmer / QFN DFlash-2 drafts all work with `temperature`, `top_k`, `top_p`, `min_p` and `repeat_penalty`. Exact rejection sampling preserves the target model's output distribution.
-- **Image input (`--mmproj`).** Built-in vision encoder support in `mofu serve` (web UI and OpenAI API) for **Gemma 4 26B/31B**, **Qwen4-35B-A3B**, and **Qwen3.8-Flash-Next**.
+- **Tool calling and image input.** The OpenAI API answers with `tool_calls` for every chat model, streamed or not, and works with clients such as Open WebUI. With `--mmproj`, **Gemma 4 26B/31B**, **Qwen4-35B-A3B**, **Qwen3.8-Flash-Next**, **Muse-Glimmer** and **NemoChonk** also read images.
 - **Long context without the short-chat penalty.** Gemma 4 26B with `--ctx 262144` still runs at **174 tok/s** on a 4K prompt — KV memory grows only as the conversation does. Mixed dual-GPU setups (RX 9070 XT + RX 9060 XT) are also supported.
-- **One ~64 MB download.** Engine, web UI, API server, ROCm 10.4 runtime and Visual C++ runtime ship in a single standalone ZIP — no toolkit installation required.
+- **One ~66 MB download.** Engine, web UI, API server, ROCm 10.4 runtime and Visual C++ runtime ship in a single standalone ZIP — no toolkit installation required.
 
 ## Quick Start
 
-1. Download **`mofu-0.2.0-win64-rdna4-standalone.zip`** (~64 MB) from the [v0.2.0 release](https://github.com/qweqweewqe7-create/mofumofu/releases/tag/v0.2.0) and unzip it. All you need besides is a current AMD graphics driver. *(Binaries are not code-signed, so Windows SmartScreen may show a one-time warning on first run.)*
+1. Download **`mofu-0.2.1-win64-rdna4-standalone.zip`** (~66 MB) from the [v0.2.1 release](https://github.com/qweqweewqe7-create/mofumofu/releases/tag/v0.2.1) and unzip it. All you need besides is a current AMD graphics driver. *(Binaries are not code-signed, so Windows SmartScreen may show a one-time warning on first run.)*
 2. Download a GGUF model (models are not included in the ZIP). On a single 16 GB GPU, [`gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf`](https://huggingface.co/unsloth/gemma-4-26B-A4B-it-qat-GGUF/blob/main/gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf) is a great starting point.
 3. Open PowerShell in the unzipped folder:
 
@@ -55,86 +55,70 @@ To enable speculative decoding in chat, download the matching [MTP draft](https:
 
 ## Performance
 
-Unless noted, results are from Windows 11 with a headless **RX 9070 XT 16 GB (`gfx1201`)**. "Dual" adds an **RX 9060 XT 16 GB (`gfx1200`)**. **PP** is prompt processing speed and **TG** is generation speed, both in `tok/s`.
+Speeds are in `tok/s`: **TG** is generation, **PP** is prompt processing. All numbers come from [SpeedBench](https://github.com/gpdev-Pilcothink/SpeedBench), which measures both engines through the same OpenAI API with the same inputs.
 
-![Bar charts for Gemma 4 26B A4B on one RX 9070 XT. mofumofu generates 172.9 tok/s in 4K chat against 162.9 for llama.cpp Vulkan and 118.8 for llama.cpp ROCm. MTP speculative decoding raises chat speed from 186.0 to 245.1 tok/s.](assets/bench-9070xt.svg)
+![Bar charts of generation speed. The tables below hold the same numbers.](assets/speed-021-en.png)
 
-*Top: 4,110-token prompt, 128 output tokens (3-run median). Bottom: separate 12-run suite (five short prompts + one 4K prompt, up to 256 output tokens each); compare 186.0 vs 245.1 tok/s within the bottom suite for MTP speedup.*
+### One RX 9070 XT 16 GB
 
-### Compared with llama.cpp b13578
+| Model | Draft | mofumofu TG | llama.cpp TG | Ratio | mofumofu PP | llama.cpp PP |
+|---|---|---:|---:|---:|---:|---:|
+| **Gemma 4 26B A4B** (`QAT Q4_K_XL`) | MTP | **291** | 222 | **1.31×** | 6,027 | 4,197 |
+| **Qwen4-35B-A3B** (`Q4_K_XL`) | MTP | **154.6** | 69.6 | **2.22×** | 4,369 | 1,437 |
+| **Qwen3.8-Flash-Next** (`IQ3_S`) | DFlash-2 | **95.2** | 21.4 | **4.44×** | 2,288 | 320 |
+| **NemoChonk-Nano-95B** (`MXFP4`) | MTP | **80.1** | 25.9 | **3.09×** | 951 | 1,130 |
+| **Muse-Glimmer-1.5-30B** (`Q4_K_XL`) | — | **35.8** | 37.1 | 0.96× | 1,609 | 1,331 |
+| **DeepSeek-V4.1-Flash** (`IQ2_XXS`) | — | **24.0** | 9.3 | **2.57×** | 320 | 213 |
 
-Gemma 4 26B A4B (`QAT UD-Q4_K_XL`) on a single RX 9070 XT, without a draft model:
+### RX 9070 XT 16 GB + RX 9060 XT 16 GB
 
-| Engine | 4K chat TG | 4K chat TTFT | 32K follow-up TG | 32K follow-up TTFT |
-|---|---:|---:|---:|---:|
-| **mofumofu** (ROCm 10.4) | **172.9 tok/s** | **695 ms** | **165.6 tok/s** | **123 ms** |
-| llama.cpp Vulkan | 162.9 tok/s | 1,004 ms | 140.0 tok/s | 460 ms |
-| llama.cpp ROCm 10.0 | 118.8 tok/s | 858 ms | 109.6 tok/s | 268 ms |
+| Model | Draft | mofumofu TG | llama.cpp TG | Ratio | mofumofu PP | llama.cpp PP |
+|---|---|---:|---:|---:|---:|---:|
+| **Gemma 4 31B** (`QAT Q4_K_XL`) | MTP | **84.5** | 23.1 | **3.66×** | 1,331 | 563 |
+| **Muse-Glimmer-1.5-30B** (`Q4_K_XL`) | DFlash-2 | **110.7** | 52.6 | **2.10×** | 1,548 | 911 |
+| **Qwen3.8-Flash-Next** (`IQ3_S`) | DFlash-2 | **126.1** | — | — | 2,326 | — |
+| **NemoChonk-Nano-95B** (`MXFP4`) | MTP | **72.7** | — | — | 1,066 | — |
+| **DeepSeek-V4.1-Flash** (`IQ2_XXS`) | — | **25.8** | — | — | 428 | — |
+
+- MoE models are meant for one GPU, dense models gain most from two. Qwen3.8-Flash-Next uses the second GPU only with `--secondary ID`; NemoChonk is faster on one card in this test (`--secondary -1`).
+- `—` in a llama.cpp column means not measured.
 
 <details>
-<summary>Test conditions and greedy results</summary>
+<summary>Test conditions</summary>
 
-- All engines used the same GGUF file and prompts, Q8_0 KV, batch 1,024 and 16 CPU threads (`llama.cpp` commit `58b4833a3`; `mofumofu` 0.2.0 pre-release build).
-- **4K chat**: 4,110-token prompt, 128 generated tokens, 1 warmup + 3 measured runs (`temp 0.7, top-k 40, top-p 0.9, min-p 0, repeat penalty 1.0, seed 42`).
-- **32K follow-up**: 32,778-token conversation primed once, then three ~200-token follow-ups. All engines reused the cached prefix (32,784 tokens median).
-- Client-side medians: TTFT runs from HTTP request to first text; TG covers first text to end of stream.
-- **4K greedy**: mofumofu `172.9 tok/s` (`705 ms`), Vulkan `163.7 tok/s` (`1,005 ms`), ROCm `118.9 tok/s` (`857 ms`).
+- Windows 11, 16-core CPU, 192 GB RAM. The RX 9070 XT has no display attached, the RX 9060 XT drives the desktop.
+- Mean of eight workloads with real data (prose, code, JSON, random, literature, pattern, math, reasoning): 2,048 tokens in, up to 256 out, three rounds each after a warm-up, seed 20261224, temperature 0, 32K context, thinking off (NemoChonk always thinks a little).
+- Both engines read the same GGUF files and got the same prompts with the same token counts. For Muse-Glimmer, llama.cpp used a template that writes mofumofu's prompt.
+- Each engine is shown with drafts on or off, whichever was faster. llama.cpp is the official b13578, Vulkan or ROCm, with the fastest settings found (KV type, batch size, memory mapping, expert placement).
+- This llama.cpp build cannot load the DFlash-2 drafter of Qwen3.8-Flash-Next, so its number is without a draft.
 
 </details>
 
-### Speculative decoding
+### Drafts in normal chat
 
-| Model and draft | Setting | Draft off | Draft on | Speedup |
+MTP and DFlash-2 also work with sampling. At `temp 0.7, top-p 0.9` on one RX 9070 XT: Gemma 4 26B 181 → **247**, Qwen4-35B-A3B 133 → **158**, Qwen3.8-Flash-Next 70 → **89**; on both cards: Gemma 4 31B 42.5 → **84**, Muse-Glimmer 47.5 → **66** tok/s. Short chat prompts, up to 256 tokens each. A sampled reply can differ from the one without a draft at the same seed, but it follows the same probability distribution.
+
+### Long context
+
+| Model | GPUs | Prompt | PP | TG |
 |---|---|---:|---:|---:|
-| **Gemma 4 26B + MTP**, single | Greedy | 185.6 | **274.3** | **1.48×** |
-| | `temp 0.7, top-p 0.9` | 186.0 | **245.1** | **1.32×** |
-| | `temp 0.7, top-p 0.9`, repeat penalty 1.1 | 176.5 | **238.5** | **1.35×** |
-| **Gemma 4 31B + MTP**, dual | Five greedy and chat settings | 44 | **83–89** | **1.9–2.0×** |
-| **Qwen4-35B-A3B + built-in MTP**, single | `temp 0` and `0.7` | 132–134 | **163–164** | **1.23×** |
-| **Qwen3.8-Flash-Next (QFN) + DFlash-2**, single | `temp 0` to `1.0` | 73 | **82–92** | **1.12–1.26×** |
+| **Gemma 4 26B A4B** + MTP | Single | 42K | 4,357 | **246–255** |
+| | | 177K | 1,747 | **143–154** |
+| **Qwen4-35B-A3B** + MTP | Single | 44K | 4,099 | **122–147** |
+| | | 184K | 1,982 | **101–115** |
+| **Qwen3.8-Flash-Next** + DFlash-2 | Single | 44K | 2,058 | **54–63** |
+| | | 184K | 1,244 | **53–60** |
+| | Dual | 44K | 2,092 | **74–85** |
+| | | 184K | 1,250 | **70–77** |
+| **NemoChonk-Nano-95B** + MTP | Dual | 34K | 1,022 | **64–73** |
+| | | 143K | 1,133 | **70** |
 
-<details>
-<summary>Measurement notes</summary>
+`--ctx 262144`; the TG range is the first answer after the prompt and the answer to a short follow-up. In 0.2.0, without drafts: Gemma 4 26B wrote 106 tok/s after 256K, Muse-Glimmer 29.9 after 256K on two GPUs, DeepSeek-V4.1-Flash 18.4 after 128K on two GPUs.
 
-- **Gemma 4 26B**: 12 runs of up to 256 tokens per setting via `mofu serve` (five short prompts + one 4K prompt, two seeds each; 53% acceptance in chat).
-- **Gemma 4 31B**: one 200-token CLI run per setting.
-- **Qwen4-35B-A3B** (`UD-Q4_K_XL`, 24 GB) and **QFN** (`IQ3_S`, 45 GB experts): three short prompts via `mofu serve` on a single RX 9070 XT.
-- With a draft active under sampling, the same seed can produce a different token sequence than without one, while preserving the exact same output probability distribution.
-
-</details>
-
-### Throughput across models (4K prompt)
-
-| Model | GPUs | PP (tok/s) | TG (tok/s) | TG with draft |
-|---|---|---:|---:|---:|
-| **Qwen4-35B-A3B** (`UD-Q4_K_XL`) | Single | 4,700–5,300 | **132–134** | **163–164** (built-in MTP) |
-| **Qwen3.8-Flash-Next / QFN** (`IQ3_S`) | Single | 2,890–2,970 | **73.5** | **84.0–90.7** (DFlash-2) |
-| **Muse-Glimmer-1.5-30B** | Single | 1,555 | 36.0 | — |
-| **Muse-Glimmer-1.5-30B** | Dual | 1,600 | 45.6 | **75.1** (DFlash-2, greedy) |
-| **NemoChonk-Nano-95B** | Single | 1,102 | 44.7 | — |
-| **NemoChonk-Nano-95B** | Dual | 1,284 | 49.9 | 50.0–51.7 (MTP-1, greedy) |
-| **DeepSeek-V4.1-Flash** | Dual | 712 | 34.3 | — |
-
-- Planned for a **64 GB RAM PC**, QFN (`IQ3_S`) keeps full speed with 11 GB occupied by other apps, and holds **75–80 tok/s** with 21 GB occupied.
-- `—` means not measured. Draft runs for Muse-Glimmer and NemoChonk used separate greedy prompts from the base TG column; DeepSeek is a warm run with `--placement async`.
-
-### Long context (100K–256K)
-
-| Model | GPUs | Context setting | Prompt | PP (tok/s) | TG (tok/s) |
-|---|---|---:|---:|---:|---:|
-| **Gemma 4 26B A4B** | Single | 262,144 | 4K | 6,207 | **174** |
-| **Gemma 4 26B A4B** | Single | 262,144 | 32K | 4,743 | **165.5** |
-| **Gemma 4 26B A4B** | Single | 262,144 | 256K | 1,597 | **106** |
-| **Muse-Glimmer-1.5-30B** | Single | 100,200 | 100K | 888 | **31.8** |
-| **Muse-Glimmer-1.5-30B** | Dual | 262,144 | 256K | 780 | **29.9** |
-| **NemoChonk-Nano-95B** | Dual | 262,144 | 256K | 1,024 | **50.7** |
-| **DeepSeek-V4.1-Flash** | Dual | 131,072 | 128K | 545 | **18.4** |
-
-Mostly single runs without a draft (Gemma 4K and 32K average two runs); default settings except DeepSeek (`--placement frozen`).
-
-- **Elastic KV (Gemma 4 26B)**: lends unused KV memory to model weights and reclaims it only as the conversation grows — keeping 4K speed at **174 tok/s** instead of 139 tok/s under `--ctx 262144`.
+- **Elastic KV (Gemma 4 26B)**: lends unused KV memory to model weights and takes it back only as the conversation grows, so a large `--ctx` does not slow down short chats.
 - **Packed 4-bit KV (DeepSeek-V4.1-Flash)**: fits 131,072 tokens of KV cache and index keys into **115 MiB**.
 - **Q8_0 KV by default**: enabled on Muse-Glimmer and NemoChonk.
+- **64 GB PCs (simulated)**: planned for 64 GB with `--host-limit` on the 192 GB test PC, Qwen3.8-Flash-Next (`IQ3_S`) kept full speed with 11 GB used by other apps and **75–80 tok/s** with 21 GB. Results from real 32 GB and 64 GB PCs are very welcome.
 
 ## Supported Models
 
@@ -143,9 +127,9 @@ Mostly single runs without a draft (Gemma 4K and 32K average two runs); default 
 | **Gemma 4 26B A4B** | `gemma4` MoE | Yes | Uses 1 GPU | **Yes** | MTP / Lookup | MTP / Lookup |
 | **Gemma 4 31B** | `gemma4` dense | No (20 GB+ needed) | Yes | **Yes** | MTP / Lookup | MTP / Lookup |
 | **Qwen4-35B-A3B** | `qwen4exp` | [Yes](PORTS.md#qfn-and-qwen4-35b-a3b) (64 GB RAM best; 32 GB slower) | — | **Yes** | Built-in MTP | Built-in MTP |
-| **Qwen3.8-Flash-Next (QFN)** | `qwen4exp` | [Yes](PORTS.md#qfn-and-qwen4-35b-a3b) (64 GB RAM mostly free best; 32 GB+ slower) | — ([design](docs/second-gpu-experts.md)) | **Yes** | DFlash-2 | DFlash-2 |
-| **Muse-Glimmer-1.5-30B** | `muse` dense | Yes | Yes | No | DFlash-2 | DFlash-2 / Lookup |
-| **NemoChonk-Nano-95B** | `nemochonk` MoE | Yes | Yes | No | MTP-1 | MTP-1 |
+| **Qwen3.8-Flash-Next (QFN)** | `qwen4exp` | [Yes](PORTS.md#qfn-and-qwen4-35b-a3b) (64 GB RAM mostly free best; 32 GB+ slower) | [With `--secondary ID`](docs/second-gpu-experts.md) | **Yes** | DFlash-2 | DFlash-2 |
+| **Muse-Glimmer-1.5-30B** | `muse` dense | Yes | Yes | **Yes** | DFlash-2 | DFlash-2 / Lookup |
+| **NemoChonk-Nano-95B** | `nemochonk` MoE | Yes | Yes | **Yes** | MTP-1 | MTP-1 |
 | **DeepSeek-V4.1-Flash** | `deepseek41` MoE | Yes (RAM + SSD) | Yes | No | — | Lookup |
 | **Generic Dense** | `llama`, `qwen2`, `qwen3`, `mistral` | Yes (`Q4_0`–`Q8_0`) | Yes | No | — | — |
 
@@ -160,7 +144,7 @@ Mostly single runs without a draft (Gemma 4K and 32K average two runs); default 
 
 - **Chat**: streams replies (with optional image attachments when `--mmproj` is loaded) and shows per-turn speed, TTFT, reused KV tokens and accepted draft tokens. Starts in greedy mode; click **Balanced** for `temperature 0.7`.
 - **Dashboard**: live VRAM usage, Windows memory budgets per GPU, and recent request history.
-- **API**: `/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/health` and `/api/status`, with SSE streaming.
+- **API**: `/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/health` and `/api/status`, with SSE streaming, tool calling (`tool_calls`), and `reasoning_content`.
 
 ```powershell
 # PowerShell 7.3 or later
@@ -174,7 +158,7 @@ With the OpenAI Python SDK, set `base_url="http://127.0.0.1:8080/v1"`. Pass your
 <details>
 <summary>Request compatibility and browser access</summary>
 
-**Requests.** `content` accepts a string, `null`, or an array of `text` and (with `--mmproj`) `image_url` parts. Images must be `data:image/...;base64,` URLs (JPEG, PNG, BMP, or GIF); remote URLs are not fetched. The `developer` role maps to `system`, and `max_completion_tokens` overrides `max_tokens`. Tool calling, `n != 1`, and JSON output formats return `400` with an explanation. Responses include a `timings` object with speed, TTFT, KV reuse and draft stats.
+**Requests.** `content` accepts a string, `null`, or an array of `text` and (with `--mmproj`) `image_url` parts. Images must be `data:image/...;base64,` URLs in any format Windows can decode (JPEG, PNG, WebP, GIF, BMP, TIFF, and HEIC with its codec); remote URLs are not fetched. The `developer` role maps to `system`, and `max_completion_tokens` overrides `max_tokens`. `tools` and `tool_choice` (`auto`, `none`, `required` or one function) work with each model's own call format, and `tool` messages carry the results back. The thinking part of a reply arrives as `reasoning_content`. `n != 1` and JSON output formats return `400` with an explanation. Responses include a `timings` object with speed, TTFT, KV reuse and draft stats.
 
 **Browser access.** Without `--api-key`, browser requests are accepted only from the built-in web UI and loopback origins (`localhost`, `127.x`, `[::1]`), returning `403` for other sites or non-loopback `Host` names. Pass `--allow-origin http://mypc.lan:8080` (`*` allows all) to permit another page. With `--api-key`, any origin sending the key is allowed. Non-browser clients (`curl`, SDKs) omit `Origin`, so only the `Host` check applies.
 
@@ -189,22 +173,25 @@ With the OpenAI Python SDK, set `base_url="http://127.0.0.1:8080/v1"`. Pass your
 # Console chat (/reset, /exit)
 .\mofu.exe $model --chat --temp 0.7 --top-p 0.95 --min-p 0.05
 
-# Image input (Gemma 4, Qwen4-35B-A3B, Qwen3.8-Flash-Next): pass the model's mmproj file
+# Image input: pass the model's mmproj file
 .\mofu.exe serve $model --mmproj D:\models\mmproj-Qwen4-35B-A3B-BF16.gguf
+
+# Qwen3.8-Flash-Next with a second RDNA 4 GPU for experts (IDs from `mofu doctor`)
+.\mofu.exe serve $model --draft D:\models\qwen3.8-flash-next-dflash2.gguf --secondary 0
 
 # Serve with a draft model and full 256K context
 .\mofu.exe serve $model --draft D:\models\mtp-gemma-4-26B-A4B-it.gguf --ctx 262144
 ```
 
-Already have the matching ROCm runtime (`amdhip64_7.dll`) on `PATH` and the [Visual C++ Redistributable](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist)? Download the smaller **`mofu-0.2.0-win64-rdna4-bin.zip`** (~13 MB) instead.
+Already have the matching ROCm runtime (`amdhip64_7.dll`) on `PATH` and the [Visual C++ Redistributable](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist)? Download the smaller **`mofu-0.2.1-win64-rdna4-bin.zip`** (~15 MB) instead.
 
 ## Current Limits
 
 - **Hardware:** Windows 11 with RDNA 4 (`gfx1200`, `gfx1201`) only. Linux is not supported, and 32–64 GB RAM machines were tested via `--host-limit` simulation on a larger host (close other large apps before running Qwen models).
 - **Memory:** Gemma 4 31B does not fit on a single 16 GB card. Driving a monitor from the compute GPU reduces usable VRAM.
 - **Speculative decoding:** MTP, DFlash-2, and Gemma 4 `--draft-lookup` work with sampling. Prompt lookup on other models requires `temperature 0` and `repeat_penalty 1`.
-- **Images:** Gemma 4 26B/31B, Qwen4-35B-A3B and Qwen3.8-Flash-Next only, via `mofu serve` (web UI and API).
-- **API & concurrency:** No tool calling or JSON output mode. Requests share one KV cache and run one at a time; first-time prefill of very long documents can take minutes.
+- **Images:** not for DeepSeek and Generic Dense. Only via `mofu serve` (web UI and API). No audio or video.
+- **API & concurrency:** No JSON output mode. Requests share one KV cache and run one at a time; first-time prefill of very long documents can take minutes.
 
 ## Reference
 
@@ -221,15 +208,15 @@ Already have the matching ROCm runtime (`amdhip64_7.dll`) on `PATH` and the [Vis
 | `--temp F --top-k N --top-p F --min-p F --repeat-penalty F --seed N` | Sampling controls (`--temp 0` uses zero-copy device greedy argmax) |
 | `--stop STR` | Stop generation on string (repeatable) |
 | `--draft FILE` | Speculative draft model (Gemma 4 31B/26B MTP, Muse-Glimmer DFlash-2, QFN DFlash-2, or opt-in NemoChonk MTP). All run with sampling |
-| `--mmproj FILE` | `serve`: image input for Gemma 4 26B/31B, Qwen4-35B-A3B and Qwen3.8-Flash-Next (BF16/F16/F32; ~0.3 GB VRAM and ~1 GB RAM) |
-| `--image-max-tokens N` | Max tokens per image: `8–4096` (default `2048`, ~1450×1450 px); Gemma 4: `70–1024` and `<= --batch` (default `1024`, ~1536×1536 px) |
+| `--mmproj FILE` | `serve`: image input for Gemma 4 26B/31B, Qwen4-35B-A3B, Qwen3.8-Flash-Next (~0.3 GB VRAM and ~1 GB RAM), Muse-Glimmer and NemoChonk (~0.5 GB and ~3.5 GB); BF16/F16/F32 |
+| `--image-max-tokens N` | Max tokens per image: `8–4096` (default `2048`, ~1450×1450 px; Muse-Glimmer on one GPU `1024`); Gemma 4: `70–1024` and `<= --batch` (default `1024`, ~1536×1536 px) |
 | `--vision-device ID` | GPU ordinal used to encode images (default: primary) |
 | `--draft-lookup` | Zero-VRAM prompt-lookup N-gram speculative decoding (Muse 30B, Gemma 4, DeepSeek) |
 | `--muse-split R` | Override Muse TP2 small-GPU share (`0.20..0.50`; default `1/3` for `gfx1200+gfx1201`) |
 | `--skip-calibrate` | Skip first-run calibration prompt and use architecture defaults |
 | `--ctx N --batch N --threads N` | Context length, prefill chunk width, CPU worker threads |
-| `--primary N --secondary M` | Explicit HIP device ordinals (`-1` disables secondary GPU) |
-| `--placement frozen\|async\|epoch` | Expert residency policy for DeepSeek |
+| `--primary N --secondary M` | Explicit HIP device ordinals (`-1` disables secondary GPU). Qwen3.8-Flash-Next uses a second GPU only if you name it |
+| `--placement frozen\|async\|epoch` | Expert residency policy for DeepSeek and NemoChonk |
 | `--host-limit MIB` | Simulate a PC with this much RAM (Qwen models), or cap the RAM budget (other models) |
 | `--plan-only` | Emit JSON placement plan without loading weights |
 | `--tokens ... --steps N --repeat K --json OUT` | Deterministic token-ID benchmark and parity harness |
@@ -293,7 +280,7 @@ ctest --test-dir build-hip --output-on-failure
 ```
 
 - Outputs: `bin\mofu.exe`, `bin\mofu-calibrate.exe`, `bin\mofu-inspect.exe` and test executables. Keep `mofu.exe` and `mofu-calibrate.exe` in the same directory.
-- Package a Release build with `python tools/package_windows.py bin --sdk "$env:ROCM_PATH"` from a Visual Studio prompt (Python 3.10+). It verifies the bundled DLLs against the SDK, smoke-tests the extracted standalone binaries with a clean `PATH`, and writes both ZIPs plus `SHA256SUMS.txt` to `out/mofu-0.2.0` (pass `--out` for a custom folder).
+- Package a Release build with `python tools/package_windows.py bin --sdk "$env:ROCM_PATH"` from a Visual Studio prompt (Python 3.10+). It verifies the bundled DLLs against the SDK, smoke-tests the extracted standalone binaries with a clean `PATH`, and writes both ZIPs plus `SHA256SUMS.txt` to `out/mofu-0.2.1` (pass `--out` for a custom folder).
 - `MOFU_BUNDLE_ROCM=ON` (default) copies the minimal ROCm runtime DLLs beside `mofu.exe`; `MOFU_PATH_PREFIX_MAP=ON` (default) strips checkout paths from compiled `__FILE__` strings.
 
 ## Roadmap

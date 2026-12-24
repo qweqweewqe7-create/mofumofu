@@ -15,6 +15,7 @@
 // Placement: frozen = no promotions (parity), async = production promotions, epoch = promotions published at token
 // boundaries (same token history -> same placement). --reset-mode full restores the init-time placement.
 #include "backend_common.hpp"
+#include <rdna4/prefix_cache.hpp>
 #include "../backends/deepseek41/engine.hpp"
 #include <algorithm>
 #include <charconv>
@@ -90,6 +91,7 @@ public:
     bool epoch = false;
     unsigned verify_width{};
     DeepSeekPlan split;
+    StateCheckpointStore checkpoints{kv_prefix_max_checkpoints()};
 
     unsigned batch_verify_width() const override { return verify_width; }
     void describe_split(PlacementPlan& out) const override { out.backend = split; }
@@ -132,11 +134,28 @@ public:
     }
 
     void clear(ResetMode mode) override {
+        checkpoints.clear();
         ds->reset(mode == ResetMode::Full ? dsv41::ResetScope::Full : dsv41::ResetScope::Kv);
     }
     std::size_t rewind_prefix(std::size_t max_keep, std::size_t) override {
         if (reset_mode == ResetMode::Full) return 0;
-        return ds->rewind(static_cast<int>(max_keep)) ? max_keep : 0;
+        const auto kept = ds->rewind(static_cast<int>(max_keep));
+        if (kept > 0) {
+            checkpoints.prune_after(static_cast<std::size_t>(kept));
+            return static_cast<std::size_t>(kept);
+        }
+        const auto* saved = checkpoints.find_best(max_keep);
+        if (!saved || !ds->restore_window(saved->blob, static_cast<int>(saved->pos))) return 0;
+        const auto pos = saved->pos;
+        checkpoints.prune_after(pos);
+        return pos;
+    }
+    // Recent keys and values live in a ring that later tokens overwrite.
+    bool needs_checkpoints() const override { return checkpoints.max_slots() && reset_mode != ResetMode::Full; }
+    void save_checkpoint() override {
+        auto blob = checkpoints.buffer(ds->window_bytes());
+        ds->save_window(blob);
+        checkpoints.save(static_cast<std::size_t>(ds->pos()), std::move(blob));
     }
     void forward(std::span<const Id> ids, unsigned, std::span<float> logits) override {
         std::string error;

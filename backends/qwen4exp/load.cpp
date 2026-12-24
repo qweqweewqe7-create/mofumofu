@@ -1,5 +1,6 @@
 #include "impl.hpp"
 
+#include <rdna4/runtime/device_clear.hpp>
 #include <cstring>
 #include <map>
 #include <numeric>
@@ -234,7 +235,7 @@ void EngineImpl::load_dense() {
     candidates_ = dense_.of<Candidates>(1);
     candidates_host_ = Pinned(sizeof(Candidates));
     pick_ = dense_.take(std::size_t(M) * kPickScratch);
-    ok(hipMemset(pick_, 0, std::size_t(M) * kPickScratch), "scratch");
+    ok(rdna4::runtime::clear_device(pick_, std::size_t(M) * kPickScratch), "scratch");
     index_q_ = rows(std::size_t(kIndexHeads) * kIndexDim);
     pool_score_ = rows(std::size_t(opt_.context) / kPool + 1);
     pool_list_ = dense_.of<int>(std::size_t(M) * kListed);
@@ -247,8 +248,8 @@ void EngineImpl::load_dense() {
     jobs_ = dense_.of<Job>(std::size_t(M) * c_.top + 1);
     logits_ = rows(std::size_t(c_.vocab));
     ids_ = dense_.of<int>(std::size_t(c_.layers) * M * c_.top);
-    counter_ = dense_.of<unsigned>(1);
-    ok(hipMemset(counter_, 0, sizeof(unsigned)), "scratch");
+    meeting_ = dense_.of<Meeting>(1);
+    ok(rdna4::runtime::clear_device(meeting_, sizeof(Meeting)), "scratch");
     partial_ = dense_.of<float>(attn_scratch(M, c_.heads, kListed / kChunkPools));
     io_ = Pinned(sizeof(Io));
     if (opt_.times) stamps_ = Pinned(65536 * sizeof(std::uint64_t));
@@ -361,7 +362,7 @@ void EngineImpl::load_experts() {
             left -= part;
         }
     }
-    patches_ = Pinned(std::size_t(2 * lend_slots_ + 1 + kSaves) * sizeof(Patch));
+    patches_ = Pinned(Bytes(2 * lend_slots_ + 1 + kSaves + (opt_.peer < 0 ? 0 : c_.experts * layers)) * sizeof(Patch));
     cache_ = std::make_unique<ExpertCache>(c_.experts, kind_of, count);
     // Without a profile every layer gets the same share.
     std::vector<std::uint64_t> table(std::size_t(layers) * experts);
@@ -382,6 +383,10 @@ void EngineImpl::load_experts() {
             }
     ok(hipStreamSynchronize(copies_), "expert upload");
     upload(table_, table.data(), table.size() * sizeof(std::uint64_t));
+    open_peer(kind_of);
+    if (peer_) {
+        fill_peer();
+    }
     stats_.slots = std::size_t(std::accumulate(count.begin(), count.end(), 0));
     stats_.experts = table.size();
     stats_.vram = dense_.total() + slots_.total();

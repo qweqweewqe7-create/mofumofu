@@ -100,6 +100,8 @@ struct Qwen4ExpPlan {
     Bytes vram_reserve_bytes{}, expert_cache_bytes{};
     // Host memory for experts, pinned and all of it. Experts without room there and in VRAM stay in the file.
     Bytes host_pinned_bytes{}, host_arena_bytes{};
+    int second_gpu{-1}; // Holds experts too, if --secondary asked for it.
+    Bytes second_reserve_bytes{}, second_expert_bytes{};
 };
 
 struct MusePlan {

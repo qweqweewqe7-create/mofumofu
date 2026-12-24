@@ -15,6 +15,8 @@ struct GenerationRequest {
     std::size_t max_tokens = 256;
     SamplerConfig sampler;
     std::vector<std::string> stop_strings;
+    std::vector<std::int32_t> visible_tokens; // Special tokens that appear in the text and do not end the reply.
+    std::vector<std::int32_t> stop_tokens;    // End the reply like the model's own end tokens.
     std::vector<PromptImage> images; // In prompt order.
     // Tokens at the end of the prompt that open the reply. Later turns may drop them, so recurrent models keep their
     // checkpoint in front of them. 0: unknown.
@@ -51,7 +53,7 @@ using TokenCallback = std::function<void(std::string_view utf8)>;
 // Cancellation is observed between session calls and callbacks, which may set the flag.
 // GenerationRequest::reply_header (at least 1, or 0: unknown) of a prompt made with format_chat(tokenizer, messages).
 std::size_t reply_header_tokens(const Tokenizer&, std::span<const ChatMessage> messages, std::string_view text,
-                                std::span<const std::int32_t> prompt);
+                                std::span<const std::int32_t> prompt, std::span<const json::Value> tools = {});
 GenerationResult generate(Session&, const Tokenizer&, const GenerationRequest&,
                           TokenCallback callback = {}, const std::atomic<bool>* cancel = nullptr,
                           SpeculativeSession* spec = nullptr, VisionEncoder* vision = nullptr);

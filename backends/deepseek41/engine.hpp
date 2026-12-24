@@ -345,8 +345,13 @@ public:
     // Resets sequence state and invalidates prior KV rows through the position counter. KvAndScores / Full also
     // restore the promotion state / expert placement captured at the end of init (see ResetScope).
     void reset(ResetScope scope = ResetScope::Kv);
-    // Rewinds KV and Engram token history to `keep` committed tokens (0 < keep <= pos_).
-    bool rewind(int keep);
+    // Steps back to at most `keep` tokens (0 < keep <= pos_) and returns the new position. 0: the window ring has
+    // overwritten rows from before `keep`; restore_window() can bring them back.
+    int rewind(int keep);
+    // The state later tokens overwrite: the window ring and the open pairs of the compressors, for the current position.
+    size_t window_bytes() const;
+    void save_window(std::span<std::byte> out);
+    bool restore_window(std::span<const std::byte> saved, int pos);
 
     // TokenEpoch totals since init: waits for late staging copies / upload events and their host time.
     struct EpochStats {
@@ -996,6 +1001,8 @@ private:
         return compute_stages_ == 1 && opts_.prefill_capacity > kMaxTokenBatch;
     }
     bool valid_batch(std::span<const int32_t> tokens, std::string* err) const;
+    bool step_to(int keep);
+    template <class F> void each_window_buffer(F&& body) const;
 
     bool init_impl(const std::string& model_path, std::string* err);
     void shutdown() noexcept;

@@ -54,9 +54,6 @@ void launch_embed(hipStream_t, const void* table, bool superblocks, const int* t
 // x += b * 2 sigmoid(inject / 4) unless b is null; n = rms(x) * gamma for each stream, as floats and Q8.
 void launch_mix_in(hipStream_t, float* x, const float* b, const float* low, int low_rank, const float* gamma, float* n,
                    Act* q, int M, int E, float eps);
-// mixed = mean over the streams of n * sigmoid(up . silu(low / 4)).  low: [M][low_rank + 4]
-void launch_mix_out(hipStream_t, const float* low, int low_rank, Mat8 up, const float* n, float* mixed, Act* q, int M, int E);
-
 // Up to three int8 matrices with the same input. y[m][row]
 void launch_gemv8(hipStream_t, Part8 a, Part8 b, Part8 c, const Act* x, int M, int K);
 
@@ -144,9 +141,51 @@ struct Faults {
     unsigned failed; // Set by either side. Nobody waits any more until the step is over.
     std::uint64_t address[kInbox];
 };
-// w: [experts + 1][E] in FP16, the shared expert's gate comes last. counter: one word, zero between calls.
-void launch_router(hipStream_t, const std::uint16_t* w, const float* h, float* logits, unsigned* counter, const Routes&,
-                   std::uint64_t* table, const Spares&, Faults*, int layer, int M, int E, int experts, int top);
+struct Meeting { // Zero before the first launch and after each, but for `away`.
+    unsigned in, down, out, routed;
+    unsigned away; // Experts the last router left to the second GPU.
+};
+// Experts on a second GPU (peer.cpp). An entry of the table with bit 1 is an address there. For each layer the router
+// writes a letter in mapped host memory: the jobs with those experts and the inputs of the tokens. The second GPU answers
+// with the output of each of their routes. In the first GPU's own list these jobs have a count below zero.
+inline constexpr std::uint64_t kAway = 2;
+struct Call {
+    alignas(64) unsigned number, count; // number: set to that of the step once the rest is there. count: jobs in the letter.
+    alignas(64) unsigned answered;      // The same number once the answer is there.
+};
+struct Letter { // Pointers of the GPU that uses them.
+    Call* call = nullptr;
+    Job* jobs = nullptr;      // [M * top + 1], unused ones have count 0
+    Act* x = nullptr;         // [M][E / 32]
+    float* y = nullptr;       // [M][top + 1][E], only the routes of the jobs
+    unsigned* failed = nullptr; // Set by either GPU. Nobody waits any more until the step is over.
+    unsigned number = 0;
+    static std::size_t jobs_bytes(int M, int top) { return (std::size_t(M * top + 1) * sizeof(Job) + 15) / 16 * 16; }
+    static std::size_t bytes(int M, int top, int E) { return jobs_bytes(M, top) + std::size_t(M) * (E / 32) * sizeof(Act); }
+};
+// On the second GPU: waits for a letter and copies it to `to`, first the jobs, then x.
+void launch_receive(hipStream_t, const Letter&, void* to, int M, int top, int E);
+// w: [experts + 1][E] in FP16, the shared expert's gate comes last.
+struct Router {
+    const std::uint16_t* w;
+    float* logits;
+    Routes routes;
+    std::uint64_t* table;
+    Spares spares;
+    Faults* faults;
+    Meeting* meeting;
+    Letter letter; // Without a call: no second GPU for this layer.
+    int layer, experts, top;
+};
+// x += b * 2 sigmoid(inject / 4) and n = rms(x) * gamma as in launch_mix_in. Then low = down . n and
+// mixed = mean over the streams of n * sigmoid(up . silu(low / 4)).  low: [M][low_rank + 4]
+// spread: low of the mixer before this one, may be the same memory. router: null, or picks the experts for `mixed`.
+struct Mix {
+    const float* gamma;
+    Mat8 down, up;
+};
+void launch_mix(hipStream_t, const Mix&, float* x, const float* b, const float* spread, float* low, float* n, Act* nq, float* mixed, Act* q,
+                Meeting*, int M, int E, float eps, const Router* router);
 enum class ExpertFormat { Q4_0, Q8_0, Q4_K, Q5_K, Q6_K, IQ4_XS, IQ4_NL, Q2_0, IQ2_S, IQ3_XXS, IQ3_S };
 bool expert_format(std::uint32_t ggml_type, ExpertFormat&);
 // The routed experts and the shared one. A record is [gate | up | down], in VRAM or mapped host memory.
@@ -157,7 +196,10 @@ struct Experts {
     int ff, top;
 };
 void launch_experts_up(hipStream_t, const Experts&, const Routes&, const Act* x, Act* act, int M, int E);
-void launch_experts_down(hipStream_t, const Experts&, const Routes&, const Act* act, float* out, int M, int E);
+// A letter: waits for the answer of the second GPU, unless *away is 0.
+void launch_experts_down(hipStream_t, const Experts&, const Routes&, const Act* act, float* out, int M, int E, const Letter& = {}, const unsigned* away = nullptr);
+// On the second GPU: the experts of a letter. parts: a zero that is zero again afterwards.
+void launch_away(hipStream_t, const Experts&, const Routes&, const Act* x, Act* act, const Letter&, unsigned* parts, int M, int E);
 
 // table[index] = address for each entry of a mapped list.
 struct Patch {
@@ -177,7 +219,7 @@ struct Pick {
 inline constexpr std::size_t kPickScratch = 32; // Bytes a row, zero between calls.
 // best, unless null, gets the logits of the tokens. candidates, unless null, is cleared for the next call below.
 struct Candidates {
-    static constexpr int kMost = 1024;
+    static constexpr int kMost = 32768;
     unsigned count;
     float tail, cut, unused; // Sum of exp((logit - best) * inverse_temperature) over the tokens below the cut.
     struct {

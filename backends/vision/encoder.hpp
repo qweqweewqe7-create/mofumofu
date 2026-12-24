@@ -31,8 +31,8 @@ protected:
              m.bias == Matrix::none ? nullptr : floats(base, m.bias), y, y_stride, rows, m.columns, m.depth, output,
              activation);
     }
-    // cos, sin for [position][head / 4], frequencies falling from 1 towards 1 / base.
-    void make_rotary(Memory<float>& table, int positions, double base) const;
+    // cos, sin for [position][head / 4], frequencies falling from `scale` towards scale / base.
+    void make_rotary(Memory<float>& table, int positions, double base, double scale = 1) const;
 
     VisionConfig config_;
     int device_{};
@@ -42,10 +42,12 @@ protected:
     UnitStream units_;
     Memory<std::uint8_t> rgb_host_, rgb_;
     Memory<float> rows_, rows_host_;
+    const float* row_break_{}; // The embedding between two lines of an image.
 };
 
-std::unique_ptr<VisionEncoder> qwen_encoder(VisionConfig, int device, std::uint32_t max_tokens);
-Bytes qwen_vram(const VisionConfig&, std::uint32_t max_tokens);
+// Qwen, Muse and Pixtral.
+std::unique_ptr<VisionEncoder> prenorm_encoder(VisionConfig, int device, std::uint32_t max_tokens);
+Bytes prenorm_vram(const VisionConfig&, std::uint32_t max_tokens);
 std::unique_ptr<VisionEncoder> gemma_encoder(VisionConfig, int device, std::uint32_t max_tokens);
 Bytes gemma_vram(const VisionConfig&, std::uint32_t max_tokens);
 
@@ -54,8 +56,12 @@ inline std::size_t patch_count(const VisionConfig& c, std::uint32_t tokens) { re
 inline std::size_t pixel_bytes(const VisionConfig& c, std::uint32_t tokens) {
     return patch_count(c, tokens) * c.patch * c.patch * 3;
 }
+// Rows of the split Q, K and V. Windows need room behind the last one.
+inline int split_rows(const VisionConfig& c, std::uint32_t tokens) {
+    return round_up(int(patch_count(c, tokens)), kQueryBlock) + (c.window ? kQueryBlock : 0);
+}
 // Elements of the split Q, K or V.
 inline std::size_t split_size(const VisionConfig& c, std::uint32_t tokens) {
-    return std::size_t(c.heads) * round_up(int(c.head()), kHeadAlign) * round_up(int(patch_count(c, tokens)), kQueryBlock);
+    return std::size_t(c.heads) * round_up(int(c.head()), kHeadAlign) * split_rows(c, tokens);
 }
 } // namespace rdna4::vision

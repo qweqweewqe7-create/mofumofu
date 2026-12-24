@@ -79,20 +79,25 @@ void drafting() {
     qx::DraftDepth good, bad;
     const float sure[] = {0.95f, 0.95f, 0.95f, 0.95f, 0.95f}, guess[] = {0.1f, 0.1f, 0.1f, 0.1f, 0.1f};
     for (int i = 0; i < 100; ++i) {
-        good.observe(sure, 5, 5);
-        bad.observe(guess, 1, 0);
+        good.observe(sure, 5, false);
+        bad.observe(guess, 0, false);
     }
     check(good.depth() == qx::DraftDepth::kMost, "text the drafts follow gets long drafts");
     int plain = 0;
     for (int i = 0; i < 100; ++i) plain += bad.depth() == 0;
     check(plain > 80 && plain < 100, "other text is decoded plainly, with a trial now and then");
     check(good.worth(sure) == 5 && good.worth(guess) == 0, "unlikely drafts are not verified");
+    qx::DraftDepth boastful(qx::DraftDepth::kBlock);
+    const float half[] = {0.55f, 0.1f, 0.1f, 0.1f, 0.1f};
+    check(boastful.worth(half) == 1, "a drafter is trusted at first");
+    for (int i = 0; i < 40; ++i) boastful.observe(half, 0, i % 10 == 0);
+    check(boastful.worth(half) == 0, "a drafter that promised too much is trusted less");
     const float mixed[] = {0.9f, 0.5f, 0.4f, 0.9f};
     check(good.worth(mixed) == 2, "a draft counts with everything before it");
 
     for (const auto costs : {qx::DraftDepth::kLayer, qx::DraftDepth::kBlock}) {
         qx::DraftDepth paused(costs), fresh(costs);
-        for (int i = 0; i < 100; ++i) paused.observe(guess, 1, 0);
+        for (int i = 0; i < 100; ++i) paused.observe(guess, 0, false);
         check(paused.depth() == 1 && paused.depth() == 0, "a failed trial pauses drafting");
         auto branch = paused;
         branch.rewind();
@@ -101,7 +106,7 @@ void drafting() {
         check(paused.depth() == fresh.depth() && paused.worth(mixed) == fresh.worth(mixed), "new chat starts fresh with the same costs");
     }
     qx::DraftDepth block(qx::DraftDepth::kBlock);
-    for (int i = 0; i < 100; ++i) block.observe(guess, 1, i % 3 == 0);
+    for (int i = 0; i < 100; ++i) block.observe(guess, i % 2, false);
     check(block.depth() == qx::DraftDepth::kMost, "a block is drafted whole");
 }
 } // namespace

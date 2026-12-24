@@ -50,6 +50,10 @@ public:
         ledger.truncate(kept);
         return kept;
     }
+    bool needs_prefix_checkpoints() const override { return state->needs_checkpoints(); }
+    void save_prefix_checkpoint() override {
+        if (!ledger.poisoned() && pos) state->save_checkpoint();
+    }
     void prefill(std::span<const Id> ids,std::span<float> logits) override {
         if(ledger.poisoned()) throw std::runtime_error("reset required after failed step");
         if(ids.empty() || ids.size()>state->limit-pos || logits.size()!=state->vocab)
@@ -128,6 +132,8 @@ public:
             qx::BackendOptions qo;
             qo.inference=opt;
             qo.vram_reserve=plan.vram_reserve_bytes;
+            qo.inference.secondary=plan.second_gpu;
+            qo.second_reserve=plan.second_reserve_bytes;
             qo.expert_ram=plan.host_pinned_bytes;
             qo.expert_loose=plan.host_arena_bytes-plan.host_pinned_bytes;
             const auto* draft=std::getenv("MOFU_QWEN4_DRAFT");

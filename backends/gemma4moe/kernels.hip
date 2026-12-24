@@ -39,11 +39,14 @@ __device__ __forceinline__ float gelu_tanh(float x) {
 }
 
 // Same quantizer as backends/gemma4 (wave32_store_q8_1): d = amax / 127, round to nearest even.
+// Dense: rounded as in the kernels built with -ffast-math.
+template <bool Dense = false>
 __device__ __forceinline__ void store_q8_1(float val, block_q8_1& out) {
     const int lane = threadIdx.x & 31;
     const float amax = warp_max(fabsf(val));
-    const float d = amax / 127.0f, id = d != 0.0f ? 1.0f / d : 0.0f;
-    int q = __float2int_rn(val * id);
+    const float d = Dense ? amax * (1.0f / 127.0f) : amax / 127.0f;
+    const float id = d != 0.0f ? 1.0f / d : 0.0f;
+    int q = __float2int_rn(Dense ? d != 0.0f ? val * 127.0f * __builtin_amdgcn_rcpf(amax) : 0.0f : val * id);
     q = max(-127, min(127, q));
     out.qs[lane] = (int8_t)q;
     const float sum_q = warp_sum((float)q);
@@ -774,6 +777,517 @@ __global__ __launch_bounds__(256) void k_combine(float* __restrict__ x, const fl
 }
 
 // ---------------------------------------------------------------------------------------------------------------
+// All of a layer behind the attention in one launch, when every expert is in VRAM. Its parts are short, so between separate
+// launches the memory idles for as long as some of them take. Here a part reads its weights while the ones before still run.
+// Workgroups wait for others in here. That cannot lock up: they start in the order of their numbers and wait for lower ones only.
+struct MoeParts {
+    unsigned read, prep, router, routed, ffn, experts, out, ends; // Finished workgroups, zero between launches.
+    int slot[kMaxDecodeRoutes];
+    DecodeGroups groups;
+};
+__device__ __forceinline__ void done(unsigned* parts) {
+    __syncthreads();
+    __threadfence();
+    __syncthreads();
+    if (!threadIdx.x) atomicAdd(parts, 1u);
+}
+__device__ __forceinline__ bool last(unsigned* parts, unsigned all, bool* shared) {
+    __syncthreads();
+    __threadfence();
+    __syncthreads();
+    if (!threadIdx.x) *shared = atomicInc(parts, all - 1) == all - 1;
+    __syncthreads();
+    if (!*shared) return false;
+    __threadfence();
+    return true;
+}
+__device__ __forceinline__ void wait_for(unsigned* parts, unsigned all) {
+    if (!threadIdx.x)
+        while (__hip_atomic_load(parts, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) < all) __builtin_amdgcn_s_sleep(1);
+    __syncthreads();
+    __threadfence();
+}
+// gelu(gate) * up, rounded as the dense kernels do it. Those are built with -ffast-math.
+__device__ __forceinline__ float dense_geglu(float g, float u) {
+#pragma clang fp reassociate(off) contract(off)
+    const float x = g * 0.79788456080286535587989211986876f, product = g * 0.5f * u;
+    return __builtin_fmaf(tanhf(__builtin_fmaf(g * g * 0.044715f, x, x)), product, product);
+}
+// The dense GEMV adds up in this order, the experts from the far lanes on.
+__device__ __forceinline__ float dense_sum(float v) {
+#pragma clang fp reassociate(off) contract(off)
+#pragma unroll
+    for (int o = 1; o < kWave; o <<= 1) v += __shfl_xor(v, o, kWave);
+    return v;
+}
+
+// launch_moe_prep for one token. Reads all it needs at first, before the others keep the memory busy.
+__device__ __forceinline__ void prep_step(const MoeStep& s, int m, float* red, unsigned* read, float eps) {
+    constexpr int E = 2816, N = E / 256;
+    const int t = threadIdx.x, wid = t >> 5, row = m * E;
+    float p[N], x[N], w[4][N];
+#pragma unroll
+    for (int j = 0; j < N; ++j) {
+        const int i = j * 256 + t;
+        p[j] = s.proj[row + i], x[j] = s.x[row + i];
+        w[0][j] = s.post_attn[i], w[1][j] = s.ffn_norm[i], w[2][j] = s.pre2[i], w[3][j] = s.router_scale[i];
+    }
+    done(read);
+    float sum = 0;
+#pragma unroll
+    for (int j = 0; j < N; ++j) sum += p[j] * p[j];
+    const float inv = rsqrtf(block_sum256(sum, red) / (float)E + eps);
+    sum = 0;
+#pragma unroll
+    for (int j = 0; j < N; ++j) {
+        x[j] = x[j] + p[j] * inv * w[0][j];
+        s.x[row + j * 256 + t] = x[j];
+        sum += x[j] * x[j];
+    }
+    const float inv2 = rsqrtf(block_sum256(sum, red) / (float)E + eps);
+#pragma unroll
+    for (int j = 0; j < N; ++j) {
+        const float n = x[j] * inv2;
+        s.rin[row + j * 256 + t] = n * w[3][j];
+        store_q8_1(n * w[1][j], s.q8f[row / kQK + j * 8 + wid]);
+        store_q8_1(n * w[2][j], s.q8p[row / kQK + j * 8 + wid]);
+    }
+}
+
+// launch_combine for one token, once `outs` workgroups have written its inputs.
+__device__ __forceinline__ void combine_step(const MoeStep& s, int m, int M, float (*red)[8], MoeParts* at, unsigned outs, float eps) {
+    constexpr int E = 2816, N = E / 256;
+    const int t = threadIdx.x, wid = t >> 5, lane = t & 31, row = m * E;
+    float x[N], w[4][N];
+    wait_for(&at->prep, M); // It writes x.
+#pragma unroll
+    for (int j = 0; j < N; ++j) {
+        const int i = j * 256 + t;
+        x[j] = s.x[row + i], w[0][j] = s.post1[i], w[1][j] = s.post2[i], w[2][j] = s.post[i], w[3][j] = s.next[i];
+    }
+    const float scale = s.out_scale ? s.out_scale[0] : 1.0f;
+    wait_for(&at->out, outs);
+    if (!t && atomicInc(&at->ends, M - 1) == M - 1u) // Nobody waits any more.
+        at->read = at->prep = at->routed = at->ffn = at->experts = at->out = 0;
+    float a[N], b[N], sum = 0, sum_b = 0;
+#pragma unroll
+    for (int j = 0; j < N; ++j) a[j] = s.mlp[row + j * 256 + t], b[j] = s.moe[row + j * 256 + t];
+#pragma unroll
+    for (int j = 0; j < N; ++j) sum += a[j] * a[j], sum_b += b[j] * b[j];
+    sum = warp_sum(sum), sum_b = warp_sum(sum_b);
+    if (!lane) red[0][wid] = sum, red[1][wid] = sum_b;
+    __syncthreads();
+    const float inv_a = rsqrtf(warp_sum(lane < 8 ? red[0][lane] : 0.0f) / (float)E + eps);
+    const float inv_b = rsqrtf(warp_sum(lane < 8 ? red[1][lane] : 0.0f) / (float)E + eps);
+    sum = 0;
+#pragma unroll
+    for (int j = 0; j < N; ++j) {
+        a[j] = a[j] * inv_a * w[0][j] + b[j] * inv_b * w[1][j];
+        sum += a[j] * a[j];
+    }
+    const float inv = rsqrtf(block_sum256(sum, red[0]) / (float)E + eps);
+    sum = 0;
+#pragma unroll
+    for (int j = 0; j < N; ++j) {
+        x[j] = (x[j] + a[j] * inv * w[2][j]) * scale;
+        s.x[row + j * 256 + t] = x[j];
+        sum += x[j] * x[j];
+    }
+    const float inv_x = rsqrtf(block_sum256(sum, red[0]) / (float)E + eps);
+#pragma unroll
+    for (int j = 0; j < N; ++j) {
+        const float y = x[j] * inv_x * w[3][j];
+        if (s.f32_out) s.f32_out[row + j * 256 + t] = y;
+        if (s.q8_out) store_q8_1(y, s.q8_out[row / kQK + j * 8 + wid]);
+    }
+}
+
+// warp_topk that leaves the k-th best with lane k: its share of the token and its number.
+__device__ __forceinline__ float top_of_wave(const float* logits, const float* down_scale, int* id) {
+    constexpr int Top = kDecodeTopK;
+    const int lane = threadIdx.x & 31;
+    float v[4], most = -INFINITY, sum = 0, mine = 0, all = 0;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) v[j] = __builtin_nontemporal_load(logits + lane + 32 * j);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) most = fmaxf(most, v[j]);
+    most = warp_max(most);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        v[j] = expf(v[j] - most);
+        sum += v[j] > 0.0f ? v[j] : 0.0f;
+    }
+    sum = warp_sum(sum);
+#pragma clang loop unroll(disable)
+    for (int k = 0; k < Top; ++k) {
+        float best = v[0];
+        int which = lane;
+#pragma unroll
+        for (int j = 1; j < 4; ++j)
+            if (v[j] > best) best = v[j], which = lane + 32 * j;
+        const float top = warp_max(best);
+        int first = best == top ? which : 1 << 30; // Of equals the lowest number.
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) first = min(first, __shfl_xor(first, o, kWave));
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+            if (lane + 32 * j == first) v[j] = -2.0f;
+        const float share = top / sum;
+        all += share;
+        if (lane == k) mine = share, *id = first & 127; // Broken logits must not lead out of the tables.
+    }
+    return lane < Top ? mine / fmaxf(all, 6.103515625e-5f) * down_scale[*id] : 0.0f;
+}
+
+// Router logits of four experts a workgroup, two waves for each. The products of a wave are added up in the order of k_router_decode.
+template <int M>
+__device__ __forceinline__ void route_logits(const MoeStep& s, MoeParts* at, int group, float (*parts)[22][32]) {
+#pragma clang fp contract(fast)
+    constexpr int E = 2816, Half = E / 256;
+    const int wid = threadIdx.x >> 5, lane = threadIdx.x & 31, e = group * 4 + (wid >> 1), from = (wid & 1) * Half;
+    wait_for(&at->read, M);
+    float4 w[Half];
+#pragma unroll
+    for (int t = 0; t < Half; ++t) w[t] = reinterpret_cast<const float4*>(s.router + size_t(e) * E)[(from + t) * 32 + lane];
+    wait_for(&at->prep, M);
+#pragma clang loop unroll(disable)
+    for (int m = 0; m < M; ++m) {
+#pragma unroll
+        for (int t = 0; t < Half; ++t) {
+            const float4 v = reinterpret_cast<const float4*>(s.rin + m * E)[(from + t) * 32 + lane];
+            parts[wid >> 1][from + t][lane] = w[t].x * v.x + w[t].y * v.y + w[t].z * v.z + w[t].w * v.w;
+        }
+        __syncthreads();
+        if (!(wid & 1)) {
+            float acc = 0;
+#pragma unroll
+            for (int t = 0; t < 2 * Half; ++t) acc += parts[wid >> 1][t][lane];
+            acc = warp_sum(acc);
+            if (!lane) s.logits[m * 128 + e] = acc;
+        }
+        __syncthreads();
+    }
+}
+
+// Register limits: more would let fewer workgroups run at a time, less would spill.
+__global__ __launch_bounds__(256) __attribute__((amdgpu_num_vgpr(120))) void k_moe_step(MoeStep s, MoeParts* at, int F, float eps) {
+#pragma clang fp reassociate(off) contract(off)
+    constexpr int E = 2816, NB = E / kQK, EF = kExpertFf, NBE = EF / kQK, Top = kDecodeTopK, Turns = (NB + 31) / 32;
+    constexpr int kRouters = 32, kGate = EF / 32, kPair = 2;
+    __shared__ union {
+        float red[2][8];
+        float act[32];
+        float parts[4][E / 128][32];
+    } lds;
+    __shared__ bool flag[8];
+    const int wid = threadIdx.x >> 5, lane = threadIdx.x & 31, nbf = F / kQK;
+    int g = blockIdx.x;
+    if (g == 0) {
+        prep_step(s, 0, lds.red[0], &at->read, eps);
+        return done(&at->prep);
+    }
+    g -= 1;
+    if (g < kRouters) {
+        route_logits<1>(s, at, g, lds.parts);
+        if (!last(&at->router, kRouters, flag)) return;
+        if (!wid) {
+            int id;
+            const float share = top_of_wave(s.logits, s.down_scale, &id);
+            if (lane < Top) s.ids[lane] = id, s.wts[lane] = share, at->slot[lane] = s.table[id];
+        }
+        return done(&at->routed);
+    }
+    g -= kRouters;
+    constexpr int kOut = E / 8;
+    const int ffns = F / 32;
+    if (g < ffns + Top * kGate) { // Gate and up of the shared FFN, then of the experts.
+        const bool shared = g < ffns;
+        const block_q4_0 *gate, *up;
+        int row = g * 32 + wid * 4;
+        block_q8_1* to = s.q8m + g;
+        if (shared) {
+            gate = static_cast<const block_q4_0*>(s.gate) + size_t(row) * NB;
+            up = static_cast<const block_q4_0*>(s.up) + size_t(row) * NB;
+            wait_for(&at->read, 1);
+        } else {
+            wait_for(&at->routed, 1);
+            g -= ffns;
+            row = g % kGate * 32 + wid * 4;
+            to = s.act + g;
+            gate = static_cast<const block_q4_0*>(s.exp_gate_up) + size_t(at->slot[g / kGate]) * s.gate_up_blocks + size_t(row) * NB;
+            up = gate + size_t(EF) * NB;
+        }
+        Q4Block wg[4], wu[4];
+        const auto read = [&](int i) {
+#pragma unroll
+            for (int r = 0; r < 4; ++r) wg[r] = load_w(gate[r * NB + i]), wu[r] = load_w(up[r * NB + i]);
+        };
+        read(lane);
+        if (shared) wait_for(&at->prep, 1);
+        const block_q8_1* from = shared ? s.q8f : s.q8p;
+        float ag[4] = {}, au[4] = {};
+#pragma unroll
+        for (int t = 0; t < Turns; ++t) {
+            const int i = t * kWave + lane;
+            if (i >= NB) break;
+            if (t) read(i);
+            const XBlock x = load_x(from[i]);
+#pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                const float a = q4_0_scaled_dot(wg[r], x), b = q4_0_scaled_dot(wu[r], x);
+                ag[r] = shared ? __builtin_fmaf(wg[r].d, a, ag[r]) : ag[r] + wg[r].d * a;
+                au[r] = shared ? __builtin_fmaf(wu[r].d, b, au[r]) : au[r] + wu[r].d * b;
+            }
+        }
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            const float a = shared ? dense_sum(ag[r]) : warp_sum(ag[r]), b = shared ? dense_sum(au[r]) : warp_sum(au[r]);
+            if (!lane) lds.act[wid * 4 + r] = shared ? dense_geglu(a, b) : gelu_tanh(a) * b;
+        }
+        __syncthreads();
+        if (!wid) {
+            if (shared) store_q8_1<true>(lds.act[lane], *to);
+            else store_q8_1(lds.act[lane], *to);
+        }
+        return done(shared ? &at->ffn : &at->experts);
+    }
+    g -= ffns + Top * kGate;
+    if (g < kOut) { // The shared FFN again, while the last experts finish.
+        const int row = g * 8 + wid;
+        Q4Block w[3];
+#pragma unroll
+        for (int t = 0; t < 3; ++t) w[t] = load_w(static_cast<const block_q4_0*>(s.down)[size_t(row) * nbf + min(t * kWave + lane, nbf - 1)]);
+        wait_for(&at->ffn, ffns);
+        float acc = 0;
+#pragma unroll
+        for (int t = 0; t < 3; ++t) {
+            const int i = t * kWave + lane;
+            if (i < nbf) acc = __builtin_fmaf(w[t].d, q4_0_scaled_dot(w[t], load_x(s.q8m[i])), acc);
+        }
+        acc = dense_sum(acc);
+        if (!lane) s.mlp[row] = acc;
+        return done(&at->out);
+    }
+    g -= kOut;
+    if (g < kOut / kPair) {
+        const int row = (g * 8 + wid) * kPair;
+        constexpr int kTurns = (Top * NBE + 31) / 32;
+        wait_for(&at->routed, 1);
+        Q4Block w[kTurns][kPair];
+        float share[kTurns];
+#pragma unroll
+        for (int t = 0; t < kTurns; ++t) {
+            const int j = min(t * kWave + lane, Top * NBE - 1), k = j / NBE;
+            const auto* from = static_cast<const block_q4_0*>(s.exp_down) + size_t(at->slot[k]) * s.down_blocks + size_t(row) * NBE + j - k * NBE;
+#pragma unroll
+            for (int r = 0; r < kPair; ++r) w[t][r] = load_w(from[r * NBE]);
+            share[t] = s.wts[k];
+        }
+        wait_for(&at->experts, Top * kGate);
+        float acc[kPair] = {};
+#pragma unroll
+        for (int t = 0; t < kTurns; ++t) {
+            const int j = t * kWave + lane;
+            if (j >= Top * NBE) break;
+            const XBlock x = load_x(s.act[j]);
+#pragma unroll
+            for (int r = 0; r < kPair; ++r) acc[r] = __builtin_fmaf(share[t], q4_0_dot(w[t][r], x), acc[r]);
+        }
+#pragma unroll
+        for (int r = 0; r < kPair; ++r) {
+            const float v = warp_sum(acc[r]);
+            if (!lane) s.moe[row + r] = v;
+        }
+        return done(&at->out);
+    }
+    combine_step(s, 0, 1, lds.red, at, kOut + kOut / kPair, eps);
+}
+
+// The groups of launch_router_topk for M tokens, from their logits.
+template <int M>
+__device__ __forceinline__ void top_experts_rows(const MoeStep& s, MoeParts* at) {
+    constexpr int Top = kDecodeTopK, Routes = M * Top;
+    __shared__ int slots[Routes];
+    const int t = threadIdx.x, wid = t >> 5, lane = t & 31;
+    if (wid < M) {
+        int id;
+        const float share = top_of_wave(s.logits + wid * 128, s.down_scale, &id);
+        if (lane < Top) {
+            s.ids[wid * Top + lane] = id;
+            s.wts[wid * Top + lane] = share;
+            at->slot[wid * Top + lane] = slots[wid * Top + lane] = s.table[id];
+        }
+    }
+    __syncthreads();
+    if (!wid) {
+        const int mine = lane < Routes ? slots[lane] : -1;
+        unsigned same = 0; // Routes with the same expert, one bit each.
+#pragma unroll
+        for (int r = 0; r < Routes; ++r) same |= unsigned(__shfl(mine, r, kWave) == mine) << r;
+        const bool leads = mine >= 0 && !(same & ((1u << lane) - 1u));
+        const unsigned leaders = static_cast<unsigned>(__ballot(leads));
+        if (leads) {
+            ExpertGroup group{mine, int(__popc(same)), {}};
+#pragma unroll
+            for (int i = 0; i < M; ++i, same &= same - 1) group.routes[i] = same ? __ffs(same) - 1 : 0;
+            at->groups.experts[__popc(leaders & ((1u << lane) - 1u))] = group;
+        }
+        if (!lane) at->groups.count = __popc(leaders);
+    }
+}
+
+// Gate and up of one matrix pair for R of the tokens: 4 rows of each a wave, two passes when the registers would not do.
+template <int R, bool Dense>
+__device__ __forceinline__ void gate_up_rows(const block_q4_0* gate, const block_q4_0* up, const block_q8_1* const (&from)[R],
+                                             float (*act)[32]) {
+#pragma clang fp reassociate(off) contract(off)
+    constexpr int NB = 2816 / kQK, Rows = R <= 2 ? 4 : 2;
+    const int wid = threadIdx.x >> 5, lane = threadIdx.x & 31;
+#pragma clang loop unroll(disable)
+    for (int first = 0; first < 4; first += Rows) {
+        float ag[Rows][R] = {}, au[Rows][R] = {};
+#pragma clang loop unroll(disable)
+        for (int i = lane; i < NB; i += kWave) {
+            Q4Block wg[Rows], wu[Rows];
+            XBlock x[R];
+#pragma unroll
+            for (int r = 0; r < Rows; ++r) wg[r] = load_w(gate[(first + r) * NB + i]), wu[r] = load_w(up[(first + r) * NB + i]);
+#pragma unroll
+            for (int m = 0; m < R; ++m) x[m] = load_x(from[m][i]);
+#pragma unroll
+            for (int r = 0; r < Rows; ++r)
+#pragma unroll
+                for (int m = 0; m < R; ++m) {
+                    const float a = q4_0_scaled_dot(wg[r], x[m]), b = q4_0_scaled_dot(wu[r], x[m]);
+                    ag[r][m] = Dense ? __builtin_fmaf(wg[r].d, a, ag[r][m]) : ag[r][m] + wg[r].d * a;
+                    au[r][m] = Dense ? __builtin_fmaf(wu[r].d, b, au[r][m]) : au[r][m] + wu[r].d * b;
+                }
+        }
+#pragma unroll
+        for (int r = 0; r < Rows; ++r)
+#pragma unroll
+            for (int m = 0; m < R; ++m) {
+                const float a = Dense ? dense_sum(ag[r][m]) : warp_sum(ag[r][m]), b = Dense ? dense_sum(au[r][m]) : warp_sum(au[r][m]);
+                if (!lane) act[m][wid * 4 + first + r] = Dense ? dense_geglu(a, b) : gelu_tanh(a) * b;
+            }
+    }
+    __syncthreads();
+}
+template <int R>
+__device__ __forceinline__ void expert_rows(const MoeStep& s, const ExpertGroup& group, int part, float (*act)[32]) {
+    constexpr int NB = 2816 / kQK;
+    const block_q8_1* from[R];
+#pragma unroll
+    for (int m = 0; m < R; ++m) from[m] = s.q8p + group.routes[m] / kDecodeTopK * NB;
+    const auto* gate = static_cast<const block_q4_0*>(s.exp_gate_up) + size_t(group.slot) * s.gate_up_blocks +
+                       size_t(part * 32 + (threadIdx.x >> 5) * 4) * NB;
+    gate_up_rows<R, false>(gate, gate + size_t(kExpertFf) * NB, from, act);
+    const int wid = threadIdx.x >> 5;
+    if (wid < R) store_q8_1(act[wid][threadIdx.x & 31], s.act[group.routes[wid] * (kExpertFf / kQK) + part]);
+}
+
+// k_moe_step for M tokens. An expert that several of them use is read once.
+template <int M>
+__global__ __launch_bounds__(256) __attribute__((amdgpu_num_vgpr(144))) void k_moe_rows(MoeStep s, MoeParts* at, int F, float eps) {
+#pragma clang fp reassociate(off) contract(off)
+    constexpr int E = 2816, NB = E / kQK, NBE = kExpertFf / kQK, Top = kDecodeTopK, Routes = M * Top, kRouters = 32, kOut = E / 8;
+    __shared__ union {
+        float red[2][8];
+        float act[M][32];
+        float parts[4][E / 128][32];
+    } lds;
+    __shared__ bool flag[8];
+    const int wid = threadIdx.x >> 5, lane = threadIdx.x & 31, nbf = F / kQK, ffns = F / 32;
+    int g = blockIdx.x;
+    if (g < M) {
+        prep_step(s, g, lds.red[0], &at->read, eps);
+        return done(&at->prep);
+    }
+    g -= M;
+    if (g < kRouters) {
+        route_logits<M>(s, at, g, lds.parts);
+        if (!last(&at->router, kRouters, flag)) return;
+        top_experts_rows<M>(s, at);
+        return done(&at->routed);
+    }
+    g -= kRouters;
+    if (g < ffns) {
+        const size_t row = size_t(g * 32 + wid * 4) * NB;
+        wait_for(&at->prep, M);
+        const block_q8_1* from[M];
+#pragma unroll
+        for (int m = 0; m < M; ++m) from[m] = s.q8f + m * NB;
+        gate_up_rows<M, true>(static_cast<const block_q4_0*>(s.gate) + row, static_cast<const block_q4_0*>(s.up) + row, from, lds.act);
+        if (wid < M) store_q8_1<true>(lds.act[wid][lane], s.q8m[wid * nbf + g]);
+        return done(&at->ffn);
+    }
+    g -= ffns;
+    if (g < Routes * NBE) {
+        wait_for(&at->routed, 1);
+        const int which = g / NBE, part = g % NBE;
+        if (which < at->groups.count) {
+            const ExpertGroup& group = at->groups.experts[which];
+            switch (group.count) {
+                case 1: expert_rows<1>(s, group, part, lds.act); break;
+                case 2: expert_rows<2>(s, group, part, lds.act); break;
+                case 3: if constexpr (M > 2) expert_rows<3>(s, group, part, lds.act); break;
+                case 4: if constexpr (M > 3) expert_rows<4>(s, group, part, lds.act); break;
+            }
+        }
+        return done(&at->experts);
+    }
+    g -= Routes * NBE;
+    if (g < kOut) {
+        const int row = g * 8 + wid;
+        Q4Block w[3];
+#pragma unroll
+        for (int t = 0; t < 3; ++t) w[t] = load_w(static_cast<const block_q4_0*>(s.down)[size_t(row) * nbf + min(t * kWave + lane, nbf - 1)]);
+        wait_for(&at->ffn, ffns);
+#pragma unroll
+        for (int m = 0; m < M; ++m) {
+            float acc = 0;
+#pragma unroll
+            for (int t = 0; t < 3; ++t) {
+                const int i = t * kWave + lane;
+                if (i < nbf) acc = __builtin_fmaf(w[t].d, q4_0_scaled_dot(w[t], load_x(s.q8m[m * nbf + i])), acc);
+            }
+            acc = dense_sum(acc);
+            if (!lane) s.mlp[m * E + row] = acc;
+        }
+        return done(&at->out);
+    }
+    g -= kOut;
+    if (g < kOut) {
+        const int row = g * 8 + wid;
+        constexpr int kTurns = (Top * NBE + 31) / 32;
+        wait_for(&at->routed, 1);
+#pragma clang loop unroll(disable)
+        for (int m = 0; m < M; ++m) { // What tokens share comes from the cache.
+            Q4Block w[kTurns];
+            float share[kTurns];
+#pragma unroll
+            for (int t = 0; t < kTurns; ++t) {
+                const int j = min(t * kWave + lane, Top * NBE - 1), k = m * Top + j / NBE;
+                w[t] = load_w(static_cast<const block_q4_0*>(s.exp_down)[size_t(at->slot[k]) * s.down_blocks + size_t(row) * NBE + j % NBE]);
+                share[t] = s.wts[k];
+            }
+            if (!m) wait_for(&at->experts, Routes * NBE);
+            float acc = 0;
+#pragma unroll
+            for (int t = 0; t < kTurns; ++t) {
+                const int j = t * kWave + lane;
+                if (j < Top * NBE) acc = __builtin_fmaf(share[t], q4_0_dot(w[t], load_x(s.act[m * Top * NBE + j])), acc);
+            }
+            acc = warp_sum(acc);
+            if (!lane) s.moe[m * E + row] = acc;
+        }
+        return done(&at->out);
+    }
+    combine_step(s, g - kOut, M, lds.red, at, 2 * kOut, eps);
+}
+
+
+// ---------------------------------------------------------------------------------------------------------------
 struct ArgmaxScratch {
     float v[256];
     int i[256];
@@ -955,6 +1469,19 @@ void launch_combine(hipStream_t s, float* x, const float* mlp, const float* moe_
     if (M <= 0 || E != 11 * 256) return;
     k_combine<11><<<dim3(M), dim3(256), 0, s>>>(x, mlp, moe_rows, rows_per_token, ids, table, extra, post1, post2,
                                                 post, out_scale, next_w, q8_out, f32_out, E, eps);
+}
+
+std::size_t moe_step_bytes() { return sizeof(MoeParts); }
+void launch_moe_step(hipStream_t s, const MoeStep& step, void* parts, int M, int F, float eps) {
+    constexpr int kE = 2816, kGate = kExpertFf / kQK;
+    auto* at = static_cast<MoeParts*>(parts);
+    const dim3 block(256), rows(2 * M + 32 + F / 32 + kE / 8 + M * kDecodeTopK * kGate + kE / 8);
+    switch (M) {
+        case 1: k_moe_step<<<dim3(2 + 32 + F / 32 + kE / 8 + kDecodeTopK * kGate + kE / 16), block, 0, s>>>(step, at, F, eps); break;
+        case 2: k_moe_rows<2><<<rows, block, 0, s>>>(step, at, F, eps); break;
+        case 3: k_moe_rows<3><<<rows, block, 0, s>>>(step, at, F, eps); break;
+        case 4: k_moe_rows<4><<<rows, block, 0, s>>>(step, at, F, eps); break;
+    }
 }
 
 void launch_argmax(hipStream_t s, const float* x, int M, int n, void* scratch, int* out, CompactArgmax* compact) {

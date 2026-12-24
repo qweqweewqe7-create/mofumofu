@@ -3,43 +3,17 @@
 #include <rdna4/generation.hpp>
 
 #include <rdna4/hardware.hpp>
+#include <rdna4/json.hpp>
 
 #include <chrono>
 #include <cstdint>
 #include <deque>
-#include <map>
 #include <mutex>
 #include <optional>
 #include <utility>
 #include <variant>
 
 namespace rdna4 {
-namespace json {
-// Keep the original spelling of numbers to round-trip full-width integers and exponents.
-struct Number { std::string spelling; };
-struct Value {
-    using Array = std::vector<Value>;
-    using Object = std::map<std::string, Value, std::less<>>;
-    using Storage = std::variant<std::nullptr_t, bool, Number, std::string, Array, Object>;
-    Storage data = nullptr;
-
-    Value() = default;
-    Value(std::nullptr_t) {}
-    Value(bool value) : data(value) {}
-    Value(Number value) : data(std::move(value)) {}
-    Value(std::string value) : data(std::move(value)) {}
-    Value(std::string_view value) : data(std::string(value)) {}
-    Value(const char* value) : Value(std::string_view(value)) {}
-    Value(Array value) : data(std::move(value)) {}
-    Value(Object value) : data(std::move(value)) {}
-
-    template<class T> const T* get_if() const { return std::get_if<T>(&data); }
-};
-
-Value parse(std::string_view text);
-std::string serialize(const Value& value);
-} // namespace json
-
 inline constexpr std::size_t http_max_body = 4 * 1024 * 1024;
 // With image input: base64 pictures travel inside the request.
 inline constexpr std::size_t http_max_image_body = 64 * 1024 * 1024;
@@ -143,6 +117,9 @@ ServerTurn make_turn(const GenerationResult&, std::size_t prompt_tokens, bool ch
 struct CompletionRequest {
     GenerationRequest generation;
     bool chat = false, stream = false;
+    ReplyStyle style = ReplyStyle::Plain;
+    std::vector<json::Value> tools;
+    std::string opening; // The start of a demanded call; it ends the prompt.
 };
 
 // Lower-cases and validates origins for OpenAiApi::set_allowed_origins; throws std::invalid_argument.

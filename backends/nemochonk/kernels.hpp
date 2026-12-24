@@ -123,21 +123,6 @@ void launch_bf16_linear_multi(
 // Zero-stall mapped host flag signal (replaces WDDM-draining hipStreamSynchronize!)
 void launch_signal_flag(hipStream_t stream, volatile int32_t * d_flag, int32_t seq);
 
-// Single-block compute-queue handoff for M=1 decode: writes ids, wts, and latent_in directly
-// to coherent mapped host memory and publishes the ready sequence with a system fence (ZERO SDMA!).
-void launch_publish_handoff_and_signal(
-    hipStream_t stream,
-    const int32_t * src_ids,
-    const float * src_wts,
-    const float * src_lat,
-    int32_t * dst_ids,
-    float * dst_wts,
-    float * dst_lat,
-    volatile int32_t * d_flag,
-    int32_t seq,
-    int32_t K,
-    int32_t L, const DecodeStepArgs* step = nullptr);
-
 void launch_f32_linear(
     hipStream_t stream,
     const float * W,      // F32 [N, K]
@@ -152,23 +137,14 @@ void launch_hc_init_streams(
     float * streams,      // [M, 3, dim]
     int32_t M, int32_t dim, DecodeStepArgs* step = nullptr, DecodeStepArgs args = {});
 
-// sum[t, d] = sum_{s=0..2} w[s] * streams[t, s, d]; out = RMSNorm(sum, rms_eps) * norm_w
-void launch_hc_read_rmsnorm(
-    hipStream_t stream,
-    const float * streams,  // [M, 3, dim]
-    const float * read_w,   // [3]
-    const float * norm_w,   // [dim]
-    float * out,            // [M, dim]
-    int32_t M, int32_t dim, float rms_eps);
-
-// streams_new[t, dst_s, d] = sum_{src_s=0..2} mix[dst_s*3 + src_s] * streams[t, src_s, d] + write_w[dst_s] * update[t, d]
-void launch_hc_write_mix(
-    hipStream_t stream,
-    float * streams,        // [M, 3, dim] in-place
-    const float * mix_w,    // [3, 3]
-    const float * write_w,  // [3]
-    const float * update,   // [M, dim]
-    int32_t M, int32_t dim);
+inline constexpr int kHcDim = 3072;
+// streams[t, to, d] = sum_{from=0..2} mix[to*3 + from] * streams[t, from, d] + write[to] * update[t, d]. No update: nothing to do.
+struct HcWrite { const float *mix = nullptr, *write = nullptr, *update = nullptr; };
+// out = sum_{s=0..2} read[s] * streams[t, s, d], then RMSNorm * norm if there is one. No out: nothing to do.
+struct HcRead { const float *read = nullptr, *norm = nullptr; float* out = nullptr; };
+// The write, then the reads of its result.
+void launch_hc_step(hipStream_t stream, float* streams, const HcWrite& write, const HcRead& first, const HcRead& second,
+                    int32_t M, float rms_eps);
 
 // ---- Elementwise / Norms / Activations ----
 void launch_rmsnorm_f32(
@@ -317,6 +293,13 @@ void launch_moe_router_top10(
     int32_t * out_ids,        // [M, 10]
     float * out_weights,      // [M, 10]
     int32_t M, float weight_scale, bool bias_on_logits);
+
+// For steps of one or two tokens: router logits and latent input in one launch, then routes, weights and latent input to mapped
+// host memory with a flag behind them.
+struct RouteToHost { int32_t* ids; float *weights, *latent; volatile int32_t* flag; };
+void launch_router_latent(hipStream_t stream, const float* router, DenseView down, const float* x, float* logits, float* latent, int32_t M);
+void launch_route_and_publish(hipStream_t stream, const float* logits, const float* bias, const float* latent, const RouteToHost& to,
+                              int32_t M, int32_t L, float weight_scale, bool bias_on_logits, int32_t seq, const DecodeStepArgs* step);
 
 // ---- Hot VRAM MXFP4 Expert Kernels (GPU 0 & GPU 1 peer) ----
 void launch_mxfp4_expert_up_act(

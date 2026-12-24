@@ -51,6 +51,7 @@ Patches EncoderBase::patches(const VisionImage& image) const {
     p.patch = int(config_.patch);
     p.width = int(config_.width);
     p.position_side = int(config_.position_side);
+    if (config_.window) p.window = int(config_.window);
     for (int c = 0; c < 3; ++c) {
         p.scale[c] = 1.0f / (255.0f * config_.std[c]);
         p.shift[c] = -config_.mean[c] / config_.std[c];
@@ -58,12 +59,12 @@ Patches EncoderBase::patches(const VisionImage& image) const {
     return p;
 }
 
-void EncoderBase::make_rotary(Memory<float>& out, int positions, double base) const {
+void EncoderBase::make_rotary(Memory<float>& out, int positions, double base, double scale) const {
     const int quarter = int(config_.head()) / 4;
     std::vector<float> table(std::size_t(positions) * quarter * 2);
     for (int at = 0; at < positions; ++at)
         for (int i = 0; i < quarter; ++i) {
-            const double angle = at * std::pow(base, -double(i) / quarter);
+            const double angle = at * scale * std::pow(base, -double(i) / quarter);
             table[(std::size_t(at) * quarter + i) * 2] = float(std::cos(angle));
             table[(std::size_t(at) * quarter + i) * 2 + 1] = float(std::sin(angle));
         }
@@ -72,17 +73,30 @@ void EncoderBase::make_rotary(Memory<float>& out, int positions, double base) co
 }
 
 void EncoderBase::encode(const VisionImage& image, std::span<float> rows) {
-    const auto bytes = pixel_bytes(config_, std::uint32_t(image.tokens()));
-    if (!image.tokens() || image.tokens() > max_tokens_ || image.rgb.size() != bytes ||
+    const std::uint32_t cells = image.nx * image.ny, breaks = config_.row_breaks && image.ny ? image.ny - 1 : 0;
+    const auto bytes = pixel_bytes(config_, cells);
+    if (!cells || image.breaks != breaks || image.tokens() > max_tokens_ || image.rgb.size() != bytes ||
         rows.size() != image.tokens() * config_.output)
         throw std::invalid_argument("vision encoder: unexpected image size");
     const DeviceScope scope(device_);
     std::memcpy(rgb_host_, image.rgb.data(), bytes);
     check(hipMemcpyAsync(rgb_, rgb_host_, bytes, hipMemcpyHostToDevice, stream_), "upload pixels");
     run(image);
-    check(hipMemcpyAsync(rows_host_, rows_, rows.size_bytes(), hipMemcpyDeviceToHost, stream_), "read rows");
+    const std::size_t width = config_.output;
+    check(hipMemcpyAsync(rows_host_, rows_, cells * width * 4, hipMemcpyDeviceToHost, stream_), "read rows");
     check(hipStreamSynchronize(stream_), "encode");
-    std::memcpy(rows.data(), rows_host_, rows.size_bytes());
+    // The encoder's tokens follow window by window, the rows line by line with their breaks.
+    const std::uint32_t side = config_.window ? config_.window : std::max(image.nx, image.ny), line = image.nx + (breaks ? 1 : 0);
+    const float* from = rows_host_;
+    for (std::uint32_t wy = 0; wy < image.ny; wy += side)
+        for (std::uint32_t wx = 0; wx < image.nx; wx += side)
+            for (auto y = wy; y < std::min(wy + side, image.ny); ++y) {
+                const auto count = std::min(side, image.nx - wx) * width;
+                std::memcpy(rows.data() + (std::size_t(y) * line + wx) * width, from, count * 4);
+                from += count;
+            }
+    for (std::uint32_t y = 0; y < breaks; ++y)
+        std::memcpy(rows.data() + (std::size_t(y) * line + image.nx) * width, row_break_, width * 4);
     if (!std::ranges::all_of(rows, [](float v) { return std::isfinite(v); }))
         throw std::runtime_error("vision encoder: nonfinite image embeddings");
 }
@@ -90,11 +104,11 @@ void EncoderBase::encode(const VisionImage& image, std::span<float> rows) {
 
 Bytes vision_vram_bytes(const VisionConfig& config, std::uint32_t max_tokens) {
     const auto tokens = std::clamp(max_tokens, config.min_tokens, config.max_tokens);
-    return config.family == VisionFamily::Gemma ? vision::gemma_vram(config, tokens) : vision::qwen_vram(config, tokens);
+    return config.family == VisionFamily::Gemma ? vision::gemma_vram(config, tokens) : vision::prenorm_vram(config, tokens);
 }
 
 std::unique_ptr<VisionEncoder> open_vision_encoder(VisionConfig config, int device, std::uint32_t max_tokens) {
-    const auto open = config.family == VisionFamily::Gemma ? vision::gemma_encoder : vision::qwen_encoder;
+    const auto open = config.family == VisionFamily::Gemma ? vision::gemma_encoder : vision::prenorm_encoder;
     return open(std::move(config), device, max_tokens);
 }
 } // namespace rdna4

@@ -4,6 +4,8 @@
 #include "mxfp4_cpu.hpp"
 #include "prefill_policy.hpp"
 #include "decode_policy.hpp"
+#include "expert_mover.hpp"
+#include "expert_use.hpp"
 #include "topk_select.hpp"
 #include "../gemma4/gguf.hpp"
 
@@ -12,6 +14,8 @@
 #include <rdna4/speculative.hpp>
 
 #include <hip/hip_runtime.h>
+#include <rdna4/runtime/device_clear.hpp>
+#include <rdna4/runtime/image_batch.hpp>
 #include <rdna4/runtime/stream_done.hpp>
 #include <algorithm>
 #include <atomic>
@@ -646,6 +650,49 @@ struct ModelState {
     ExpertSlotLoc pending;
     int incoming = -1;
 
+    // Moves whole experts between RAM and the slots of both GPUs. Pruned slots differ in size and use promote_compact().
+    // At most this many a step, by GPU: the second one often sits on a narrow link.
+    static constexpr int kMoves[2] = {16, 2}, kMovePlaces = 40;
+    std::unique_ptr<ExpertUse> use;
+    uint8_t* move_staging = nullptr;
+    std::vector<uint8_t> moving;
+    std::vector<ExpertMove> moves;
+    std::unique_ptr<ExpertMover> mover; // Its thread reads the rest of this.
+
+    void start_mover() {
+        if (nemo_host_malloc(reinterpret_cast<void**>(&move_staging), size_t(kMovePlaces) * pair_bytes, hipHostMallocPortable) != hipSuccess) {
+            move_staging = nullptr;
+            std::fprintf(stderr, "[mofu] nemochonk: no pinned memory to move experts, they stay where they are\n");
+            return;
+        }
+        use = std::make_unique<ExpertUse>(cfg.n_layers, cfg.n_expert);
+        moving.assign(exp_table.size(), 0);
+        mover = std::make_unique<ExpertMover>(std::array{dev0, dev1}, move_staging, pair_bytes, kMovePlaces, [this](int id, uint8_t* to) {
+            const auto& lw = layers[id / cfg.n_expert];
+            const size_t n_blk = size_t(cfg.n_ff_exp[3]) * (cfg.moe_latent_size / QK_MXFP4), first = size_t(id % cfg.n_expert) * n_blk;
+            pack_mxfp4_split_plane(to, lw.host_up_exps + first, n_blk);
+            pack_mxfp4_split_plane(to + up_bytes, lw.host_down_exps + first, n_blk);
+        });
+    }
+
+    // Between two steps: no kernel reads a slot.
+    void move_experts() {
+        mover->collect([&](const ExpertMover::Copy& c) {
+            exp_table[c.expert] = {int8_t(c.gpu), c.slot};
+            moving[c.expert] = 0;
+        });
+        const int room = mover->room(), second = exp_slots[1] ? std::min(kMoves[1], room) : 0;
+        pick_moves(use->scores(), [&](int id) { return moving[id] ? -2 : int(exp_table[id].gpu); },
+                   {exp_slots[0] ? std::min(kMoves[0], room - second) : 0, second}, moves);
+        for (const auto& m : moves) {
+            const int slot = exp_table[m.out].slot;
+            exp_table[m.out] = {};
+            moving[m.in] = 1;
+            mover->add({m.in, m.gpu, slot, static_cast<uint8_t*>(exp_cache_gpu[m.gpu].ptr) + size_t(slot) * pair_bytes});
+        }
+        if (!moves.empty()) mover->start();
+    }
+
     // Optional NextN MTP-1 layer (blk.40), with host backing for every expert.
     struct MtpWeights {
         bool loaded = false;
@@ -847,6 +894,8 @@ struct ModelState {
     }
 
     ~ModelState() {
+        mover.reset();
+        if (move_staging) (void)nemo_host_free(move_staging);
         if (const char* save_p = std::getenv("MOFU_NEMO_SAVE_PROFILE"); save_p && *save_p) {
             std::vector<std::pair<uint64_t, int>> scored;
             const int total = cfg.n_layers * cfg.n_expert;
@@ -881,6 +930,16 @@ struct ModelState {
     // Called under session_mutex after the final logits join. The old slot is
     // unavailable throughout DMA. No session can observe partially copied data.
     void promote() {
+        if (mover) {
+            try {
+                move_experts();
+            } catch (const std::exception& e) {
+                // What was on its way stays in RAM, where the CPU runs it.
+                std::fprintf(stderr, "[mofu] nemochonk: experts stay where they are from here on: %s\n", e.what());
+                mover.reset();
+            }
+            return;
+        }
         if (!staging) return;
         if (incoming >= 0) {
             hip_require(hipSetDevice(pending.gpu ? dev1 : dev0), "promotion device");
@@ -891,26 +950,7 @@ struct ModelState {
             exp_table[incoming] = pending;
             incoming = -1;
         }
-        if (zero_prune != ExpertSlotKind::Dense) {
-            promote_compact();
-            return;
-        }
-        rdna4::runtime::ExpertSwap swap;
-        auto tier = [&](int id) { return exp_table[id].gpu < 0 ? -1 : 0; };
-        if (!frequency->swaps(opts.inference.placement, tier, {&swap, 1}, 2.0)) return;
-        const auto& lw = layers[swap.incoming / cfg.n_expert];
-        int e = swap.incoming % cfg.n_expert;
-        const size_t n_blk = static_cast<size_t>(cfg.n_ff_exp[3]) * (cfg.moe_latent_size / QK_MXFP4);
-        pack_mxfp4_split_plane(staging, lw.host_up_exps + static_cast<size_t>(e) * n_blk, n_blk);
-        pack_mxfp4_split_plane(staging + up_bytes, lw.host_down_exps + static_cast<size_t>(e) * n_blk, n_blk);
-        pending = exp_table[swap.outgoing];
-        int g = pending.gpu;
-        auto dst = static_cast<uint8_t*>(exp_cache_gpu[g].ptr) + pending.slot * pair_bytes;
-        hip_require(hipSetDevice(g ? dev1 : dev0), "promotion device");
-        hip_require(hipMemcpyAsync(dst, staging, pair_bytes, hipMemcpyHostToDevice, upload[g]), "promotion");
-        exp_table[swap.outgoing] = {};
-        incoming = swap.incoming;
-        hip_require(hipSetDevice(dev0), "restore primary");
+        promote_compact();
     }
 };
 
@@ -1339,7 +1379,7 @@ private:
             if (context_ > static_cast<uint32_t>(topk::kMultiMinKv)) {
                 // Multi-workgroup top-K scratch: zeroed once here, kept zero by the selector's cutoff passes.
                 idx_select_buf_.alloc(dev0_, topk::kScratchBytes);
-                hip_require(hipMemset(idx_select_buf_.ptr, 0, topk::kScratchBytes), "zero top-k scratch");
+                hip_require(rdna4::runtime::clear_device(idx_select_buf_.ptr, topk::kScratchBytes), "zero top-k scratch");
             }
         }
         mqa_partial_buf_.alloc(dev0_, size_t(32) * 4 * cfg.n_head * (cfg.head_dim + 2) * sizeof(float));
@@ -1471,7 +1511,7 @@ private:
                     d_db_ = static_cast<PeerDoorbell*>(db_d);
                     std::memset(h_db_, 0, sizeof(PeerDoorbell));
                     gpu1_bar_.alloc(dev1_, 4 * sizeof(uint32_t));
-                    hip_require(hipMemset(gpu1_bar_.ptr, 0, 4 * sizeof(uint32_t)), "zero gpu1 bar");
+                    hip_require(rdna4::runtime::clear_device(gpu1_bar_.ptr, 4 * sizeof(uint32_t)), "zero gpu1 bar");
                     gpu1_r_cache_.alloc(dev1_, std::min<size_t>(routes, PeerDoorbell::max_routes) * sizeof(ExpertRoute));
                     int cu_cnt = 16, wall_khz = 100000;
                     (void)hipDeviceGetAttribute(&cu_cnt, hipDeviceAttributeMultiprocessorCount, dev1_);
@@ -1652,6 +1692,13 @@ public:
 
     std::span<const int32_t> committed_tokens() const override { return ledger_.committed(); }
     bool needs_prefix_checkpoints() const override { return true; }
+    bool accepts_images() const override { return true; }
+    std::span<const rdna4::ImageInput> images() const override { return images_; }
+    void set_images(std::span<const rdna4::ImageInput> images) override {
+        std::lock_guard lock(model_->session_mutex);
+        rdna4::runtime::check_images(images, context_);
+        images_.assign(images.begin(), images.end());
+    }
 
     void save_prefix_checkpoint() override {
         std::lock_guard lock(model_->session_mutex);
@@ -1719,6 +1766,7 @@ public:
         require(!tokens.empty(), "prefill tokens empty");
         require(pos_ + tokens.size() <= context_, "prefill exceeds context");
         require(logits.size() == static_cast<size_t>(model_->cfg.n_vocab), "logits size mismatch");
+        rdna4::runtime::check_part(images_, static_cast<size_t>(pos_), tokens.size());
         ledger_.begin_write(tokens.size());
         size_t done = 0;
         const bool track_mtp = model_->mtp.loaded;
@@ -1877,6 +1925,7 @@ private:
     // previous forward: drains the peer worker and both streams before the
     // recurrent/KV state is cleared, then rewinds the mapped ready-flag sequence.
     void reset_locked() {
+        images_.clear();
         ledger_.begin_reset();
         ckpts_.clear();
         if (profile_enabled_ && !profiler_.empty()) {
@@ -2224,8 +2273,8 @@ private:
             const size_t base = static_cast<size_t>(il) * cfg.n_expert;
             for (int e : ids) pc[base + static_cast<size_t>(e)] += 1u;
         }
-        if (model_->opts.inference.placement != rdna4::Placement::Frozen)
-            model_->frequency->observe(il, ids, K);
+        if (model_->mover) model_->use->observe(il, ids, K);
+        else if (model_->opts.inference.placement != rdna4::Placement::Frozen) model_->frequency->observe(il, ids, K);
 
         const bool host_backed = lw.host_up_exps != nullptr && lw.host_down_exps != nullptr;
         const bool streamed_prefill = M >= 64 && prefill_gpu_stream_ && host_backed;
@@ -2243,8 +2292,10 @@ private:
             local += table[e].gpu == 0;
             peer += residency(table[e]) == 1;
         }
-        // Frozen scheduling must never vary with OS wakeups or timing noise.
-        const bool adapt = M == 1 && model_->opts.inference.placement != rdna4::Placement::Frozen;
+        // Frozen scheduling must never vary with OS wakeups or timing noise. A measured round trip is for Auto alone: one slow
+        // sample keeps the peer out, and a peer that gets no work is never measured again.
+        const bool adapt = M == 1 && decode_peer_.mode == DecodePeer::Auto &&
+                           model_->opts.inference.placement != rdna4::Placement::Frozen;
         // Prefill and decode use separate peer policies (prefill_policy.hpp). By default
         // multi-token prefill folds GPU1 routes into the batched CPU GEMM: every routed
         // expert keeps its mmap host copy even when GPU1 holds one.
@@ -2818,7 +2869,8 @@ private:
         return local;
     }
 
-    void stage_embeddings(std::span<const int32_t> tokens) {
+    // The inputs of the sequence cells from pos on, images included.
+    void stage_embeddings(std::span<const int32_t> tokens, int32_t pos) {
         const auto & cfg = model_->cfg;
         const int32_t D = cfg.n_embd;
         if (mtp_embd_pending_) {
@@ -2841,6 +2893,10 @@ private:
         } else {
             copy_rows(0, tokens.size());
         }
+        rdna4::runtime::for_image_cells(images_, static_cast<size_t>(pos), tokens.size(), static_cast<size_t>(D),
+                                        [&](size_t first, const float * rows, size_t count) {
+            std::memcpy(h_embd_ + first * D, rows, count * D * sizeof(float));
+        });
     }
 
     void mtp_build_x(const float * embd, const float * h_src, int32_t M) {
@@ -2851,9 +2907,10 @@ private:
         project_dense(mtp.eh_proj, eh, static_cast<float *>(mtp_x_buf_.ptr), M);
     }
 
+    // Each token follows the cell its hidden state comes from.
     void mtp_fill_kv(std::span<const int32_t> tokens, const float * h_src, int32_t start_pos) {
         hip_require(hipSetDevice(dev0_), "set dev0 mtp");
-        stage_embeddings(tokens);
+        stage_embeddings(tokens, start_pos + 1);
         hip_require(hipMemcpyAsync(embd_buf_.ptr, h_embd_, tokens.size() * model_->cfg.n_embd * sizeof(float),
                                    hipMemcpyHostToDevice, s0_), "upload mtp embd");
         hip_require(hipEventRecord(mtp_embd_ready_, s0_), "record MTP embedding upload");
@@ -2901,25 +2958,18 @@ private:
             ~PeerGuard() { session->stop_persistent_peer(true); }
         } peer_guard{this};
         if (mtp.first.gpu == 1 && persistent_peer_) start_persistent_peer(1);
-        stage_embeddings({&token, 1});
+        stage_embeddings({&token, 1}, mtp_pos + 1);
         mtp_build_x(d_h_embd_, h_src, 1);
 
         // Publish the shortcut router output before enqueueing attention and the shared expert.
         launch_rmsnorm_f32(s0_, static_cast<const float *>(mtp_x_buf_.ptr), mtp.ffn_pre_exp_norm,
                            static_cast<float *>(shortcut_buf_.ptr), 1, D, cfg.rms_eps);
-        launch_f32_linear(s0_, mtp.ffn_gate_inp, static_cast<const float *>(shortcut_buf_.ptr),
-                          static_cast<float *>(router_logits_buf_.ptr), 1, cfg.n_expert, D);
-        launch_moe_router_top10(s0_, static_cast<const float *>(router_logits_buf_.ptr), mtp.ffn_exp_probs_b,
-                                static_cast<int32_t *>(router_ids_buf_.ptr),
-                                static_cast<float *>(router_wts_buf_.ptr),
-                                1, cfg.expert_weights_scale, cfg.router_bias_on_logits);
-        project_dense(mtp.ffn_latent_down, static_cast<const float *>(shortcut_buf_.ptr),
-                      static_cast<float *>(latent_in_buf_.ptr), 1);
+        auto* router_logits = static_cast<float*>(router_logits_buf_.ptr);
+        auto* latent = static_cast<float*>(latent_in_buf_.ptr);
+        launch_router_latent(s0_, mtp.ffn_gate_inp, mtp.ffn_latent_down, static_cast<const float*>(shortcut_buf_.ptr), router_logits, latent, 1);
         const int32_t target_seq = ++ready_seq_;
-        launch_publish_handoff_and_signal(s0_, static_cast<const int32_t *>(router_ids_buf_.ptr),
-                                          static_cast<const float *>(router_wts_buf_.ptr),
-                                          static_cast<const float *>(latent_in_buf_.ptr), d_h_ids_, d_h_wts_,
-                                          d_h_lat_in_, d_ready_flag_, target_seq, K, L);
+        launch_route_and_publish(s0_, router_logits, mtp.ffn_exp_probs_b, latent, {d_h_ids_, d_h_wts_, d_h_lat_in_, d_ready_flag_}, 1, L,
+                                 cfg.expert_weights_scale, cfg.router_bias_on_logits, target_seq, nullptr);
 
         // MQA + Lightning Indexer Attention on GPU 0 (overlaps with host router wait)
         launch_rmsnorm_f32(s0_, static_cast<const float *>(mtp_x_buf_.ptr), mtp.attn_norm,
@@ -3306,7 +3356,7 @@ private:
         const bool sparse = pos_ + M > cfg.indexer_top_k;
         require(ready_seq_ <= (std::numeric_limits<int32_t>::max)() - int(dense_segments_.size()), "ready sequence exhausted");
         const auto t_fwd0 = Profile ? Clock::now() : Clock::time_point{};
-        stage_embeddings(tokens);
+        stage_embeddings(tokens, pos_);
         if constexpr (Profile) cp->embed_host_ms += profile_ms(Clock::now() - t_fwd0);
         if (M == 1) {
             launch_hc_init_streams(s0_, d_h_embd_, static_cast<float *>(streams_buf_.ptr), 1, D, device_step, step);
@@ -3335,6 +3385,13 @@ private:
             start_persistent_peer(M);
         }
 
+        // An update of the streams waits here for the next reads of them, to share their launch.
+        HcWrite stream_write;
+        auto step_streams = [&](const HcRead& read, const HcRead& other = {}) {
+            launch_hc_step(s0_, static_cast<float*>(streams_buf_.ptr), stream_write, read, other, M, cfg.rms_eps);
+            stream_write = {};
+        };
+
         // Publish the router first so routed CPU and GPU1 work can overlap
         // the attention and shared FFN queued immediately afterwards.
         auto queue_layer = [&](int il, int target_seq, const DecodeStepArgs* graph_step) {
@@ -3344,9 +3401,18 @@ private:
             // --- Phase A: Enqueue Shortcut-MoE Router + Latent Down + Async D2H + Mapped Signal Flag ---
             if (is_moe) {
                 measure(DenseStage::RouterHandoff, [&] {
-                    launch_hc_read_rmsnorm(s0_, static_cast<const float *>(streams_buf_.ptr),
-                                           lw.hc_moe_read, lw.ffn_pre_exp_norm,
-                                           static_cast<float *>(shortcut_buf_.ptr), M, D, cfg.rms_eps);
+                    auto* shortcut = static_cast<float*>(shortcut_buf_.ptr);
+                    step_streams({lw.hc_moe_read, lw.ffn_pre_exp_norm, shortcut},
+                                 {lw.hc_attn_read, lw.attn_norm, static_cast<float*>(cur_buf_.ptr)});
+                    auto* router_logits = static_cast<float*>(router_logits_buf_.ptr);
+                    auto* latent = static_cast<float*>(latent_in_buf_.ptr);
+                    if (M <= 2) {
+                        launch_router_latent(s0_, lw.ffn_gate_inp, lw.ffn_latent_down, shortcut, router_logits, latent, M);
+                        launch_route_and_publish(s0_, router_logits, lw.ffn_exp_probs_b, latent,
+                                                 {d_h_ids_, d_h_wts_, d_h_lat_in_, d_ready_flag_}, M, L,
+                                                 cfg.expert_weights_scale, cfg.router_bias_on_logits, target_seq, graph_step);
+                        return;
+                    }
                     launch_f32_linear(s0_, lw.ffn_gate_inp, static_cast<const float *>(shortcut_buf_.ptr),
                                       static_cast<float *>(router_logits_buf_.ptr), M, cfg.n_expert, D);
                     launch_moe_router_top10(s0_, static_cast<const float *>(router_logits_buf_.ptr), lw.ffn_exp_probs_b,
@@ -3355,34 +3421,22 @@ private:
                                             M, cfg.expert_weights_scale, cfg.router_bias_on_logits);
                     project_dense(lw.ffn_latent_down, static_cast<const float *>(shortcut_buf_.ptr),
                                        static_cast<float *>(latent_in_buf_.ptr), M);
-                    if (M <= 2) {
-                        // Single compute-queue kernel publishes ids+wts+latent+ready_flag directly over PCIe (ZERO SDMA!).
-                        launch_publish_handoff_and_signal(
-                            s0_,
-                            static_cast<const int32_t *>(router_ids_buf_.ptr),
-                            static_cast<const float *>(router_wts_buf_.ptr),
-                            static_cast<const float *>(latent_in_buf_.ptr),
-                            d_h_ids_, d_h_wts_, d_h_lat_in_,
-                            d_ready_flag_, target_seq, M * cfg.n_expert_used, M * L, graph_step);
-                    } else {
-                        hip_require(rdna4::runtime::copy_pinned(h_ids_, router_ids_buf_.ptr, static_cast<size_t>(M) * cfg.n_expert_used * sizeof(int32_t),
-                                                   hipMemcpyDeviceToHost, s0_), "d2h ids");
-                        hip_require(rdna4::runtime::copy_pinned(h_wts_, router_wts_buf_.ptr, static_cast<size_t>(M) * cfg.n_expert_used * sizeof(float),
-                                                   hipMemcpyDeviceToHost, s0_), "d2h wts");
-                        hip_require(rdna4::runtime::copy_pinned(h_lat_in_, latent_in_buf_.ptr, static_cast<size_t>(M) * L * sizeof(float),
-                                                   hipMemcpyDeviceToHost, s0_), "d2h latent");
-                        launch_signal_flag(s0_, d_ready_flag_, target_seq);
-                    }
+                    hip_require(rdna4::runtime::copy_pinned(h_ids_, router_ids_buf_.ptr, static_cast<size_t>(M) * cfg.n_expert_used * sizeof(int32_t),
+                                               hipMemcpyDeviceToHost, s0_), "d2h ids");
+                    hip_require(rdna4::runtime::copy_pinned(h_wts_, router_wts_buf_.ptr, static_cast<size_t>(M) * cfg.n_expert_used * sizeof(float),
+                                               hipMemcpyDeviceToHost, s0_), "d2h wts");
+                    hip_require(rdna4::runtime::copy_pinned(h_lat_in_, latent_in_buf_.ptr, static_cast<size_t>(M) * L * sizeof(float),
+                                               hipMemcpyDeviceToHost, s0_), "d2h latent");
+                    launch_signal_flag(s0_, d_ready_flag_, target_seq);
                 });
                 if (!graph_step) done0_.submit(s0_);
             }
 
             // --- Phase B: IMMEDIATELY Enqueue GPU 0 SSM/Attn + Shared Expert (ZERO GPU 0 idle bubble!) ---
-            measure(DenseStage::HcNorm, [&] {
-                launch_hc_read_rmsnorm(s0_, static_cast<const float *>(streams_buf_.ptr),
-                                       lw.hc_attn_read, lw.attn_norm,
-                                       static_cast<float *>(cur_buf_.ptr), M, D, cfg.rms_eps);
-            });
+            if (!is_moe)
+                measure(DenseStage::HcNorm, [&] {
+                    step_streams({lw.hc_attn_read, lw.attn_norm, static_cast<float*>(cur_buf_.ptr)});
+                });
 
             if (cfg.is_recr(il)) {
                 const int32_t ri = recr_idx_[il];
@@ -3501,17 +3555,12 @@ private:
                 });
             }
 
-            measure(DenseStage::HcNorm, [&] {
-                launch_hc_write_mix(s0_, static_cast<float *>(streams_buf_.ptr),
-                                    lw.hc_attn_mix, lw.hc_attn_write, static_cast<const float *>(out_buf_.ptr), M, D);
-            });
+            stream_write = {lw.hc_attn_mix, lw.hc_attn_write, static_cast<const float*>(out_buf_.ptr)};
 
             // --- Phase C: FFN / MoE Block ---
             if (cfg.has_ffn(il)) {
                 measure(DenseStage::HcNorm, [&] {
-                    launch_hc_read_rmsnorm(s0_, static_cast<const float *>(streams_buf_.ptr),
-                                           lw.hc_ffn_read, lw.ffn_norm,
-                                           static_cast<float *>(cur_buf_.ptr), M, D, cfg.rms_eps);
+                    step_streams({lw.hc_ffn_read, lw.ffn_norm, static_cast<float*>(cur_buf_.ptr)});
                 });
 
                 measure(DenseStage::SharedDenseFfn, [&] {
@@ -3520,12 +3569,7 @@ private:
                     project_ffn_up(is_moe ? lw.ffn_up_shexp : lw.ffn_up, static_cast<const float*>(cur_buf_.ptr), hidden, M);
                     project_dense(is_moe ? lw.ffn_down_shexp : lw.ffn_down, hidden, down, M);
                 });
-                if (!is_moe) {
-                    measure(DenseStage::HcNorm, [&] {
-                        launch_hc_write_mix(s0_, static_cast<float *>(streams_buf_.ptr), lw.hc_ffn_mix, lw.hc_ffn_write,
-                                            static_cast<const float *>(out_buf_.ptr), M, D);
-                    });
-                }
+                if (!is_moe) stream_write = {lw.hc_ffn_mix, lw.hc_ffn_write, static_cast<const float*>(out_buf_.ptr)};
             }
         };
 
@@ -3545,11 +3589,8 @@ private:
                     launch_vec_add_f32(s0_, out, shared, out, M * D);
                 }
             });
-            measure(DenseStage::HcNorm, [&] {
-                const auto* update = static_cast<const float*>(
-                    M <= 2 && !model_->exact ? shared_buf_.ptr : out_buf_.ptr);
-                launch_hc_write_mix(s0_, static_cast<float*>(streams_buf_.ptr), lw.hc_ffn_mix, lw.hc_ffn_write, update, M, D);
-            });
+            stream_write = {lw.hc_ffn_mix, lw.hc_ffn_write,
+                            static_cast<const float*>(M <= 2 && !model_->exact ? shared_buf_.ptr : out_buf_.ptr)};
         };
 
         int first = 0;
@@ -3561,6 +3602,7 @@ private:
             auto queue_segment = [&](const DecodeStepArgs* graph_step, int seq) {
                 if (pending_moe >= 0) queue_moe_output(pending_moe);
                 for (int il = first; il < segment.end; ++il) queue_layer(il, seq, graph_step);
+                if (stream_write.update) step_streams({}); // A replayed graph leaves nothing behind.
             };
             bool replayed = false;
             if (device_step && graph_enabled_) {
@@ -3620,6 +3662,7 @@ private:
             if constexpr (Profile) events->sum(reduce_start, dense_start, cp->layers[il].reduce_ms);
         }
         if (pending_moe == cfg.n_layers - 1) queue_moe_output(pending_moe);
+        if (stream_write.update) step_streams({});
 
         if constexpr (Profile) events->sum(dense_start, events->record(s0_), cp->dense_ms);
 
@@ -3630,9 +3673,7 @@ private:
 
         // Save raw pre-output_norm hidden states for NextN MTP when loaded
         if (model_->mtp.loaded) {
-            launch_hc_read_rmsnorm(s0_, static_cast<const float *>(streams_buf_.ptr),
-                                   model_->hc_head_read, nullptr,
-                                   static_cast<float *>(mtp_h_saved_.ptr), M, D, cfg.rms_eps);
+            step_streams({model_->hc_head_read, nullptr, static_cast<float*>(mtp_h_saved_.ptr)});
         }
 
         // One dense dispatch and one host join for the requested rows.
@@ -3647,10 +3688,10 @@ private:
             }
             const int32_t rows = verify_preds ? M : 1;
             const bool find_best = verify_preds || greedy;
-            const float * head = static_cast<const float *>(streams_buf_.ptr) + size_t(M - rows) * 3 * D;
+            auto* head = static_cast<float*>(streams_buf_.ptr) + size_t(M - rows) * 3 * D;
             auto * logits = static_cast<float *>(logits_buf_.ptr);
-            launch_hc_read_rmsnorm(s0_, head, model_->hc_head_read, model_->output_norm,
-                                   static_cast<float *>(cur_buf_.ptr), rows, D, cfg.rms_eps);
+            launch_hc_step(s0_, head, {}, {model_->hc_head_read, model_->output_norm, static_cast<float*>(cur_buf_.ptr)}, {},
+                           rows, cfg.rms_eps);
             project_dense(model_->output_w, static_cast<const float *>(cur_buf_.ptr), logits, rows);
             if (find_best) {
                 launch_argmax_f32(s0_, logits, cfg.n_vocab, static_cast<int32_t *>(argmax_id_.ptr),
@@ -3684,8 +3725,10 @@ private:
         stop_persistent_peer(true);
         if (output) model_->promote();
         if constexpr (Profile) {
-            if (!output) hip_require(hipStreamSynchronize(s0_), "sync profile forward");
-            const auto t_fwd1 = Clock::now();
+            auto t_fwd1 = Clock::now();
+            // The flag behind the head is seen before the runtime has retired the events.
+            hip_require(hipStreamSynchronize(s0_), "sync profile forward");
+            if (!output) t_fwd1 = Clock::now();
             events->collect();
             cp->embed_ms += profile_ms(std::max(t_embed, events->host_time(embed_done)) - t_fwd0);
             if (output) {
@@ -3837,6 +3880,7 @@ private:
     double draft_ms_ = 0.0, verify_ms_ = 0.0;
     rdna4::Bytes mtp_extra_vram_ = 0;
     rdna4::PrefixLedger ledger_;
+    std::vector<rdna4::ImageInput> images_;
     rdna4::StateCheckpointStore ckpts_{rdna4::kv_prefix_max_checkpoints(4)};
     std::vector<float> verify_logits_;
     std::vector<int32_t> sample_window_; // repeat-penalty history of the current sampled round
@@ -4294,12 +4338,6 @@ public:
             st->exp_slots[gidx] = max_slots;
             remaining -= target_slots;
             st->place_draft_slots(gidx, target_slots, draft_experts.first(draft_slots));
-            if (opts_.inference.placement != rdna4::Placement::Frozen) {
-                if (!st->staging)
-                    hip_require(nemo_host_malloc(reinterpret_cast<void**>(&st->staging), st->pair_bytes,
-                                              hipHostMallocPortable), "promotion staging");
-                hip_require(hipStreamCreateWithFlags(&st->upload[gidx], hipStreamNonBlocking), "promotion stream");
-            }
         };
 
         st->cpu_ops = &select_mxfp4_cpu_ops();
@@ -4347,6 +4385,9 @@ public:
             cache1 = opts_.expert_cache_secondary ? std::min(opts_.expert_cache_secondary, free1) : free1;
             place_cache(1, st->dev1, cache1, draft_limit(1, cache1));
         }
+        if (opts_.inference.placement != rdna4::Placement::Frozen && st->zero_prune == ExpertSlotKind::Dense &&
+            st->exp_slots[0] + st->exp_slots[1] > 0)
+            st->start_mover();
         if (!st->staging && !st->zero_scans.empty())
             std::vector<ExpertZeroScan>{}.swap(st->zero_scans);
 

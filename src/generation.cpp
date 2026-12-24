@@ -16,8 +16,8 @@ bool Session::decode_compact(std::int32_t, const SamplerConfig&, CompactLogits&)
 }
 
 std::size_t reply_header_tokens(const Tokenizer& tokenizer, std::span<const ChatMessage> messages, std::string_view text,
-                                std::span<const std::int32_t> prompt) {
-    const auto turns = format_chat(tokenizer, messages, false);
+                                std::span<const std::int32_t> prompt, std::span<const json::Value> tools) {
+    const auto turns = format_chat(tokenizer, messages, false, tools);
     if (!text.starts_with(turns)) return 0;
     if (text.size() == turns.size()) return 1; // No header: only the token that yields the first logits stays behind.
     const auto header = tokenizer.encode(text.substr(turns.size()), false);
@@ -130,7 +130,9 @@ GenerationResult generate(Session& session, const Tokenizer& tokenizer, const Ge
     const auto consume = [&](std::int32_t id) {
         if (cancelled()) return false;
         if (id < 0 || std::size_t(id) >= vocab) throw std::runtime_error("session returned an invalid token");
-        if (std::binary_search(eog.begin(), eog.end(), id)) {
+        const bool visible = std::ranges::find(request.visible_tokens, id) != request.visible_tokens.end();
+        if ((!visible && std::binary_search(eog.begin(), eog.end(), id)) ||
+            std::ranges::find(request.stop_tokens, id) != request.stop_tokens.end()) {
             result.finish_reason = "stop";
             return false;
         }
@@ -142,7 +144,7 @@ GenerationResult generate(Session& session, const Tokenizer& tokenizer, const Ge
         result.tokens.push_back(id);
         ++result.generated_tokens;
         if (request.sampler.repeat_penalty != 1) history.push_back(id);
-        if (!tokenizer.is_control(id)) pending += tokenizer.decode_token(id);
+        if (visible || !tokenizer.is_control(id)) pending += tokenizer.decode_token(id);
         auto stop_at = std::string::npos;
         std::size_t hold = 0;
         for (const auto& stop : request.stop_strings) {
@@ -173,7 +175,7 @@ GenerationResult generate(Session& session, const Tokenizer& tokenizer, const Ge
         if (begin < (images.empty() ? 0 : images.back().begin + images.back().tokens()) || !image.tokens() ||
             image.tokens() >= prompt.size() || begin >= prompt.size() - image.tokens())
             throw std::invalid_argument("an image must lie inside the prompt and cannot end it");
-        images.push_back({begin, image.nx, image.ny, image.key, nullptr});
+        images.push_back({begin, image.nx, image.ny, image.key, nullptr, image.breaks});
         result.image_tokens += image.tokens();
     }
     // The last token before position n belongs to an image, so a prefill call cannot end there.
@@ -273,22 +275,21 @@ GenerationResult generate(Session& session, const Tokenizer& tokenizer, const Ge
             if (fast) id = session.decode_greedy(id);
             else if (compact) available = session.decode_compact(id, sampling, packed);
             else session.decode(id, logits);
-            result.decode_ms += ms(start);
             ++result.decode_count;
-            if (cancelled()) break;
+            if (cancelled()) {
+                result.decode_ms += ms(start);
+                break;
+            }
             if (!fast) {
                 const auto sampled = available ? sampler.sample_compact(packed) : std::nullopt;
                 if (sampled) {
                     id = *sampled;
                 } else {
-                    if (compact) {
-                        start = Clock::now();
-                        session.read_decode_logits(logits);
-                        result.decode_ms += ms(start);
-                    }
+                    if (compact) session.read_decode_logits(logits);
                     id = sampler.sample(logits, history);
                 }
             }
+            result.decode_ms += ms(start); // With the sampling, as for drafts.
             more = consume(id);
         }
     }

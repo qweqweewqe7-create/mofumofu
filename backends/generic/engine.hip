@@ -11,6 +11,7 @@
 #include "../gemma4/kernels_fast.hpp"
 #include "../muse_glimmer/kernels.hpp"
 #include "../../src/runtime/tp2_hip_graph.hpp"
+#include <rdna4/runtime/device_clear.hpp>
 #include <rdna4/runtime/stream_done.hpp>
 
 #include <rdna4/kernels/quant.hpp>
@@ -272,7 +273,7 @@ public:
             std::vector<int32_t> iota(M);
             for (std::size_t i = 0; i < M; ++i) iota[i] = int32_t(i);
             hip_ok(hipMemcpy(R.iota, iota.data(), M * 4, hipMemcpyHostToDevice), "init iota");
-            hip_ok(hipMemset(R.step, 0, kStepHdr + m_->row_b), "zero step");
+            hip_ok(rdna4::runtime::clear_device(R.step, kStepHdr + m_->row_b), "zero step");
             hip_ok(hipHostMalloc(reinterpret_cast<void **>(&R.h_rows), std::max<std::size_t>(1, M * m_->row_b)), "pinned rows");
             hip_ok(hipHostMalloc(reinterpret_cast<void **>(&R.h_step), kStepHdr + m_->row_b), "pinned step");
             hip_ok(hipHostMalloc(reinterpret_cast<void **>(&R.h_out), sizeof(SingleTransferDecodeOut)), "pinned out");

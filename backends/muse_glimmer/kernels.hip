@@ -74,13 +74,17 @@ __global__ __launch_bounds__(256) void k_embd_rms_norm_q4k(
     const int wid = tid >> 5;
     const int lane = tid & 31;
     const int nb = dim >> 8; // dim / 256
-    const int32_t tok = tokens[m];
-    const block_q4_K * row = tok_embd + static_cast<size_t>(tok) * nb;
+    const block_q4_K * row = tok_embd ? tok_embd + static_cast<size_t>(tokens[m]) * nb : nullptr;
     float * xrow = x_out + static_cast<size_t>(m) * dim;
 
-    // Pass 1: dequantize Q4_K row into xrow and accumulate sum-of-squares
+    // Pass 1: dequantize Q4_K row into xrow and accumulate sum-of-squares. Without a table xrow holds the embedding.
     float ss0 = 0.0f;
     for (int ib = 0; ib < nb; ++ib) {
+        if (!row) {
+            const float v = xrow[ib * 256 + tid];
+            ss0 += v * v;
+            continue;
+        }
         const block_q4_K & b = row[ib];
         const float d = fp16_to_fp32(b.d);
         const float dmin = fp16_to_fp32(b.dmin);

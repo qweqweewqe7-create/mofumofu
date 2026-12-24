@@ -2120,9 +2120,16 @@ void Dsv41Engine::GpuStage::start_stager(int requests_per_token, bool defer_uplo
 
     stager_ = std::make_unique<ExpertStager>();
     stager_->init(info.device_id, max_bytes, requests_per_token,
-                  [this](uint32_t l, uint32_t e, uint8_t* dst, size_t* n) {
+                  [this](uint32_t l, uint32_t e, uint8_t* dst, size_t* n) -> const uint8_t* {
+        // Tier-2 holds the expert in the same layout and never moves it: no need to read it twice.
+        const size_t gi = static_cast<size_t>(l) * engine_.cfg_.n_routed_experts + e;
+        if (const uint8_t* host = gi < zc_exp_host_.size() ? zc_exp_host_[gi] : nullptr; host) {
+            const auto& layout = engine_.exp_layout_[l];
+            *n = layout.gate_bytes + layout.up_bytes + layout.down_bytes;
+            return host;
+        }
         *n = stage_expert(l, e, dst);
-        return *n != 0;
+        return *n ? dst : nullptr;
     });
 #ifdef _WIN32
     // Decode commits at most this many staged H2D uploads per eligible layer (0 = all ready ones).
@@ -3260,8 +3267,18 @@ size_t Dsv41Engine::GpuStage::dyn_restore(const std::vector<int32_t>& owners, si
     return written;
 }
 
-bool Dsv41Engine::rewind(int keep) {
-    if (keep <= 0 || keep > pos_) return false;
+int Dsv41Engine::rewind(int keep) {
+    if (keep <= 0 || keep > pos_) return 0;
+    if (keep < pos_) {
+        if (pos_ > static_cast<int>(cfg_.sliding_window)) return 0;
+        // The first half of an open pair is gone once the next pair has begun: go on at a pair's start.
+        keep &= ~1;
+        if (!keep) return 0;
+    }
+    return step_to(keep) ? keep : 0;
+}
+
+bool Dsv41Engine::step_to(int keep) {
     if (cfg_.engram.present) {
         engram_drain();
         if (comp_history_.size() < static_cast<size_t>(keep)) return false;
@@ -3271,6 +3288,43 @@ bool Dsv41Engine::rewind(int keep) {
     for (auto& stage : stages_) {
         if (stage) stage->cur_n_cand_ = 0;
     }
+    return true;
+}
+
+template <class F> void Dsv41Engine::each_window_buffer(F&& body) const {
+    for (int i = 0; i < stage_count_; ++i) {
+        const auto& stage = *stages_[i];
+        if (stage.d_win_kv_.data()) body(stage, stage.d_win_kv_);
+        for (const auto* pairs : {&stage.d_comp_pair_ck_, &stage.d_comp_pair_cg_})
+            for (const auto& pair : *pairs)
+                if (pair.data()) body(stage, pair);
+    }
+}
+
+size_t Dsv41Engine::window_bytes() const {
+    size_t bytes = 0;
+    each_window_buffer([&](const GpuStage&, const HipBuffer& buffer) { bytes += buffer.bytes(); });
+    return bytes;
+}
+
+void Dsv41Engine::save_window(std::span<std::byte> out) {
+    each_window_buffer([&](const GpuStage& stage, const HipBuffer& buffer) {
+        HipDeviceGuard guard(stage.info.device_id);
+        DSV41_HIP_CHECK(hipStreamSynchronize(stage.stream_));
+        DSV41_HIP_CHECK(hipMemcpy(out.data(), buffer.data(), buffer.bytes(), hipMemcpyDeviceToHost));
+        out = out.subspan(buffer.bytes());
+    });
+}
+
+bool Dsv41Engine::restore_window(std::span<const std::byte> saved, int pos) {
+    if (pos <= 0 || pos > pos_ || saved.size() != window_bytes() || !step_to(pos)) return false;
+    each_window_buffer([&](const GpuStage& stage, const HipBuffer& buffer) {
+        HipDeviceGuard guard(stage.info.device_id);
+        DSV41_HIP_CHECK(hipStreamSynchronize(stage.stream_));
+        DSV41_HIP_CHECK(hipMemcpy(buffer.data(), saved.data(), buffer.bytes(),
+                                  hipMemcpyHostToDevice));
+        saved = saved.subspan(buffer.bytes());
+    });
     return true;
 }
 

@@ -365,7 +365,8 @@ static std::string jplan(const PlacementPlan& p, const HardwareProfile& h, bool 
          <<",\"total_experts\":"<<m->total_experts<<",\"vram_budget\":"<<m->vram_budget
          <<",\"expert_vram_bytes\":"<<m->expert_vram_bytes<<",\"expert_host_bytes\":"<<m->expert_host_bytes<<'}';
     } else if (const auto* q=std::get_if<Qwen4ExpPlan>(&p.backend)) {
-        j<<"{\"mode\":\"single\",\"gpu\":"<<q->gpu<<",\"context\":"<<q->context<<",\"prefill_chunk\":"<<q->prefill_chunk
+        j<<"{\"mode\":"<<jstr(q->second_gpu<0?"single":"dual")<<",\"gpu\":"<<q->gpu<<",\"second_gpu\":"<<q->second_gpu
+         <<",\"second_expert_bytes\":"<<q->second_expert_bytes<<",\"context\":"<<q->context<<",\"prefill_chunk\":"<<q->prefill_chunk
          <<",\"expert_cache_bytes\":"<<q->expert_cache_bytes<<",\"host_pinned_bytes\":"<<q->host_pinned_bytes
          <<",\"host_arena_bytes\":"<<q->host_arena_bytes<<",\"vram_reserve_bytes\":"<<q->vram_reserve_bytes<<'}';
     } else if (const auto* m=std::get_if<MusePlan>(&p.backend)) {
@@ -700,8 +701,9 @@ static int mofu_main(int argc,wchar_t** argv) try {
                    "  --allow-origin URL serve without a key: let pages from URL (http(s)://host[:port], or *)\n"
                    "                     call the API (repeatable); default: loopback pages and the web UI only\n"
                    "  --mmproj FILE      serve: read images with this encoder (Qwen4 35B, Qwen3.8 Flash Next,\n"
-                   "                     Gemma 4 26B and 31B)\n"
-                   "  --image-max-tokens N  tokens a large image may take (default 2048, Gemma at most 1024 and --batch)\n"
+                   "                     Gemma 4 26B and 31B, Muse Glimmer, NemoChonk)\n"
+                   "  --image-max-tokens N  tokens a large image may take (default 2048, Muse on one GPU 1024;\n"
+                   "                     Gemma at most 1024 and --batch)\n"
                    "  --vision-device ID GPU that encodes images (default: the primary)\n"
                    "  -p, --prompt TEXT  submit a text prompt; with --chat, start with this message\n"
                    "  -n, --max-tokens N limit generated tokens in text/chat mode (default 256)\n"
@@ -709,7 +711,8 @@ static int mofu_main(int argc,wchar_t** argv) try {
                    "  --no-chat-template encode raw text without adding conversation markers\n"
                    "  --stop STR         stop text/chat at STR without displaying it (repeatable)\n"
                    "  --auto-plan       use the hardware plan at load (default); --no-plan uses manual settings\n"
-                   "  --secondary -1     single GPU. Automatic Gemma placement can also choose TP2.\n"
+                   "  --secondary ID|-1  second GPU, -1: none. Default: the plan decides. Qwen3.8 Flash Next uses\n"
+                   "                     one only if you name it here\n"
                    "  --draft PATH       model drafter for Gemma 31B, Gemma 26B A4B, NemoChonk or\n"
                    "                     Qwen3.8 Flash Next (GGUF)\n"
                    "  --draft-lookup     prompt/history n-gram drafting with a batch-verify target\n"
@@ -721,7 +724,7 @@ static int mofu_main(int argc,wchar_t** argv) try {
                    "  --repeat [N]       N extra passes (default 1) after reset; greedy IDs must match pass 0\n"
                    "  --json OUT         per-step latency, page faults and working set as JSON (no logits)\n"
                    "  --reset-mode       kv: clear KV/position; full: also restore placement state\n"
-                   "  --placement        expert placement: frozen or async, for DeepSeek also epoch\n"
+                   "  --placement        expert placement for DeepSeek (async, epoch, frozen) and NemoChonk (async, frozen)\n"
                    "  --host-limit MIB   plan for this much RAM (DeepSeek, Qwen 3.8 / 4, Gemma 26B A4B)\n"
                    "  --vram-limit MIB   cap the planned GPU budget (Gemma 26B A4B hybrid CPU-expert mode)\n"
                    "  --force FILE       teacher forcing: decode step i feeds FILE's token i-1 instead of the greedy\n"
@@ -897,7 +900,8 @@ static int mofu_main(int argc,wchar_t** argv) try {
         throw std::invalid_argument("Muse/generic TP2 split expects a ratio in [0.20, 0.50]");
     if(!plan_only && !gemma && !deepseek && !qwen4exp && !gemma_moe && !muse && !nemochonk && !generic)
         throw std::runtime_error("no forward backend for "+std::string(family));
-    o.placement=placement.value_or(Placement::Frozen);
+    // Token ID runs keep the experts where they are, so that they repeat exactly.
+    o.placement=placement.value_or(nemochonk && (serve || text_mode)?Placement::Async:Placement::Frozen);
     if(!deepseek && !nemochonk && o.placement!=Placement::Frozen)
         throw std::invalid_argument("--placement applies to DeepSeek and NemoChonk");
     if(host_limit && ((!qwen4exp && !gemma_moe && !deepseek) || (!plan_only && !auto_plan)))
@@ -916,13 +920,17 @@ static int mofu_main(int argc,wchar_t** argv) try {
         if(image_max_tokens || vision_device) throw std::invalid_argument("--image-max-tokens and --vision-device need --mmproj");
     } else {
         vision_config=read_vision_config(mmproj);
-        const bool supported=vision_config->family==VisionFamily::Qwen?qwen4exp:gemma || gemma_moe;
+        const auto kind=vision_config->family;
+        const bool supported=kind==VisionFamily::Qwen?qwen4exp:kind==VisionFamily::Gemma?gemma || gemma_moe:
+            kind==VisionFamily::Muse?muse:nemochonk;
         if(!supported)
-            throw std::invalid_argument("image input supports Qwen4 35B, Qwen3.8 Flash Next and Gemma 4 26B/31B, each with its own mmproj");
+            throw std::invalid_argument("image input supports Qwen4 35B, Qwen3.8 Flash Next, Gemma 4 26B/31B, Muse Glimmer and NemoChonk, each with its own mmproj");
         if(vision_config->output!=w.model.hidden)
             throw std::invalid_argument("this mmproj belongs to another model: its embeddings are "+
                 std::to_string(vision_config->output)+" wide, the model's "+std::to_string(w.model.hidden));
-        vision_vram=vision_vram_bytes(*vision_config,image_max_tokens.value_or(2048));
+        // One 16 GB card has little room left beside Muse.
+        if(!image_max_tokens) image_max_tokens=muse && o.secondary<0?1024:2048;
+        vision_vram=vision_vram_bytes(*vision_config,*image_max_tokens);
         o.images=true;
     }
     std::optional<Tokenizer> tokenizer;
@@ -1050,7 +1058,7 @@ static int mofu_main(int argc,wchar_t** argv) try {
         } else {
             const auto& q=std::get<Qwen4ExpPlan>(planned.backend);
             o.primary=q.gpu;
-            o.secondary=-1;
+            o.secondary=q.second_gpu;
             o.batch=q.prefill_chunk;
         }
     } else {
@@ -1085,7 +1093,7 @@ static int mofu_main(int argc,wchar_t** argv) try {
     if(o.secondary>=0) devices.push_back(describe(o.secondary,"secondary",log));
     std::unique_ptr<VisionEncoder> vision;
     if(vision_config) {
-        auto tokens=image_max_tokens.value_or(2048);
+        auto tokens=*image_max_tokens;
         // Gemma reads an image in one prompt batch.
         if(gemma || gemma_moe) {
             if(o.batch<vision_config->min_tokens)

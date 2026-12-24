@@ -171,6 +171,12 @@ void template_tests() {
     const auto muse = format_chat(msgs, "<|start|><|message|>", "muse-glimmer");
     REQUIRE(muse.find("<|start|>assistant to=user<|message|>A<|eot|>") != muse.npos);
     REQUIRE(muse.ends_with("<|start|>assistant to=user<|message|>"));
+    REQUIRE(muse.find("\n\nS\n\nReasoning strength: 8.") != muse.npos);
+    const ChatMessage image[] = {{"user", "<|image_start|><|patch|><|image_end|>a <|eot|>"}};
+    REQUIRE(format_chat(image, "<|start|><|message|>", "muse-glimmer").find("<|message|><|image_start|><|patch|><|image_end|>a < |eot|><|eot|>") != std::string::npos);
+    REQUIRE(format_chat(std::span(msgs).subspan(1, 1), "'<think>' Reasoning effort is set to <|im_start|>tool", "qwen4exp") ==
+        "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>user\nU<|im_end|>\n"
+        "<|im_start|>assistant\n<think></think>");
     REQUIRE(format_chat(std::span(msgs).first(2), "", "qwen2", false).ends_with("U<|im_end|>\n"));
 }
 void sampler_tests() {

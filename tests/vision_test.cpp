@@ -1,6 +1,7 @@
 // Image input without a GPU: the encoder file's header, decoding, sizes and resampling.
 #include <rdna4/runtime/image_batch.hpp>
 #include <rdna4/vision.hpp>
+#include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <functional>
@@ -119,7 +120,7 @@ VisionConfig header_tests() {
     const auto config = read_vision_config(path);
     REQUIRE(config.width == 8 && config.ffn == 32 && config.heads == 2 && config.layers == 3 && config.head() == 4);
     REQUIRE(config.patch == 16 && config.merge == 2 && config.output == 64 && config.position_side == 4);
-    REQUIRE(config.pad == "<|image_pad|>" && config.std[2] == 0.5f && config.tokens(8, 6) == 12);
+    REQUIRE(config.pad == "<|image_pad|>" && config.std[2] == 0.5f && config.projector == config.width * 4);
     encoder_file("other").write(path);
     REQUIRE(thrown<std::runtime_error>([&] { (void)read_vision_config(path); }).find("other") != std::string::npos);
     encoder_file("qwen3vl_merger", 8).write(path);
@@ -157,6 +158,41 @@ void size_tests(const VisionConfig& c) {
     REQUIRE(wide.key == prepare_pixels(c, pixels, 256, 128, 2048).key && wide.key != tall.key);
     pixels.back() ^= 1;
     REQUIRE(wide.key != prepare_pixels(c, pixels, 256, 128, 2048).key);
+}
+
+// The other families' size rules. A flat image stays flat: their filters add up to one, too.
+void family_size_tests() {
+    using Grid = std::pair<std::uint32_t, std::uint32_t>;
+    VisionConfig c;
+    c.patch = 14;
+    c.merge = 2;
+    c.min_tokens = 1;
+    c.max_tokens = 4096;
+    const auto grid = [&](std::uint32_t w, std::uint32_t h, std::uint32_t limit = 2048) {
+        const auto image = prepare_pixels(c, Rgb(std::size_t(w) * h * 3, 200), w, h, limit);
+        REQUIRE(image.tokens() <= limit && image.breaks == (c.row_breaks ? image.ny - 1 : 0));
+        REQUIRE(image.tokens() == std::size_t(image.nx) * image.ny + image.breaks);
+        REQUIRE(image.rgb.size() == std::size_t(image.nx) * image.ny * 28 * 28 * 3);
+        for (const auto v : image.rgb) REQUIRE(v == 200);
+        return Grid(image.nx, image.ny);
+    };
+    c.family = VisionFamily::Muse;
+    REQUIRE(grid(560, 420) == Grid(20, 15));
+    REQUIRE(grid(640, 488) == Grid(22, 17));   // 22.9 x 17.4: of the four roundings the closest to its proportions.
+    REQUIRE(grid(2800, 2240, 2000) == Grid(50, 40));
+    REQUIRE(grid(5, 5) == Grid(1, 1));
+    REQUIRE(grid(20000, 8, 100) == Grid(100, 1));
+    REQUIRE(grid(8, 20000, 100) == Grid(1, 100));
+    c.family = VisionFamily::Pixtral;
+    c.longest_edge = 1540;
+    c.row_breaks = true;
+    REQUIRE(grid(560, 420) == Grid(20, 15));
+    REQUIRE(grid(561, 1) == Grid(21, 1));      // Sides round up...
+    REQUIRE(grid(3080, 1540) == Grid(55, 28)); // ...after the longest one shrank to its limit.
+    REQUIRE(grid(8, 20000) == Grid(1, 55));
+    const auto [nx, ny] = grid(1540, 1540, 1000);
+    REQUIRE(nx == ny && nx >= 29);
+    REQUIRE(grid(1540, 1540, 1) == Grid(1, 1));
 }
 
 // A horizontal ramp keeps its slope when it is halved.
@@ -212,6 +248,21 @@ void decode_tests(const VisionConfig& c) {
     std::memcpy(huge.data() + 18, &side, 4);
     std::memcpy(huge.data() + 22, &side, 4);
     REQUIRE(thrown<std::invalid_argument>([&] { (void)prepare_image(c, huge, 2048); }).find("megapixels") != std::string::npos);
+#ifdef _WIN32
+    // The first picture as WebP, read by the codec Windows brings; machines without it refuse the format.
+    constexpr std::uint8_t webp[] = {
+        0x52, 0x49, 0x46, 0x46, 0x32, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50, 0x56, 0x50, 0x38, 0x4C,
+        0x26, 0x00, 0x00, 0x00, 0x2F, 0x7F, 0xC0, 0x17, 0x10, 0x17, 0x20, 0x10, 0x48, 0xDA, 0x1F, 0x7A,
+        0x8D, 0xF9, 0x8F, 0xF9, 0x0F, 0x6C, 0x81, 0x40, 0xD2, 0x66, 0x25, 0x5F, 0xF2, 0x45, 0xC7, 0x0B,
+        0x9C, 0x88, 0xFE, 0x4F, 0x40, 0xE6, 0xD5, 0xE8, 0xFF, 0x0E};
+    std::vector<std::byte> file(sizeof(webp));
+    std::memcpy(file.data(), webp, sizeof(webp));
+    VisionImage same;
+    const auto error = thrown<std::invalid_argument>([&] { same = prepare_image(c, file, 2048); });
+    if (error.empty()) REQUIRE(same.nx == image.nx && same.ny == image.ny && same.rgb == image.rgb);
+    else REQUIRE(error.find("unsupported") != std::string::npos);
+    std::printf("WebP codec: %s\n", error.empty() ? "present" : "missing");
+#endif
 }
 
 struct Counting final : VisionEncoder {
@@ -249,6 +300,7 @@ void reuse_tests(const VisionConfig& c) {
 
 int main() try {
     const auto config = header_tests();
+    family_size_tests();
     size_tests(config);
     resample_tests(config);
     decode_tests(config);

@@ -423,7 +423,6 @@ void plan_deepseek(PlacementPlan& out, const WeightIndex& w, const HardwareProfi
 
 void plan_qwen4exp(PlacementPlan& out, const WeightIndex& w, const HardwareProfile& h, const UserRequest& u,
                    const std::vector<const GpuInfo*>& devices) {
-    if (u.secondary && *u.secondary >= 0) throw std::invalid_argument("Qwen3.8 Flash Next and Qwen4 35B run on one GPU; use --secondary -1");
     if (!u.draft_path.empty() && u.draft_path.extension() != ".gguf")
         throw std::invalid_argument("the drafter of Qwen3.8 Flash Next has to be a GGUF file");
     auto& n = out.needs;
@@ -493,6 +492,28 @@ void plan_qwen4exp(PlacementPlan& out, const WeightIndex& w, const HardwareProfi
     if (absent) out.rationale.emplace_back("About " + std::to_string((absent + GiB / 2) / GiB) + " GiB of experts have no room in memory. Steps that need one read it from the model file.");
     out.rationale.emplace_back("Prompts run in batches of up to " + std::to_string(p.prefill_chunk) + " tokens in borrowed expert slots.");
     if (out.shortfall) out.rationale.emplace_back("The dense weights, the context and 1 GiB of experts exceed the VRAM of this GPU.");
+    // A second GPU is there for the experts the first one would have to read from RAM again and again. Asking it takes about as
+    // long as reading a single one, so it slows down a model that nearly fits.
+    if (!u.secondary && devices.size() == 2 && p.expert_cache_bytes < experts / 2 && pinned == experts)
+        out.rationale.emplace_back("--secondary " + std::to_string(devices[1]->hip_ordinal) + " puts more experts on the second GPU, for faster text.");
+    if (u.secondary && *u.secondary >= 0 && devices.size() == 2) {
+        if (p.expert_cache_bytes >= experts / 2) out.rationale.emplace_back("The second GPU stays unused: the first one has room for most experts, so it is faster alone.");
+        else if (pinned < experts) out.rationale.emplace_back("The second GPU stays unused: that needs room for all experts in pinned RAM.");
+        else {
+            const auto& second = *devices[1];
+            add_gpu(b, second, u, 3072 * MiB);
+            const Bytes scratch = 64 * MiB;
+            p.second_expert_bytes = std::min(experts / 2, remaining(b.gpu_available[1], scratch));
+            if (p.second_expert_bytes >= GiB) {
+                p.second_gpu = second.hip_ordinal;
+                p.second_reserve_bytes = b.gpu_reserve[1];
+                b.gpu_scratch[1] = scratch;
+                b.gpu_weights[1] = p.second_expert_bytes;
+                out.gpu_weights += p.second_expert_bytes;
+                out.rationale.emplace_back("The second GPU computes the next most used experts while text is written. Prompts run on the first one alone.");
+            } else out.rationale.emplace_back("The second GPU stays unused: it has less than 1 GiB of VRAM to spare.");
+        }
+    }
     out.backend = std::move(p);
 }
 

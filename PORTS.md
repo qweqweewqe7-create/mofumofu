@@ -1,18 +1,18 @@
-# Native Integration Record · 0.2.0
+# Native Integration Record · 0.2.1
 
 The build consumes in-tree backends under `backends/` without requiring external source trees. Never package local launchers, checkpoints, or private `_local/` artifacts for public distribution.
 
-| Component | Path | Status in 0.2.0 | Notes |
+| Component | Path | Status in 0.2.1 (SpeedBench, 2K prompts) | Notes |
 |---|---|---|---|
 | Shared Runtime | `include/rdna4/runtime/` | Production (`tp2_graph.hpp`, `expert_scheduler.hpp`, `contracts.hpp`, `decoder_desc.hpp`) | Shared across Muse, Generic, NemoChonk, and planner |
 | Tokenizer / Sampler / HTTP Server | `src/tokenizer*.cpp`, `src/sampler.cpp`, `src/generation.cpp`, `src/openai_api.cpp`, `src/server_win32.cpp` | Production (CTest + live HTTP/SSE + universal KV prefix caching verified) | Zero external dependencies beyond WinSock2 (`ws2_32`) on Windows |
-| Gemma 4 31B (+ MTP) | `backends/gemma4/` | Production (Dual TP2 + MTP verify graph `86.4 tok/s`) | MIT (`backends/gemma4/LICENSE`) |
-| Gemma 4 26B A4B | `backends/gemma4moe/` | Production (Single 16 GB full-VRAM `182.4 tok/s` raw / `279.4 tok/s` w/ MTP, 100% exact) | Reuses `g4` fast GEMV & flash prefill; M=2..4 multi-token verify |
-| Muse-Glimmer-1.5-30B | `backends/muse_glimmer/` | Production (Dual TP2 `1,600 PP` (4K) / `47.7 tok/s` raw / `75.1–111.5 tok/s` w/ DFlash-2, 100% exact) | 52-layer TP2 HIP Graph, fused QKVG & SwiGLU, 5-layer DFlash-2 drafter graph |
+| Gemma 4 31B (+ MTP) | `backends/gemma4/` | Production (Dual TP2 + MTP verify graph `84.5 tok/s`) | MIT (`backends/gemma4/LICENSE`) |
+| Gemma 4 26B A4B | `backends/gemma4moe/` | Production (Single 16 GB full-VRAM `291 tok/s` w/ MTP, 100% exact) | Reuses `g4` fast GEMV & flash prefill; M=2..4 multi-token verify |
+| Muse-Glimmer-1.5-30B | `backends/muse_glimmer/` | Production (Dual TP2 `1,548 PP` / `111 tok/s` w/ DFlash-2, 100% exact) | 52-layer TP2 HIP Graph, fused QKVG & SwiGLU, 5-layer DFlash-2 drafter graph |
 | Generic Dense | `backends/generic/` | Beta (1,471 CPU checks + the `g4` GPU kernels, own GEMV in `gemv.hip` for Q5_K and IQ4_XS) | Supports `llama`, `qwen2`, `qwen3`, `mistral` (incl. Mistral SWA + linear RoPE scaling) |
-| QFN (+ DFlash-2), Qwen4-35B-A3B (+ MTP) | `backends/qwen4exp/` | One GPU: QFN `2,890–2,970 PP` (4K) / `73.5 tok/s` raw / `84.0–90.7 tok/s` w/ DFlash-2, Qwen4 `163 tok/s` w/ MTP | Reads the published GGUF files, see below |
-| NemoChonk-Nano-95B | `backends/nemochonk/` | Production (`1,406 PP` w/ `PEER=1` / `50.0 tok/s` raw / `50.0–51.7 tok/s` w/ MTP-1 BF16+Q8_0) | Q8 split-plane dense, GPU0 dense HIP Graphs, 4-token AVX-512/AVX2 MXFP4 + Q8-parity GPU1 peer |
-| DeepSeek-V4.1-Flash | `backends/deepseek41/` | Production (`712 PP` (4K) / `34.3 tok/s` 4K warm async TG, 84.2% VRAM hit, 99.7% resident) | MIT, author-owned (`dsv41_engine`, root [LICENSE](LICENSE)); ggml / Unicode notices in `backends/deepseek41/THIRD_PARTY_NOTICES.md` |
+| QFN (+ DFlash-2), Qwen4-35B-A3B (+ MTP) | `backends/qwen4exp/` | One GPU: QFN `2,288 PP` / `95 tok/s` w/ DFlash-2 (`126 tok/s` with a second GPU), Qwen4 `4,369 PP` / `155 tok/s` w/ MTP | Reads the published GGUF files, see below |
+| NemoChonk-Nano-95B | `backends/nemochonk/` | Production (one GPU `951 PP` / `80 tok/s`, two `1,066 PP` / `73 tok/s`, w/ MTP-1 BF16+Q8_0) | Q8 split-plane dense, GPU0 dense HIP Graphs, 4-token AVX-512/AVX2 MXFP4 + Q8-parity GPU1 peer |
+| DeepSeek-V4.1-Flash | `backends/deepseek41/` | Production (one GPU `320 PP` / `24 tok/s`, two `428 PP` / `26 tok/s`) | MIT, author-owned (`dsv41_engine`, root [LICENSE](LICENSE)); ggml / Unicode notices in `backends/deepseek41/THIRD_PARTY_NOTICES.md` |
 
 ### Muse DFlash-2 adaptive blocks (experimental, source builds)
 
@@ -91,12 +91,12 @@ The rows below the first come from `--host-limit` on a PC with 192 GB, which pla
 use as there is now. Windows had the whole model file in its cache there, so a real 32 GB PC is slower, depending on its SSD.
 
 Pinned memory, the requests of the GPU for experts it does not find, and the ordinary-RAM level are in `memory.cpp`. A read
-that fails or takes longer than 1.5 s ends the request with an error, and the model has to be loaded again. A plan for
-experts on a second GPU is in [docs/second-gpu-experts.md](docs/second-gpu-experts.md).
+that fails or takes longer than 1.5 s ends the request with an error, and the model has to be loaded again. `--secondary ID`
+puts experts of QFN on a second GPU, see [docs/second-gpu-experts.md](docs/second-gpu-experts.md).
 
-### Image input (QFN, Qwen4 and Gemma 4)
+### Image input (QFN, Qwen4, Gemma 4, Muse-Glimmer and NemoChonk)
 
-`mofu serve --mmproj FILE` reads images with the model's vision encoder (`backends/vision/`, projectors `qwen3vl_merger` and `gemma4v`). The encoders run in FP16 on the matrix cores. Their weights stay in pinned host memory; the next layer is uploaded while the current one computes, so VRAM holds two layers and the working buffers (306 MiB for Qwen at 2048 tokens per image, 319 MiB for Gemma at 1024).
+`mofu serve --mmproj FILE` reads images with the model's vision encoder (`backends/vision/`, projectors `qwen3vl_merger`, `gemma4v`, `muse-glimmer-1.5` and `pixtral`). The encoders run in FP16 on the matrix cores. Their weights stay in pinned host memory; the next layer is uploaded while the current one computes, so VRAM holds two layers and the working buffers (306 MiB for Qwen at 2048 tokens per image, 319 MiB for Gemma at 1024).
 
 | Encoder | Image tokens | RX 9070 XT | RX 9060 XT, PCIe 4.0 x4 |
 |---|---:|---:|---:|
@@ -106,11 +106,26 @@ experts on a second GPU is in [docs/second-gpu-experts.md](docs/second-gpu-exper
 | Gemma 4 | 80 | 37 ms | 195 ms |
 | Gemma 4 | 280 | 94 ms | 247 ms |
 | Gemma 4 | 1024 | 445 ms | 804 ms |
+| Muse-Glimmer | 252 | 96 ms | |
+| Muse-Glimmer | 1369 | 411 ms | |
+| Muse-Glimmer | 2000 | 616 ms | |
+| NemoChonk | 265 | 87 ms | |
+| NemoChonk | 1405 | 612 ms | |
+| NemoChonk | 2039 | 1,070 ms | |
 
 - **QFN and Qwen4:** image cells enter the prompt pass as rows with interleaved M-RoPE positions from a per-cell table.
 - **Gemma 4 26B and 31B:** image tokens attend to each other in both directions on the sliding-window layers, and backwards only on the global ones. An image therefore has to lie in one prompt batch (`include/rdna4/runtime/image_batch.hpp`), which limits it to 1024 tokens and to `--batch`. Those batches run a second instance of the D256 prefill attention (`SPAN`); text batches keep theirs. The prompt puts a line break after each image, because 31B QAT otherwise reads a digit right behind it twice ("line 5" as "line 55", in llama.cpp too).
+- **Muse-Glimmer:** the encoder attends in windows of 16 x 16 tokens except on every fourth layer and the last. One GPU takes up to 1,024 tokens an image by default, two take 2,048. Its weights need 3.7 GB of RAM.
+- **NemoChonk:** images keep their shape up to 1,540 pixels on the longer side, with a break token after each line of patches. 3.2 GB of RAM.
 
 Encoded images are kept in RAM (up to 256 MiB), so later turns of a chat do not encode them again. KV reuse stops at the first image that differs. Tests: `vision` and `server_api_test`.
+
+### Tool calls and thinking
+
+`src/chat_template.cpp` writes the tools and earlier calls of a request in the format the model was trained on, and
+`src/chat_reply.cpp` reads calls back out of the reply while it streams. `tool_choice` `required` or a named function starts
+the reply with the opening of a call. The thinking part goes to `reasoning_content`. Tags that belong to neither do not reach
+the client. The prompts match the templates in the GGUF files, checked against jinja. Tests: `chat` and `server_api_test`.
 
 ### Prefix reuse with a drafter (QFN and Qwen4)
 

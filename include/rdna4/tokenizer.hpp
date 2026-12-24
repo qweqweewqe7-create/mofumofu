@@ -1,4 +1,5 @@
 #pragma once
+#include <rdna4/chat.hpp>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
@@ -43,11 +44,7 @@ private:
     std::string pending_;
 };
 
-struct ChatMessage {
-    std::string role, content;
-};
-std::string format_chat(std::span<const ChatMessage> messages, std::string_view gguf_template,
-                        std::string_view family, bool add_assistant = true);
-std::string format_chat(const Tokenizer&, std::span<const ChatMessage> messages,
-                        bool add_assistant = true);
+std::string format_chat(const Tokenizer&, std::span<const ChatMessage> messages, bool add_assistant = true,
+                        std::span<const json::Value> tools = {});
+ReplyStyle reply_style(const Tokenizer&);
 } // namespace rdna4

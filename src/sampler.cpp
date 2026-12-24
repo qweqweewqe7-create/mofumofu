@@ -1,5 +1,6 @@
 #include <rdna4/sampler.hpp>
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cmath>
 #include <limits>
@@ -67,6 +68,37 @@ template<class Visit> void visit_at_least(std::span<const float> values, float c
     }
     for (; i < values.size(); ++i)
         if (values[i] >= cut) visit(i);
+}
+
+// Scaled gap below the maximum down to which a filter likely keeps tokens: `count` of them, or `share` of the mass. Only a
+// guess to sort fewer tokens; the caller proves its cutoff or takes another way.
+double likely_gap(std::span<const float> values, double max, double temperature, std::size_t count, double share) {
+    constexpr int bins = 160;
+    constexpr double width = -head_gap / bins;
+    std::array<std::uint32_t, bins + 1> found{};
+    const float top = float(max), scale = float(1 / (temperature * width));
+    if (!std::isfinite(scale)) return head_gap;
+    std::int32_t bin[block_size];
+    std::size_t i = 0;
+    const auto bin_of = [&](float v) {
+        const float at = (top - v) * scale;
+        return std::int32_t(at < float(bins) ? (at > 0 ? at : 0.0f) : float(bins));
+    };
+    for (; i + block_size <= values.size(); i += block_size) {
+        for (std::size_t j = 0; j < block_size; ++j) bin[j] = bin_of(values[i + j]);
+        for (const auto b : bin) ++found[std::size_t(b)];
+    }
+    for (; i < values.size(); ++i) ++found[std::size_t(bin_of(values[i]))];
+    const auto mass = [&](int b) { return found[std::size_t(b)] * std::exp(-(b + 0.5) * width); };
+    double total = 0, sum = 0;
+    for (int b = 0; b < bins; ++b) total += mass(b);
+    std::size_t n = 0;
+    for (int b = 0; b < bins; ++b) {
+        sum += mass(b);
+        n += found[std::size_t(b)];
+        if (n >= count || sum >= share * total) return -(b + 1) * width;
+    }
+    return head_gap;
 }
 
 double total_weight(std::span<const Candidate> items) {
@@ -205,7 +237,8 @@ double Sampler::select(std::span<const float> logits, std::span<const std::int32
     if (filtered) {
         // Use a raw-logit cutoff for the scan, then certify it in the reference's
         // scaled double space. Round the cutoff down to include boundary ties.
-        const double gap = config_.min_p > 0 ? std::log(double(config_.min_p)) : head_gap;
+        const double gap = config_.min_p > 0 ? std::log(double(config_.min_p))
+            : likely_gap(logits, max, temp, k < logits.size() ? k : SIZE_MAX, 1 - 0.75 * (1 - double(config_.top_p)));
         const float cut = rounded_cut(max + temp * gap);
         collect(cut, temp);
         const auto omitted = logits.size() - candidates_.size();

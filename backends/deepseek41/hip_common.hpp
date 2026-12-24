@@ -1,5 +1,6 @@
 #pragma once
 
+#include <rdna4/runtime/device_clear.hpp>
 #include <hip/hip_runtime.h>
 
 #include <array>
@@ -141,7 +142,7 @@ public:
 
     void alloc_zero(size_t bytes) {
         alloc(bytes);
-        if (bytes > 0) DSV41_HIP_CHECK(hipMemset(ptr_, 0, bytes));
+        if (bytes > 0) DSV41_HIP_CHECK(rdna4::runtime::clear_device(ptr_, bytes));
     }
 
     void reset() noexcept {

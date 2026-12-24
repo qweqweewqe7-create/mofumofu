@@ -10,7 +10,7 @@
 #include <vector>
 
 namespace rdna4 {
-enum class VisionFamily : std::uint8_t { Qwen, Gemma };
+enum class VisionFamily : std::uint8_t { Qwen, Gemma, Muse, Pixtral };
 
 // What a mmproj file says about its encoder and how the language model expects its images.
 struct VisionConfig {
@@ -19,7 +19,11 @@ struct VisionConfig {
     std::uint32_t width{}, ffn{}, heads{}, layers{};
     std::uint32_t patch{}, merge{};    // Pixels per patch side, patches per token side.
     std::uint32_t output{};            // Width of the language model's embeddings.
-    std::uint32_t position_side{};     // Learned positions per axis: a square grid (Qwen) or two tables (Gemma).
+    std::uint32_t position_side{};     // Learned positions per axis: a square grid (Qwen, Muse) or two tables (Gemma).
+    std::uint32_t projector{};         // Width behind the first step of the projector (all but Gemma).
+    std::uint32_t window{};            // Tokens per side of the attention windows most layers keep to; 0: none.
+    std::uint32_t longest_edge{};      // Pixels, for models that only shrink images longer than this; 0: no such rule.
+    bool row_breaks{};                 // One more token between the rows of an image.
     float eps{};
     float mean[3]{}, std[3]{};
     std::uint32_t min_tokens{}, max_tokens{};
@@ -27,9 +31,6 @@ struct VisionConfig {
     std::string begin, pad, end;
 
     std::uint32_t head() const { return width / heads; }
-    std::uint32_t tokens(std::uint32_t patches_x, std::uint32_t patches_y) const {
-        return patches_x / merge * (patches_y / merge);
-    }
 };
 // Throws std::runtime_error for a file that is not a supported encoder.
 VisionConfig read_vision_config(const std::filesystem::path& mmproj);
@@ -40,9 +41,10 @@ struct VisionImage {
     std::uint32_t nx{}, ny{};          // Token grid.
     std::vector<std::uint8_t> rgb;     // Rows of patches_x * patch pixels.
     std::uint64_t key{};               // Hash of the pixels and the grid.
-    std::size_t tokens() const { return std::size_t(nx) * ny; }
+    std::uint32_t breaks{};            // Tokens between the rows.
+    std::size_t tokens() const { return std::size_t(nx) * ny + breaks; }
 };
-// Decodes JPEG, PNG, BMP or GIF bytes (EXIF orientation applied, transparency over white) and resizes to at most
+// Decodes JPEG, PNG, WebP, BMP or GIF bytes (EXIF orientation applied, transparency over white) and resizes to at most
 // max_tokens. Throws std::invalid_argument for data that is not a usable image.
 VisionImage prepare_image(const VisionConfig&, std::span<const std::byte> file, std::uint32_t max_tokens);
 VisionImage prepare_pixels(const VisionConfig&, std::span<const std::uint8_t> rgb, std::uint32_t width,
@@ -60,7 +62,7 @@ public:
     virtual ~VisionEncoder() = default;
     virtual const VisionConfig& config() const = 0;
     virtual std::uint32_t max_tokens() const = 0;
-    // Writes image.tokens() rows of config().output floats.
+    // Writes image.tokens() rows of config().output floats, line by line.
     virtual void encode(const VisionImage&, std::span<float> rows) = 0;
     // The same rows, kept for a while: a chat sends its earlier images again with every turn.
     Rows rows(const VisionImage&);

@@ -2,6 +2,7 @@
 #include "gpu_kernels.hpp"
 #include "quant_types.hpp"
 
+#include <rdna4/runtime/device_clear.hpp>
 #include <algorithm>
 #include <cstring>
 #include <future>
@@ -107,9 +108,9 @@ size_t Dsv41Engine::GpuStage::batch_scratch(bool allocate) {
         b.storage.alloc(bytes);
         layout();
         if (!lane) {
-            DSV41_HIP_CHECK(hipMemset(b.router_tickets, 0, cap * sizeof(unsigned int)));
+            DSV41_HIP_CHECK(rdna4::runtime::clear_device(b.router_tickets, cap * sizeof(unsigned int)));
             if (gpu_hc_fused_supported(H, D))
-                DSV41_HIP_CHECK(hipMemset(b.hc_scratch, 0, cap * gpu_hc_fused_scratch_bytes(D)));
+                DSV41_HIP_CHECK(rdna4::runtime::clear_device(b.hc_scratch, cap * gpu_hc_fused_scratch_bytes(D)));
         }
         const unsigned int pinned_flags = engine_.expert_mode_ && !lane
             ? hipHostMallocPortable : hipHostMallocDefault;

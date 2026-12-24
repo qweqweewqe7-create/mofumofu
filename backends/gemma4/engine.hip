@@ -1,3 +1,4 @@
+#include <rdna4/runtime/device_clear.hpp>
 #include <fstream>
 #include <type_traits>
 #include "engine_impl.hpp"
@@ -566,13 +567,13 @@ bool EngineImpl::load(const g4_load_params_t & p, const g4_tune_params_t * tune,
                 const bool use_single_v = (p.kv_mode == G4_KV_SINGLE_V && !ls.is_swa && ls.k_eq_v);
                 if (!dev_alloc(rs.dev_id, dl.v_qs, n_q_elems, err) ||
                     !dev_alloc(rs.dev_id, dl.v_d,  n_d_elems, err)) { destroy(); return false; }
-                G4_HIP_CHECK(hipMemset(dl.v_qs, 0, n_q_elems * sizeof(int8_t)), err);
-                G4_HIP_CHECK(hipMemset(dl.v_d,  0, n_d_elems * sizeof(uint16_t)), err);
+                G4_HIP_CHECK(rdna4::runtime::clear_device(dl.v_qs, n_q_elems * sizeof(int8_t)), err);
+                G4_HIP_CHECK(rdna4::runtime::clear_device(dl.v_d, n_d_elems * sizeof(uint16_t)), err);
                 if (!use_single_v) {
                     if (!dev_alloc(rs.dev_id, dl.k_qs, n_q_elems, err) ||
                         !dev_alloc(rs.dev_id, dl.k_d,  n_d_elems, err)) { destroy(); return false; }
-                    G4_HIP_CHECK(hipMemset(dl.k_qs, 0, n_q_elems * sizeof(int8_t)), err);
-                    G4_HIP_CHECK(hipMemset(dl.k_d,  0, n_d_elems * sizeof(uint16_t)), err);
+                    G4_HIP_CHECK(rdna4::runtime::clear_device(dl.k_qs, n_q_elems * sizeof(int8_t)), err);
+                    G4_HIP_CHECK(rdna4::runtime::clear_device(dl.k_d, n_d_elems * sizeof(uint16_t)), err);
                 }
             }
         }

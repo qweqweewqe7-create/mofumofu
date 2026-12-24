@@ -334,49 +334,6 @@ void launch_signal_flag(hipStream_t stream, volatile int32_t * d_flag, int32_t s
     k_signal_flag<<<1, 32, 0, stream>>>(d_flag, seq);
 }
 
-__global__ __launch_bounds__(256) void k_publish_handoff_and_signal(
-    const int32_t * __restrict__ src_ids,
-    const float * __restrict__ src_wts,
-    const float * __restrict__ src_lat,
-    int32_t * __restrict__ dst_ids,
-    float * __restrict__ dst_wts,
-    float * __restrict__ dst_lat,
-    volatile int32_t * flag,
-    int32_t seq, int32_t K, int32_t L, const DecodeStepArgs* step) {
-    const int tid = threadIdx.x;
-    if (tid < K) {
-        dst_ids[tid] = src_ids[tid];
-        dst_wts[tid] = src_wts[tid];
-    }
-    const int n4 = L >> 2;
-    for (int i = tid; i < n4; i += 256) {
-        reinterpret_cast<float4 *>(dst_lat)[i] = reinterpret_cast<const float4 *>(src_lat)[i];
-    }
-    __syncthreads();
-    if (tid == 0) {
-        if (step) seq += step->ready_base;
-        __threadfence_system();
-        *flag = seq;
-    }
-}
-
-void launch_publish_handoff_and_signal(
-    hipStream_t stream,
-    const int32_t * src_ids,
-    const float * src_wts,
-    const float * src_lat,
-    int32_t * dst_ids,
-    float * dst_wts,
-    float * dst_lat,
-    volatile int32_t * d_flag,
-    int32_t seq,
-    int32_t K,
-    int32_t L, const DecodeStepArgs* step) {
-    k_publish_handoff_and_signal<<<1, 256, 0, stream>>>(
-        src_ids, src_wts, src_lat, dst_ids, dst_wts, dst_lat, d_flag, seq, K, L, step);
-}
-
-
 // Each wave packs one row-local group. Integer magnitudes also detect BF16
 // subnormals when the device is compiled with fast-math.
 __global__ __launch_bounds__(128) void k_pack_dense(
@@ -749,79 +706,75 @@ void launch_hc_init_streams(hipStream_t stream, const float * embd, float * stre
     k_hc_init_streams<<<grid, 256, 0, stream>>>(embd, streams, M, dim, step, args);
 }
 
-__global__ __launch_bounds__(256) void k_hc_read_rmsnorm(
-    const float * __restrict__ streams,
-    const float * __restrict__ read_w,
-    const float * __restrict__ norm_w,
-    float * __restrict__ out,
-    int32_t M, int32_t dim, float rms_eps) {
-    const int tok = blockIdx.x;
-    if (tok >= M) return;
-    const float w0 = read_w[0], w1 = read_w[1], w2 = read_w[2];
-    const float * s0 = streams + (static_cast<size_t>(tok) * 3 + 0) * dim;
-    const float * s1 = s0 + dim;
-    const float * s2 = s1 + dim;
-    float * dst = out + static_cast<size_t>(tok) * dim;
-
-    float sum_sq = 0.0f;
-    for (int d = threadIdx.x; d < dim; d += 256) {
-        const float v = fmaf(w0, s0[d], fmaf(w1, s1[d], w2 * s2[d]));
-        dst[d] = v;
-        sum_sq = fmaf(v, v, sum_sq);
-    }
-    if (!norm_w) return;
-    sum_sq = warp_sum32(sum_sq);
-    __shared__ float smem[8];
-    if ((threadIdx.x & 31) == 0) smem[threadIdx.x >> 5] = sum_sq;
+// Total over the 256 threads of a block. smem: 8 floats nobody else uses.
+__device__ __forceinline__ float block_sum256(float v, float* smem) {
+    v = warp_sum32(v);
+    if ((threadIdx.x & 31) == 0) smem[threadIdx.x >> 5] = v;
     __syncthreads();
-    if (threadIdx.x < 32) {
-        float s = threadIdx.x < 8 ? smem[threadIdx.x] : 0.0f;
-        s = warp_sum32(s);
-        if (threadIdx.x == 0) smem[0] = rsqrtf(s / static_cast<float>(dim) + rms_eps);
+    const int lane = threadIdx.x & 31;
+    return warp_sum32(lane < 8 ? smem[lane] : 0.0f);
+}
+
+// An update of the three streams and up to two normalized reads of the result, one block a token. The same few values are used
+// throughout, so they stay in registers. width is kHcDim: dividing by a constant rounds differently.
+__global__ __launch_bounds__(256) void k_hc_step(float* __restrict__ streams, HcWrite write, HcRead first, HcRead second,
+                                                 float width, float rms_eps) {
+    constexpr int kEach = kHcDim / 256;
+    const size_t tok = blockIdx.x;
+    float* s0 = streams + tok * 3 * kHcDim + threadIdx.x;
+    float* s1 = s0 + kHcDim;
+    float* s2 = s1 + kHcDim;
+    float n0[kEach], n1[kEach], n2[kEach];
+    #pragma unroll
+    for (int i = 0; i < kEach; ++i) n0[i] = s0[256 * i], n1[i] = s1[256 * i], n2[i] = s2[256 * i];
+    if (write.update) {
+        const float* update = write.update + tok * kHcDim + threadIdx.x;
+        float u[kEach], mix_w[9], write_w[3];
+        #pragma unroll
+        for (int i = 0; i < kEach; ++i) u[i] = update[256 * i];
+        #pragma unroll
+        for (int i = 0; i < 9; ++i) mix_w[i] = write.mix[i]; // {3, 3} -> [to * 3 + from]
+        #pragma unroll
+        for (int i = 0; i < 3; ++i) write_w[i] = write.write[i];
+        #pragma unroll
+        for (int i = 0; i < kEach; ++i) {
+            const float a0 = n0[i], a1 = n1[i], a2 = n2[i];
+            n0[i] = mix_w[0] * a0 + mix_w[1] * a1 + mix_w[2] * a2 + write_w[0] * u[i];
+            n1[i] = mix_w[3] * a0 + mix_w[4] * a1 + mix_w[5] * a2 + write_w[1] * u[i];
+            n2[i] = mix_w[6] * a0 + mix_w[7] * a1 + mix_w[8] * a2 + write_w[2] * u[i];
+        }
+        #pragma unroll
+        for (int i = 0; i < kEach; ++i) s0[256 * i] = n0[i], s1[256 * i] = n1[i], s2[256 * i] = n2[i];
     }
-    __syncthreads();
-    const float scale = smem[0];
-    for (int d = threadIdx.x; d < dim; d += 256) {
-        dst[d] = dst[d] * scale * norm_w[d];
+    __shared__ float smem[2][8];
+    #pragma unroll
+    for (int p = 0; p < 2; ++p) {
+        const HcRead& to = p ? second : first;
+        if (!to.out) return;
+        const float w0 = to.read[0], w1 = to.read[1], w2 = to.read[2];
+        float v[kEach], norm[kEach], sum_sq = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < kEach; ++i) {
+            v[i] = fmaf(w0, n0[i], fmaf(w1, n1[i], w2 * n2[i]));
+            sum_sq = fmaf(v[i], v[i], sum_sq);
+        }
+        float* out = to.out + tok * kHcDim + threadIdx.x;
+        if (!to.norm) {
+            #pragma unroll
+            for (int i = 0; i < kEach; ++i) out[256 * i] = v[i];
+            continue;
+        }
+        #pragma unroll
+        for (int i = 0; i < kEach; ++i) norm[i] = to.norm[threadIdx.x + 256 * i];
+        const float scale = rsqrtf(block_sum256(sum_sq, smem[p]) / width + rms_eps);
+        #pragma unroll
+        for (int i = 0; i < kEach; ++i) out[256 * i] = v[i] * scale * norm[i];
     }
 }
 
-void launch_hc_read_rmsnorm(
-    hipStream_t stream,
-    const float * streams, const float * read_w, const float * norm_w,
-    float * out, int32_t M, int32_t dim, float rms_eps) {
-    k_hc_read_rmsnorm<<<dim3(M), 256, 0, stream>>>(streams, read_w, norm_w, out, M, dim, rms_eps);
-}
-
-__global__ __launch_bounds__(256) void k_hc_write_mix(
-    float * __restrict__ streams,
-    const float * __restrict__ mix_w,
-    const float * __restrict__ write_w,
-    const float * __restrict__ update,
-    int32_t M, int32_t dim) {
-    const int tok = blockIdx.y;
-    const int d = blockIdx.x * 256 + threadIdx.x;
-    if (tok >= M || d >= dim) return;
-    float * s0 = streams + (static_cast<size_t>(tok) * 3 + 0) * dim;
-    float * s1 = s0 + dim;
-    float * s2 = s1 + dim;
-    const float a0 = s0[d], a1 = s1[d], a2 = s2[d];
-    const float u = update[static_cast<size_t>(tok) * dim + d];
-    // mix_w layout: {3, 3} -> mix_w[dst_s * 3 + src_s]
-    const float n0 = mix_w[0] * a0 + mix_w[1] * a1 + mix_w[2] * a2 + write_w[0] * u;
-    const float n1 = mix_w[3] * a0 + mix_w[4] * a1 + mix_w[5] * a2 + write_w[1] * u;
-    const float n2 = mix_w[6] * a0 + mix_w[7] * a1 + mix_w[8] * a2 + write_w[2] * u;
-    s0[d] = n0;
-    s1[d] = n1;
-    s2[d] = n2;
-}
-
-void launch_hc_write_mix(
-    hipStream_t stream,
-    float * streams, const float * mix_w, const float * write_w, const float * update,
-    int32_t M, int32_t dim) {
-    dim3 grid((dim + 255) / 256, M);
-    k_hc_write_mix<<<grid, 256, 0, stream>>>(streams, mix_w, write_w, update, M, dim);
+void launch_hc_step(hipStream_t stream, float* streams, const HcWrite& write, const HcRead& first, const HcRead& second,
+                    int32_t M, float rms_eps) {
+    k_hc_step<<<M, 256, 0, stream>>>(streams, write, first, second, static_cast<float>(kHcDim), rms_eps);
 }
 
 // ============================================================================
@@ -952,18 +905,21 @@ __global__ __launch_bounds__(256) void k_reduce_local_rmsnorm_f32(
     float * __restrict__ out,
     int32_t dim,
     float eps) {
-    // dim = 768 -> 3 elements per thread across 256 threads!
-    float vals[4];
-    float sum_sq = 0.0f;
-    int cnt = 0;
-    for (int d = threadIdx.x; d < dim; d += 256) {
-        float v = host_sum[d];
-        for (int j = 0; j < n_local; ++j) {
-            v += local_parts[static_cast<size_t>(j) * dim + d];
-        }
-        vals[cnt++] = v;
-        sum_sq = fmaf(v, v, sum_sq);
+    // dim = 768 -> 3 elements per thread. The host sum comes over PCIe: ask for all of it at once.
+    constexpr int kMost = 4;
+    const int count = (dim - static_cast<int>(threadIdx.x) + 255) / 256;
+    float vals[kMost];
+    #pragma unroll
+    for (int i = 0; i < kMost; ++i) vals[i] = i < count ? host_sum[threadIdx.x + 256 * i] : 0.0f;
+    for (int j = 0; j < n_local; ++j) {
+        const float* part = local_parts + static_cast<size_t>(j) * dim + threadIdx.x;
+        #pragma unroll
+        for (int i = 0; i < kMost; ++i)
+            if (i < count) vals[i] += part[256 * i];
     }
+    float sum_sq = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < kMost; ++i) sum_sq = fmaf(vals[i], vals[i], sum_sq);
     sum_sq = warp_sum32(sum_sq);
     __shared__ float smem[8];
     if ((threadIdx.x & 31) == 0) smem[threadIdx.x >> 5] = sum_sq;
@@ -997,7 +953,8 @@ void launch_reduce_local_rmsnorm_f32(
 // 4. Gated Delta Product (GDP / SSM): Conv1D + L2Norm + VGPR Rectangular Recurrence
 // ============================================================================
 
-template <bool Snapshot>
+// Normalize: also what k_l2norm_128 does to q and k, whose vectors of 128 lie within a block.
+template <bool Snapshot, bool Normalize>
 __global__ __launch_bounds__(256) void k_ssm_conv1d_silu(
     const float * __restrict__ q_in,   // [M, 3072]
     const float * __restrict__ k_in,   // [M, 9216]
@@ -1030,7 +987,7 @@ __global__ __launch_bounds__(256) void k_ssm_conv1d_silu(
             cur = v_in[static_cast<size_t>(t) * 4608 + (c - 12288)];
         }
         const float conv_val = fmaf(w0, h0, fmaf(w1, h1, fmaf(w2, h2, w3 * cur)));
-        const float y = silu_dev(conv_val);
+        float y = silu_dev(conv_val);
         h0 = h1;
         h1 = h2;
         h2 = cur;
@@ -1043,6 +1000,17 @@ __global__ __launch_bounds__(256) void k_ssm_conv1d_silu(
             }
         }
 
+        if constexpr (Normalize) {
+            if (c < 12288) {
+                __shared__ float smem[2][256];
+                smem[t & 1][threadIdx.x] = y;
+                __syncthreads();
+                const float* p = smem[t & 1] + (threadIdx.x & 128) + (threadIdx.x & 31);
+                const float v0 = p[0], v1 = p[32], v2 = p[64], v3 = p[96];
+                const float ss = warp_sum32(v0 * v0 + v1 * v1 + v2 * v2 + v3 * v3);
+                y *= rsqrtf(ss + 1e-6f);
+            }
+        }
         if (c < 3072) {
             q_out[static_cast<size_t>(t) * 3072 + c] = y;
         } else if (c < 12288) {
@@ -1081,11 +1049,20 @@ void launch_ssm_conv1d_silu(
     const float * conv_w, float * conv_state,
     float * q_out, float * k_out, float * v_out, int32_t M, float * first_state) {
     constexpr int blocks = (16896 + 255) / 256;
+    if (M <= 2) {
+        if (first_state)
+            k_ssm_conv1d_silu<true, true><<<blocks, 256, 0, stream>>>(
+                q_in, k_in, v_in, conv_w, conv_state, q_out, k_out, v_out, M, first_state);
+        else
+            k_ssm_conv1d_silu<false, true><<<blocks, 256, 0, stream>>>(
+                q_in, k_in, v_in, conv_w, conv_state, q_out, k_out, v_out, M, nullptr);
+        return;
+    }
     if (first_state)
-        k_ssm_conv1d_silu<true><<<blocks, 256, 0, stream>>>(
+        k_ssm_conv1d_silu<true, false><<<blocks, 256, 0, stream>>>(
             q_in, k_in, v_in, conv_w, conv_state, q_out, k_out, v_out, M, first_state);
     else
-        k_ssm_conv1d_silu<false><<<blocks, 256, 0, stream>>>(
+        k_ssm_conv1d_silu<false, false><<<blocks, 256, 0, stream>>>(
             q_in, k_in, v_in, conv_w, conv_state, q_out, k_out, v_out, M, nullptr);
     // L2 normalize q [M*24, 128] and k [M*72, 128]
     const int32_t nq = M * 24;
@@ -2171,53 +2148,62 @@ void launch_mqa_attn_d256(
 // 6. MoE Router (512 experts, sigmoid, +bias, top-10, norm + scale 3.16)
 // ============================================================================
 
+// The ten best of 512 logits by probability (or logit) plus bias, lowest number first on a tie, in every thread's ids. 256 threads.
+__device__ __forceinline__ void router_top10(const float* __restrict__ logits, const float* __restrict__ bias, bool bias_on_logits,
+                                             float* __restrict__ s_probs, float (*s_best)[8], int (*s_id)[8], int (&ids)[10]) {
+    const int tid = threadIdx.x, lane = tid & 31;
+    const auto better = [](float s, int i, float& best, int& id) {
+        if (s > best || (s == best && i < id)) best = s, id = i;
+    };
+    float sel[2];
+    #pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const float l = logits[tid + 256 * i];
+        const float p = 1.0f / (1.0f + expf(-l));
+        s_probs[tid + 256 * i] = p;
+        sel[i] = (bias_on_logits ? l : p) + bias[tid + 256 * i];
+    }
+    for (int k = 0; k < 10; ++k) {
+        float best = -1e30f;
+        int id = 0;
+        better(sel[0], tid, best, id);
+        better(sel[1], tid + 256, best, id);
+        #pragma unroll
+        for (int d = 16; d; d >>= 1) better(__shfl_xor(best, d, 32), __shfl_xor(id, d, 32), best, id);
+        if (lane == 0) s_best[k][tid >> 5] = best, s_id[k][tid >> 5] = id;
+        __syncthreads();
+        best = s_best[k][lane & 7], id = s_id[k][lane & 7];
+        #pragma unroll
+        for (int d = 4; d; d >>= 1) better(__shfl_xor(best, d, 32), __shfl_xor(id, d, 32), best, id);
+        ids[k] = id;
+        if (id == tid) sel[0] = -1e30f;
+        if (id == tid + 256) sel[1] = -1e30f;
+    }
+}
+
+// One thread: weights of the picked experts, scaled to a fixed sum.
+__device__ __forceinline__ void router_store(const int (&ids)[10], const float* s_probs, float weight_scale, int32_t* out_ids, float* out_weights) {
+    float wts[10], wsum = 0.0f;
+    #pragma unroll
+    for (int k = 0; k < 10; ++k) wts[k] = s_probs[ids[k]], wsum += wts[k];
+    // Matches llama-graph.cpp:2590 clamp to F16 min normal (6.103515625e-5f)
+    const float inv = weight_scale / fmaxf(wsum, 6.103515625e-5f);
+    #pragma unroll
+    for (int k = 0; k < 10; ++k) out_ids[k] = ids[k], out_weights[k] = wts[k] * inv;
+}
+
 __global__ __launch_bounds__(256) void k_moe_router_top10(
     const float * __restrict__ logits,
     const float * __restrict__ exp_bias,
     int32_t * __restrict__ out_ids,
     float * __restrict__ out_weights,
-    int32_t M, float weight_scale, bool bias_on_logits) {
-    const int tok = blockIdx.x;
-    if (tok >= M) return;
-
-    __shared__ float s_probs[512];
-    __shared__ float s_sel[512];
-
-    const float * row = logits + static_cast<size_t>(tok) * 512;
-    for (int i = threadIdx.x; i < 512; i += 256) {
-        const float l = row[i];
-        const float p = 1.0f / (1.0f + expf(-l));
-        s_probs[i] = p;
-        s_sel[i] = (bias_on_logits ? l : p) + exp_bias[i];
-    }
-    __syncthreads();
-
-    if (threadIdx.x == 0) {
-        int32_t ids[10];
-        float wts[10];
-        float wsum = 0.0f;
-        for (int k = 0; k < 10; ++k) {
-            int best_i = 0;
-            float best_s = -1e30f;
-            for (int e = 0; e < 512; ++e) {
-                if (s_sel[e] > best_s) {
-                    best_s = s_sel[e];
-                    best_i = e;
-                }
-            }
-            ids[k] = best_i;
-            wts[k] = s_probs[best_i];
-            wsum += wts[k];
-            s_sel[best_i] = -1e30f;
-        }
-        // Matches llama-graph.cpp:2590 clamp to F16 min normal (6.103515625e-5f)
-        const float denom = fmaxf(wsum, 6.103515625e-5f);
-        const float inv = weight_scale / denom;
-        for (int k = 0; k < 10; ++k) {
-            out_ids[tok * 10 + k] = ids[k];
-            out_weights[tok * 10 + k] = wts[k] * inv;
-        }
-    }
+    float weight_scale, bool bias_on_logits) {
+    const size_t tok = blockIdx.x;
+    __shared__ float s_probs[512], s_best[10][8];
+    __shared__ int s_id[10][8];
+    int ids[10];
+    router_top10(logits + tok * 512, exp_bias, bias_on_logits, s_probs, s_best, s_id, ids);
+    if (threadIdx.x == 0) router_store(ids, s_probs, weight_scale, out_ids + tok * 10, out_weights + tok * 10);
 }
 
 void launch_moe_router_top10(
@@ -2225,7 +2211,66 @@ void launch_moe_router_top10(
     const float * logits, const float * exp_bias,
     int32_t * out_ids, float * out_weights,
     int32_t M, float weight_scale, bool bias_on_logits) {
-    k_moe_router_top10<<<dim3(M), 256, 0, stream>>>(logits, exp_bias, out_ids, out_weights, M, weight_scale, bias_on_logits);
+    k_moe_router_top10<<<dim3(M), 256, 0, stream>>>(logits, exp_bias, out_ids, out_weights, weight_scale, bias_on_logits);
+}
+
+// Router logits and the latent input of the experts, both from one normalized read. One column of blocks a token.
+__global__ __launch_bounds__(128) void k_router_latent(const float* __restrict__ router, DenseView down, const float* __restrict__ x,
+                                                       float* __restrict__ logits, float* __restrict__ latent) {
+    constexpr int kExperts = 512, kBlocks = kExperts / 4;
+    const size_t tok = blockIdx.y;
+    x += tok * down.K;
+    if (blockIdx.x >= kBlocks) {
+        const int row = 16 * (blockIdx.x - kBlocks) + 4 * (threadIdx.x >> 5);
+        if (row >= down.N) return;
+        latent += tok * down.N;
+        if (down.kind == DenseKind::Q8) dense_gemv_4row<true, 1>(down, x, latent, row, false);
+        else dense_gemv_4row<false, 1>(down, x, latent, row, false);
+        return;
+    }
+    const int row = blockIdx.x * 4 + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    const float* w = router + size_t(row) * down.K;
+    float acc = 0.0f;
+    for (int k = lane * 4; k < down.K; k += 128) {
+        const float4 w4 = *reinterpret_cast<const float4*>(w + k);
+        const float4 x4 = *reinterpret_cast<const float4*>(x + k);
+        acc = fmaf(w4.x, x4.x, fmaf(w4.y, x4.y, fmaf(w4.z, x4.z, fmaf(w4.w, x4.w, acc))));
+    }
+    acc = warp_sum32(acc);
+    if (lane == 0) logits[tok * kExperts + row] = acc;
+}
+
+void launch_router_latent(hipStream_t stream, const float* router, DenseView down, const float* x, float* logits, float* latent, int32_t M) {
+    k_router_latent<<<dim3(128 + (down.N + 15) / 16, M), 128, 0, stream>>>(router, down, x, logits, latent);
+}
+
+// The routes of up to two tokens, sent to the host with the latent input. The flag goes up once all of it is there.
+__global__ __launch_bounds__(256) void k_route_and_publish(const float* __restrict__ logits, const float* __restrict__ bias,
+                                                           const float* __restrict__ latent, RouteToHost to, int32_t M, int32_t L,
+                                                           float weight_scale, bool bias_on_logits, int32_t seq,
+                                                           const DecodeStepArgs* step) {
+    __shared__ float s_probs[512], s_best[10][8];
+    __shared__ int s_id[10][8];
+    const int tid = threadIdx.x;
+    for (int i = tid; i < M * L / 4; i += 256)
+        reinterpret_cast<float4*>(to.latent)[i] = reinterpret_cast<const float4*>(latent)[i];
+    for (int tok = 0; tok < M; ++tok) {
+        int ids[10];
+        router_top10(logits + tok * 512, bias, bias_on_logits, s_probs, s_best, s_id, ids);
+        if (tid == 0) router_store(ids, s_probs, weight_scale, to.ids + tok * 10, to.weights + tok * 10);
+        __syncthreads();
+    }
+    if (tid == 0) {
+        if (step) seq += step->ready_base;
+        __threadfence_system();
+        *to.flag = seq;
+    }
+}
+
+void launch_route_and_publish(hipStream_t stream, const float* logits, const float* bias, const float* latent, const RouteToHost& to,
+                              int32_t M, int32_t L, float weight_scale, bool bias_on_logits, int32_t seq, const DecodeStepArgs* step) {
+    k_route_and_publish<<<1, 256, 0, stream>>>(logits, bias, latent, to, M, L, weight_scale, bias_on_logits, seq, step);
 }
 
 // ============================================================================

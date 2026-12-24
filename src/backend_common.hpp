@@ -28,6 +28,9 @@ public:
         (void)max_written;
         return 0;
     }
+    // For models whose state cannot step back by itself: keeps a copy of the state at the current end.
+    virtual bool needs_checkpoints() const { return false; }
+    virtual void save_checkpoint() {}
     // Runs ids at positions [pos, pos + ids.size()). Writes the last token's logits into `logits`.
     // ids is non-empty and validated by the caller; logits.size() == vocab. Throws on failure.
     virtual void forward(std::span<const Id> ids, unsigned pos, std::span<float> logits) = 0;

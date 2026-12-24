@@ -1,6 +1,6 @@
 #pragma once
-// Single-GPU engine for the qwen4exp family. A step runs on the GPU from the tokens to the result: experts that are not in
-// VRAM are read by the kernels from pinned host memory, so no step waits for the CPU in the middle.
+// Engine for the qwen4exp family. A step runs on the GPU from the tokens to the result: experts that are not in VRAM are read
+// by the kernels from pinned host memory, so no step waits for the CPU in the middle. A second GPU can hold more experts.
 #include "config.hpp"
 
 #include <rdna4/sampler.hpp>
@@ -22,6 +22,8 @@ struct Options {
     rdna4::Bytes expert_ram = 0;              // Limit for experts in pinned host memory. 0: room for all.
     rdna4::Bytes expert_loose = 0;            // Limit for those that fit neither there nor in VRAM, in ordinary memory.
                                               // The rest is read from the file.
+    int peer = -1;                            // A second GPU for experts.
+    rdna4::Bytes peer_reserve = 3072 * rdna4::MiB; // VRAM to leave free there.
     // Receives the experts of each step, [layers][tokens][top].
     std::function<void(std::span<const std::int32_t>)> routes;
     // Tests: GPU milliseconds of each stage of a step.
@@ -30,9 +32,9 @@ struct Options {
     std::function<void(const char* what, int layer, std::span<const float>)> tap;
 };
 struct Stats {
-    std::uint64_t steps = 0, routes = 0, hits = 0, promoted = 0;
+    std::uint64_t steps = 0, routes = 0, hits = 0, away = 0, promoted = 0; // away: on the second GPU
     std::uint64_t batch_routes = 0, batch_hits = 0, batch_reads = 0; // Long inputs. Reads: experts from host memory.
-    std::size_t slots = 0, experts = 0, host_slots = 0, loose_slots = 0;
+    std::size_t slots = 0, away_slots = 0, experts = 0, host_slots = 0, loose_slots = 0;
     double fetch_ms = 0; // Wall time servicing decode requests, including file and ordinary RAM copies.
     std::uint64_t fetches = 0, file_reads = 0; // Experts that were neither in VRAM nor pinned, and those of them from the file.
     rdna4::Bytes vram = 0;

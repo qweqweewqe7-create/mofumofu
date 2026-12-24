@@ -143,11 +143,11 @@ void ExpertStager::worker() {
         }
         auto* dst = static_cast<uint8_t*>(bufs_[static_cast<size_t>(buf)]->data());
         size_t n = 0;
-        const bool ok = copy_(req.layer, req.exp_id, dst, &n);
+        const uint8_t* const host = copy_(req.layer, req.exp_id, dst, &n);
         std::lock_guard<std::mutex> lk(mu_);
         busy_ = false;
-        if (ok) {
-            ready_.push_back({req.layer, req.exp_id, buf, dst, n, req.token});
+        if (host) {
+            ready_.push_back({req.layer, req.exp_id, buf, host, n, req.token});
         } else {
             buf_state_[static_cast<size_t>(buf)] = 0;
             ready_.push_back({req.layer, req.exp_id, -1, nullptr, 0, req.token});

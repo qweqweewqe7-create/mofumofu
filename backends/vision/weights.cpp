@@ -55,33 +55,52 @@ const VisionTensor& WeightStore::shaped(const std::string& name, int columns, in
     return t;
 }
 
-Matrix WeightStore::stack(const std::vector<std::string>& names, int columns, int depth, int block) {
-    if (columns % block) throw std::logic_error("vision encoder: uneven matrix blocks");
-    const int parts = int(names.size());
+Matrix WeightStore::stack(const std::vector<Part>& parts, int columns, int depth, int block, bool bias,
+                          const std::vector<int>& inputs) {
+    const int count = int(parts.size());
+    const auto fits = [](const std::vector<int>& order, int size) { return order.empty() || order.size() == std::size_t(size); };
+    if (columns % block || (bias && block != columns) || !fits(inputs, depth))
+        throw std::logic_error("vision encoder: unsupported matrix layout");
     Matrix m;
-    m.columns = columns * parts;
+    m.columns = columns * count;
     m.depth = round_up(depth, kDepthAlign);
     const auto row = std::size_t(m.depth) * 2, to = place(row * m.columns);
-    for (int i = 0; i < parts; ++i) {
+    for (int i = 0; i < count; ++i) {
+        if (!fits(parts[i].rows, columns)) throw std::logic_error("vision encoder: unsupported matrix layout");
         Job job;
-        job.tensor = &shaped(names[i] + ".weight", columns, depth);
+        job.tensor = &shaped(parts[i].name + ".weight", columns, depth);
         job.to = to + row * block * i;
         job.count = job.tensor->elements;
         job.row = depth;
         job.stride = m.depth;
         job.block = block;
-        job.step = block * parts;
+        job.step = block * count;
         job.half = true;
+        job.rows = parts[i].rows;
+        job.inputs = inputs;
+        job.scale = parts[i].scale;
         jobs_.push_back(job);
     }
     m.weight = to - begin_;
+    if (!bias) return m;
+    const auto biases = place(std::size_t(m.columns) * 4);
+    for (int i = 0; i < count; ++i) {
+        Job job;
+        job.tensor = &file_.at(parts[i].name + ".bias");
+        if (job.tensor->elements != std::uint64_t(columns))
+            throw std::runtime_error("vision encoder: unexpected shape of " + parts[i].name + ".bias");
+        job.to = biases + std::size_t(columns) * 4 * i;
+        job.count = columns;
+        job.rows = parts[i].rows;
+        job.scale = parts[i].scale;
+        jobs_.push_back(job);
+    }
+    m.bias = biases - begin_;
     return m;
 }
 
-Matrix WeightStore::matrix(const std::string& name, int columns, int depth, bool bias) {
-    auto m = stack({name}, columns, depth, columns);
-    if (bias) m.bias = vector(name + ".bias", columns);
-    return m;
+Matrix WeightStore::matrix(const Part& part, int columns, int depth, bool bias, const std::vector<int>& inputs) {
+    return stack({part}, columns, depth, columns, bias, inputs);
 }
 
 void WeightStore::load() {
@@ -126,7 +145,8 @@ void WeightStore::load() {
                 fetch(t, job.first, job.count);
                 if (!job.half) {
                     auto* to = reinterpret_cast<float*>(data_ + job.to);
-                    for (std::size_t i = 0; i < job.count; ++i) to[i] = value(t, i);
+                    for (std::size_t i = 0; i < job.count; ++i)
+                        to[job.rows.empty() ? i : std::size_t(job.rows[i])] = value(t, i) * job.scale;
                     if (job.add) {
                         fetch(*job.add, job.first, job.count);
                         for (std::size_t i = 0; i < job.count; ++i) to[i] += value(*job.add, i);
@@ -134,18 +154,20 @@ void WeightStore::load() {
                     continue;
                 }
                 for (std::size_t row = 0; row < job.count / job.row; ++row) {
+                    const auto place = job.rows.empty() ? row : std::size_t(job.rows[row]);
                     auto* to = reinterpret_cast<std::uint16_t*>(data_ + job.to) +
-                               (row / job.block * job.step + row % job.block) * job.stride;
+                               (place / job.block * job.step + place % job.block) * job.stride;
                     const auto first = row * job.row;
                     for (int i = 0; i < job.row; ++i) {
-                        if (t.type == 0) {
-                            to[i] = half_bits(value(t, first + i));
+                        auto& half = to[job.inputs.empty() ? i : job.inputs[i]];
+                        if (t.type == 0 || job.scale != 1) {
+                            half = half_bits(value(t, first + i) * job.scale);
                             continue;
                         }
                         std::uint16_t bits;
                         std::memcpy(&bits, &raw[(first + i) * 2], 2);
-                        to[i] = t.type == 30 ? from_bf16[bits] : bits;
-                        if ((to[i] & 0x7C00) == 0x7C00)
+                        half = t.type == 30 ? from_bf16[bits] : bits;
+                        if ((half & 0x7C00) == 0x7C00)
                             throw std::runtime_error("vision encoder: a weight is outside the FP16 range");
                     }
                     std::fill(to + job.row, to + job.stride, std::uint16_t(0));

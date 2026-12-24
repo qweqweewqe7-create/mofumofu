@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <numeric>
 #include <vector>
 
 namespace qx {
@@ -41,6 +42,10 @@ public:
         if (k && at(k).slot == slot) at(k).slot = kNone;
         k = {};
     }
+    Key holder(int slot_class, int slot) const { return held_[std::size_t(slot_class)][std::size_t(slot)]; }
+    // Experts that never get a slot here, until release().
+    void exclude(Key k) { at(k).slot = kElsewhere; }
+    void release(Key k) { at(k).slot = kNone; }
     // Up to n slots of a class that nobody has.
     std::vector<int> vacant(int slot_class, int n) const {
         std::vector<int> free;
@@ -88,22 +93,27 @@ public:
     }
     // Gives those slots to the most used experts of the class that have none. The caller calls put() once a copy is done.
     std::vector<Place> refill(int slot_class, int n) {
+        std::vector<int> slots(static_cast<std::size_t>(n));
+        std::iota(slots.begin(), slots.end(), 0);
+        return refill(slot_class, slots);
+    }
+    std::vector<Place> refill(int slot_class, const std::vector<int>& slots) {
         std::vector<std::pair<float, Key>> best;
         for (std::size_t l = 0; l < class_.size(); ++l)
             if (class_[l] == slot_class)
                 for (int e = 0; e < experts_; ++e)
                     if (const Key k{int(l), e}; at(k).slot == kNone) best.emplace_back(at(k).rank, k);
-        const auto count = std::min(best.size(), std::size_t(n));
+        const auto count = std::min(best.size(), slots.size());
         std::partial_sort(best.begin(), best.begin() + std::ptrdiff_t(count), best.end(), [](auto& a, auto& b) { return a.first > b.first; });
         std::vector<Place> places;
         for (std::size_t s = 0; s < count; ++s) {
-            places.push_back({best[s].second, int(s)});
+            places.push_back({best[s].second, slots[s]});
             at(best[s].second).slot = kLoading;
         }
         return places;
     }
 
-    static constexpr int kNone = -1, kLoading = -2;
+    static constexpr int kNone = -1, kLoading = -2, kElsewhere = -3;
 
 private:
     static constexpr float kHalfLife = 8;

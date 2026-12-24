@@ -143,6 +143,7 @@ VisionFile read_vision_file(const std::filesystem::path& path) {
         c.position_side = U(std::lround(std::sqrt(double(grid.shape.back()))));
         check(grid.shape.size() == 2 && grid.shape[0] == c.width &&
               Bytes(c.position_side) * c.position_side == grid.shape[1], "vision encoder: invalid position grid");
+        c.projector = c.width * 4;
         c.min_tokens = 8;
         c.max_tokens = 4096;
         c.begin = "<|vision_start|>";
@@ -165,6 +166,36 @@ VisionFile read_vision_file(const std::filesystem::path& path) {
         c.pad = "<|image|>";
         // Without the line break Gemma 31B reads a digit that follows the image twice ("5" as "55").
         c.end = "<image|>\n";
+    } else if (*projector == "muse-glimmer" || *projector == "muse-glimmer-1.5") {
+        c.family = VisionFamily::Muse;
+        c.merge = fields.count("clip.vision.spatial_merge_size");
+        const auto& grid = out.at("v.position_embd.weight");
+        const auto& adapter = out.at("mm.0.weight");
+        c.position_side = U(std::lround(std::sqrt(double(grid.shape.back()))));
+        check(c.merge == 2 && grid.shape.size() == 2 && Bytes(c.position_side) * c.position_side == grid.shape[1] &&
+              c.position_side % c.merge == 0 && adapter.shape.size() == 2, "vision encoder: unexpected Muse layout");
+        c.projector = U(adapter.shape[1]);
+        c.window = c.position_side / c.merge;
+        c.min_tokens = 1;
+        c.max_tokens = 4096;
+        c.begin = "<|image_start|>";
+        c.pad = "<|patch|>";
+        c.end = "<|image_end|>";
+    } else if (*projector == "pixtral") {
+        c.family = VisionFamily::Pixtral;
+        c.merge = fields.count("clip.vision.spatial_merge_size");
+        const auto* silu = fields.find<double>("clip.use_silu");
+        const auto* base = fields.find<double>("clip.rope.freq_base");
+        check(c.merge == 2 && silu && *silu != 0 && (!base || *base == 10000) && out.tensors.contains("mm.patch_merger.weight") &&
+              out.tensors.contains("v.token_embd.img_break"), "vision encoder: unexpected Pixtral layout");
+        c.projector = c.width;
+        c.longest_edge = fields.count("clip.vision.image_size");
+        c.row_breaks = true;
+        c.min_tokens = 1;
+        const auto side = (c.longest_edge + c.patch * c.merge - 1) / (c.patch * c.merge);
+        c.max_tokens = side * side + side - 1;
+        c.pad = "[IMG]";
+        c.end = "[IMG_END]";
     } else {
         check(false, "vision encoder: " + *projector + " is not supported yet");
     }

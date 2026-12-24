@@ -1802,6 +1802,8 @@ struct FdV2ShMem {
 
 // HEAD_DIM 512: global layers (optionally 1-buf V with p-RoPE K rebuild), 256 threads.
 // HEAD_DIM 256: SWA layers (2-buf K/V, ring slots, per-row window start), 128 threads.
+// IndependentRows: every row gets the splits of its own depth, as if it ran alone. With M_TOK > 1 the rows (row_splits.x of
+// them) go M_TOK to a workgroup. They must agree on the splits and fill one 16-row tile, so each still adds up as if alone.
 template <int HEAD_DIM, int GQA, bool SINGLE_V, int M_TOK, bool IndependentRows = false>
 __global__ __launch_bounds__(HEAD_DIM / 2)
 void k_flash_decode_wmma(
@@ -1848,14 +1850,16 @@ void k_flash_decode_wmma(
     const int hkv    = blockIdx.x;
     const int split  = blockIdx.y;
     if (hkv >= n_head_kv || split >= n_splits) return;
-    static_assert(!IndependentRows || M_TOK == 1);
-    const int first_row = IndependentRows ? int(blockIdx.z) : 0;
-    const int rows = IndependentRows ? int(gridDim.z) : M_TOK;
+    static_assert(!IndependentRows || M_TOK == 1 || NRT == 1);
+    const int first_row = IndependentRows ? int(blockIdx.z) * M_TOK : 0;
+    const int rows = !IndependentRows ? M_TOK : M_TOK > 1 ? row_splits.x : int(gridDim.z);
     int splits = n_splits;
     if constexpr (IndependentRows) {
-        const int counts[]{row_splits.x, row_splits.y, row_splits.z, row_splits.w};
-        splits = counts[first_row];
-        if (splits == 1 && split != 0) return;
+        if constexpr (M_TOK == 1) {
+            const int counts[]{row_splits.x, row_splits.y, row_splits.z, row_splits.w};
+            splits = counts[first_row];
+            if (splits == 1 && split != 0) return;
+        }
         Q += (size_t)first_row * n_head_q * D;
         positions += first_row;
     }
@@ -1865,6 +1869,11 @@ void k_flash_decode_wmma(
     int32_t k_start = 0x7fffffff, k_end = -1;
     #pragma unroll
     for (int m = 0; m < M_TOK; ++m) {
+        if (first_row + m >= rows) { // Nobody there.
+            kbeg_m[m] = 0;
+            kend_m[m] = -1;
+            continue;
+        }
         const int32_t qp = positions[m];
         const int32_t ke = (eff_kv_max >= 0 && eff_kv_max < qp) ? eff_kv_max : qp;
         const int32_t kb = (swa_window > 0 && qp >= swa_window) ? (qp - swa_window + 1) : 0;
@@ -2181,6 +2190,7 @@ void k_flash_decode_wmma(
             sh.rsum[rr] = rsum[p];
             if (splits > 1) {
                 const int m = first_row + rr / GQA, g = rr % GQA;
+                if (m >= rows) continue;
                 float * dst = partial_out + (((size_t)split * rows + m) * n_head_q + (size_t)hkv * GQA + g) * PSTR;
                 dst[D]     = rmax[p];
                 dst[D + 1] = rsum[p];
@@ -2196,6 +2206,7 @@ void k_flash_decode_wmma(
             const int r = rt * 16 + lane_h * 8 + l;
             if (r >= R) continue;
             const int m = first_row + r / GQA, g = r % GQA;
+            if (m >= rows) continue;
             const size_t hq = (size_t)hkv * GQA + g;
             if (splits == 1) {
                 const float rs  = sh.rsum[r];
@@ -5055,6 +5066,21 @@ static bool launch_fd_verify(hipStream_t stream, const FdArgs & a, int32_t M, in
     };
     const int4 splits{splits_at(0), splits_at(1), splits_at(2), splits_at(3)};
     const int shared_splits = max(max(splits.x, splits.y), max(splits.z, splits.w));
+    if constexpr (D == 512) { // A row fills only G of the 16 rows of a tile.
+        constexpr int kShare = G >= 8 ? 2 : 4;
+        bool alike = M > 1 && swa_window <= 0 && shared_splits > 1 && !a.kv_max_pos_dev; // Graphs replay at other depths.
+        const auto chunk = [&](int row) { return (positions[row] + shared_splits) / shared_splits; };
+        for (int row = 0; alike && row < M; ++row) alike = splits_at(row) == shared_splits && chunk(row) == chunk(0);
+        if (alike) {
+            k_flash_decode_wmma<D, G, SV, kShare, true><<<dim3(a.n_head_kv, shared_splits, (M + kShare - 1) / kShare), dim3(D / 2), 0, stream>>>(
+                a.Q, a.K_qs, a.K_d, a.V_qs, a.V_d, a.k_norm_w, a.rope_freqs, a.positions, a.partial, a.O,
+                a.n_head_q, a.n_head_kv, a.cache_capacity, swa_window, a.kv_max_pos, nullptr, a.freq_base,
+                shared_splits, {M, 0, 0, 0});
+            k_flash_decode_merge_v2<<<dim3(a.n_head_q, M, D / 128), dim3(128), 0, stream>>>(
+                a.partial, a.O, a.O_q8, M, a.n_head_q, D, shared_splits, 0);
+            return a.O_q8 != nullptr;
+        }
+    }
     kern<<<dim3(a.n_head_kv, shared_splits, M), dim3(D / 2), 0, stream>>>(
         a.Q, a.K_qs, a.K_d, a.V_qs, a.V_d, a.k_norm_w, a.rope_freqs, a.positions, a.partial, a.O,
         a.n_head_q, a.n_head_kv, a.cache_capacity, swa_window, a.kv_max_pos, a.kv_max_pos_dev, a.freq_base,

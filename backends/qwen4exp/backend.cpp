@@ -4,6 +4,7 @@
 #include "engine.hpp"
 #include "kernels.hpp"
 
+#include <rdna4/runtime/image_batch.hpp>
 #include <rdna4/prefix_cache.hpp>
 #include <rdna4/speculative.hpp>
 
@@ -38,7 +39,8 @@ public:
     ~SessionImpl() override {
         const auto s = engine_.stats();
         if (const auto routes = s.routes - before_.routes)
-            std::fprintf(stderr, "[mofu] qwen4exp: %.1f%% of the experts were in VRAM, %llu moved in\n", 100.0 * double(s.hits - before_.hits) / double(routes),
+            std::fprintf(stderr, "[mofu] qwen4exp: %.1f%% of the experts were in VRAM, %.1f%% on the second GPU, %llu moved in\n",
+                         100.0 * double(s.hits - before_.hits) / double(routes), 100.0 * double(s.away - before_.away) / double(routes),
                          static_cast<unsigned long long>(s.promoted - before_.promoted));
         if (const auto fetched = s.fetches - before_.fetches)
             std::fprintf(stderr, "[mofu] qwen4exp: %llu expert fetches outside pinned RAM, %llu from file, %.1f ms fetching\n",
@@ -85,21 +87,14 @@ public:
     std::span<const rdna4::ImageInput> images() const override { return images_; }
     void set_images(std::span<const rdna4::ImageInput> images) override {
         if (!images_on_ && !images.empty()) throw std::invalid_argument("this session does not accept images");
-        std::size_t end = 0;
-        for (const auto& i : images) {
-            if (!i.tokens() || i.begin < end || i.begin >= context_ || i.tokens() >= context_ - i.begin)
-                throw std::invalid_argument("an image lies outside the sequence");
-            end = i.begin + i.tokens();
-        }
+        rdna4::runtime::check_images(images, context_);
         images_.assign(images.begin(), images.end());
         engine_.set_images(images_);
     }
 
     void prefill(std::span<const Id> ids, std::span<float> last) override {
         check(ids, last.size());
-        for (const auto& i : images_)
-            if (i.begin < ledger_.size() + ids.size() && i.begin + i.tokens() >= ledger_.size() + ids.size())
-                throw std::invalid_argument("a prompt part cannot end in an image");
+        rdna4::runtime::check_part(images_, ledger_.size(), ids.size());
         write(ids, [&] {
             if (ids.size() > 1) engine_.prefill(ids.first(ids.size() - 1));
             engine_.step(ids.last(1), true, {});
@@ -132,7 +127,7 @@ public:
         if (!c.can_sample_compact()) throw std::logic_error("these sampler settings need all logits");
         check({&token, 1}, shared_->vocab);
         bool listed = false;
-        write({&token, 1}, [&] { listed = engine_.step_candidates(token, gap(c), c.temperature, out); });
+        write({&token, 1}, [&] { listed = enough(engine_.step_candidates(token, gap(c), c.temperature, out), 0, c, out); });
         return listed;
     }
     void read_decode_logits(std::span<float> logits) override {
@@ -157,7 +152,7 @@ public:
             for (unsigned i = 0;; ++i) {
                 std::optional<rdna4::SampleDist> target;
                 rdna4::CompactLogits few;
-                if (c.can_sample_compact() && engine_.candidates(int(i), gap(c), c.temperature, few)) target = sampler.compact_distribution(few);
+                if (c.can_sample_compact() && enough(engine_.candidates(int(i), gap(c), c.temperature, few), int(i), c, few)) target = sampler.compact_distribution(few);
                 if (!target) target = sampler.distribution(engine_.logits(int(i)), window);
                 if (i == drafts.size()) {
                     next = sampler.sample_from(*target);
@@ -176,6 +171,16 @@ private:
     // the bounds on the tail do the rest.
     static float gap(const rdna4::SamplerConfig& c) {
         return float(double(c.temperature) * (c.min_p > 0 ? -std::log(double(c.min_p)) + 1e-3 : c.top_k ? 16.0 : 9.0));
+    }
+    // Text that could go on in many ways has thousands of tokens inside top-p. Then the list has to reach further down.
+    bool enough(bool listed, int row, const rdna4::SamplerConfig& c, rdna4::CompactLogits& few) {
+        if (!listed || c.min_p > 0 || c.top_k || c.top_p >= 1) return listed;
+        float best = -INFINITY;
+        for (const auto& x : few.candidates) best = std::max(best, x.logit);
+        double mass = 0;
+        for (const auto& x : few.candidates) mass += std::exp(double(x.logit - best) / c.temperature);
+        if (mass >= c.top_p * (mass + few.tail_upper)) return true;
+        return engine_.candidates(row, 13.0f * c.temperature, c.temperature, few);
     }
     void check(std::span<const Id> ids, std::size_t logits) const {
         if (ledger_.poisoned()) throw std::logic_error("reset the session after a failed step");
@@ -213,7 +218,7 @@ private:
         const unsigned accepted = choose(std::span<const Id>(drafts.first(rows - 1)), std::span<const Id>(best).first(rows), next);
         if (rows > 1) engine_.keep(int(accepted) + 1);
         verify_ms_ = ms_since(start);
-        if (depth) depth_.observe(std::span(probability).first(depth), int(rows) - 1, int(accepted));
+        if (depth) depth_.observe(std::span(probability).first(depth), int(accepted), accepted == rows - 1 && accepted < depth && drafts[accepted] == next);
         ledger_.commit(std::span<const Id>(in).first(accepted + 1));
         return rdna4::detail::sampled_block(drafts.first(rows - 1), accepted, next);
     }
@@ -248,6 +253,8 @@ public:
         o.draft = options_.draft;
         o.drafter = options_.drafter;
         o.reserve = options_.vram_reserve;
+        o.peer = i.secondary;
+        o.peer_reserve = options_.second_reserve;
         o.expert_ram = options_.expert_ram;
         o.expert_loose = options_.expert_loose;
         auto shared = std::make_shared<Shared>();
@@ -256,6 +263,7 @@ public:
         const auto s = shared->engine->stats();
         std::fprintf(stderr, "[mofu] qwen4exp: %zu of %zu experts in VRAM, %.2f GiB of VRAM in use, drafts %s\n", s.slots, s.experts,
                      double(s.vram) / double(1024 * rdna4::MiB), !shared->engine->can_draft() ? "off" : o.drafter.empty() ? "from the draft layer" : "from the DFlash-2 drafter");
+        if (s.away_slots) std::fprintf(stderr, "[mofu] qwen4exp: %zu experts on the second GPU\n", s.away_slots);
         if (s.host_slots) {
             const auto held = s.slots + s.host_slots + s.loose_slots;
             std::fprintf(stderr, "[mofu] qwen4exp: %zu more in pinned RAM, up to %zu in ordinary RAM, %zu only in the file\n", s.host_slots, s.loose_slots,
@@ -264,6 +272,7 @@ public:
         shared->blocks = !o.drafter.empty();
         shared_ = std::move(shared);
     }
+    int active_secondary() const override { return shared_ && shared_->engine->stats().away_slots ? options_.inference.secondary : -1; }
     std::unique_ptr<rdna4::Session> create_session(std::uint32_t context) override {
         if (!shared_) throw std::logic_error("load the model first");
         if (!context || context > options_.inference.context) throw std::invalid_argument("session context exceeds load limit");

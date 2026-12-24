@@ -53,7 +53,8 @@ struct ImageInput {
     std::uint32_t nx{}, ny{};       // Token grid, row by row.
     std::uint64_t key{};            // Identity of the pixels.
     const float* rows{};            // tokens() x hidden floats; null when those cells are already committed.
-    std::size_t tokens() const { return std::size_t(nx) * ny; }
+    std::uint32_t breaks{};         // Cells between the rows.
+    std::size_t tokens() const { return std::size_t(nx) * ny + breaks; }
     bool same_cells(const ImageInput& o) const { return begin == o.begin && nx == o.nx && ny == o.ny && key == o.key; }
 };
 

@@ -1,6 +1,7 @@
 #include "config.hpp"
 #include "mxfp4_cpu.hpp"
 #include "decode_policy.hpp"
+#include "expert_use.hpp"
 #include "prefill_policy.hpp"
 #include "zero_prune.hpp"
 #include "topk_select.hpp"
@@ -909,6 +910,31 @@ void test_decode_peer_policy() {
     CHECK(nc::decode_peer_roundtrip(p, false, 900.0) == 900.0);
 }
 
+void test_expert_moves() {
+    nc::ExpertUse use(2, 4);
+    const std::array ids{0, 1, 0, 2}; // Two tokens of two experts.
+    use.observe(1, ids, 2);
+    const auto score = use.scores();
+    CHECK(score[0] == 0 && score[7] == 0);
+    CHECK(score[4] > score[6] && score[6] > score[5] && score[5] > 0.9f);
+
+    // GPU 0 holds 0 and 1, GPU 1 holds 2 and 3, the rest is in RAM or on its way.
+    const std::array<int, 8> at{0, 0, 1, 1, -1, -1, -1, -2};
+    const std::array<float, 8> used{3, 0, 1, 0.2f, 9, 5, 0.4f, 9};
+    std::vector<nc::ExpertMove> moves;
+    const auto pick = [&](int a, int b) { nc::pick_moves(used, [&](int id) { return at[id]; }, {a, b}, moves); };
+    pick(2, 2);
+    CHECK(moves.size() == 2); // 6 is used too little, 7 is not to be touched.
+    CHECK(moves[0].in == 4 && moves[0].out == 1 && moves[0].gpu == 0);
+    CHECK(moves[1].in == 5 && moves[1].out == 3 && moves[1].gpu == 1);
+    pick(2, 0);
+    CHECK(moves.size() == 2 && moves[1].in == 5 && moves[1].out == 0 && moves[1].gpu == 0);
+    pick(0, 1);
+    CHECK(moves.size() == 1 && moves[0].in == 4 && moves[0].out == 3);
+    pick(0, 0);
+    CHECK(moves.empty());
+}
+
 void test_bucket_partition() {
     const std::array<nc::PrefillBucket, 13> buckets{{
         {1025, 0}, {4, 1}, {4, 1}, {4, 1}, {4, 1}, {4, 1}, {4, 1},
@@ -1255,6 +1281,7 @@ int main() {
     test_pruned_expert_compute();
     test_variable_expert_pool_accounting();
     test_prefill_peer_policy();
+    test_expert_moves();
     test_bucket_partition();
     test_adaptive_prefill_stream();
     test_draft_expert_ranking();

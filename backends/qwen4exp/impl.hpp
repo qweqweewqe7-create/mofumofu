@@ -14,8 +14,11 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstdio>
+#include <numeric>
 #include <stdexcept>
 #include <thread>
+#include <utility>
 
 namespace qx {
 using rdna4::Bytes;
@@ -142,6 +145,7 @@ public:
     }
     ~EngineImpl() override {
         stop_serving();
+        peer_.reset();
         (void)hipSetDevice(opt_.device);
         for (auto* s : {stream_, copies_})
             if (s) (void)hipStreamSynchronize(s), (void)hipStreamDestroy(s);
@@ -248,10 +252,10 @@ private:
         Bytes bytes;
     };
     std::vector<Region> state_regions() const;
-    void mix(const Mixer& m, float* x, const float* b, const float* low, int M);
+    void mix(const Mixer& m, float* x, const float* b, const float* low, int M, const Router* router = nullptr);
     void attention_in(const Layer& y, const Step* step, int M, int end);
     void attention_out(const Layer& y, const Step* step, int first, int M, int end);
-    void experts(const Layer& y, int* ids, int M);
+    void experts(const Layer& y, float* x, const float* low, int* ids, int M);
     void head(Pick* out, int* next, int M);
     void pair_rows(std::int32_t next);
     void enqueue_pairs(bool predict);
@@ -264,6 +268,7 @@ private:
     void batch_attention(const Layer& y, int pos, int M);
     void batch_experts(int l, int M);
     void place_experts(bool wait = false);
+    bool place_later_ = false; // enqueue() has to call it, before the first router.
     void tap(const char* what, int layer, const float* from, std::size_t count) {
         if (!opt_.tap) return;
         std::vector<float> v(count);
@@ -358,7 +363,7 @@ private:
     Job* jobs_ = nullptr;
     Act *nq_ = nullptr, *hq_ = nullptr, *mid_ = nullptr, *act_ = nullptr;
     int* ids_ = nullptr;       // [layers][M][top]
-    unsigned* counter_ = nullptr;
+    Meeting* meeting_ = nullptr;
     Pinned io_, route_host_, ngram_host_, logits_host_, candidates_host_;
     float* best_ = nullptr;
     Candidates* candidates_ = nullptr;
@@ -518,6 +523,33 @@ private:
     void clear_lent(std::span<const ExpertCache::Place> leaving);
     void fill_lent(std::span<const ExpertCache::Place> places);
     void fill_split(int layer, const Fill& f);
+
+    // Second GPU (peer.cpp)
+    struct Peer;
+    struct PeerDelete {
+        void operator()(Peer*) const;
+    };
+    std::unique_ptr<Peer, PeerDelete> peer_;
+    struct Move {
+        Key key;
+        int slot; // of the second GPU
+    };
+    static constexpr int kFlight = 16, kMoves = 512; // Experts that move together, and at once around a long input.
+    std::vector<float> uses_; // [layer][expert]: over some thousand tokens, times gain_
+    float gain_ = 1;
+    void open_peer(const std::vector<int>& kind_of);
+    void fill_peer();
+    void plan_peer(int most);
+    void start_moves(int n);
+    void finish_moves();
+    void move_some();
+    void move_many(int n);
+    void count_uses(Key k, float n);
+    void age_uses(int tokens);
+    Letter letter_to_peer(int layer, int M) const;
+    void start_peer(int M);
+    void enqueue_peer(int M);
+    void check_peer();
 
     int pos_ = 0, committed_ = 0, open_ = 0;
     std::vector<std::int32_t> history_;

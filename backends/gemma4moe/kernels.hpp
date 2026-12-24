@@ -69,6 +69,26 @@ void launch_combine(hipStream_t s, float* x, const float* mlp, const float* moe_
                     const float* post, const float* out_scale, const float* next_w, block_q8_1* q8_out,
                     float* f32_out, int M, int E, float eps);
 
+// Everything of a layer behind its attention for M <= 4 tokens, when all its experts are in VRAM: launch_moe_prep, the router, the
+// shared FFN, the experts and launch_combine in one. Same results to the bit.
+struct MoeStep {
+    float* x;
+    const float *proj, *post_attn, *ffn_norm, *pre2, *router_scale, *router, *down_scale;
+    const void *gate, *up, *down, *exp_gate_up, *exp_down;
+    const int* table;
+    std::size_t gate_up_blocks, down_blocks; // Q4_0 blocks between slots.
+    const float *post1, *post2, *post, *out_scale, *next;
+    // Scratch.
+    block_q8_1 *q8f, *q8p, *q8m, *act;
+    float *rin, *logits, *wts, *mlp, *moe;
+    int* ids;
+    // Input of the next layer, either may be null.
+    block_q8_1* q8_out;
+    float* f32_out;
+};
+std::size_t moe_step_bytes(); // Of `parts`, zeroed once.
+void launch_moe_step(hipStream_t s, const MoeStep& step, void* parts, int M, int F, float eps);
+
 // Each row writes {first index of maximum, any non-finite logit} to out. Scratch and counters are per row.
 struct CompactArgmax {
     float max_logit;

@@ -55,6 +55,15 @@ struct Matrix {
     int columns{}, depth{}; // FP16 rows of `depth` elements, zero-padded to kDepthAlign.
 };
 struct Unit { std::size_t begin{}, bytes{}; };
+// A matrix of the file. Its row r becomes row rows[r], unless rows is empty.
+struct Part {
+    Part(std::string tensor, std::vector<int> order = {}, float factor = 1)
+        : name(std::move(tensor)), rows(std::move(order)), scale(factor) {}
+    Part(const char* tensor) : name(tensor) {}
+    std::string name;
+    std::vector<int> rows;
+    float scale;
+};
 
 class WeightStore {
 public:
@@ -70,12 +79,15 @@ public:
     std::size_t vector(const std::string& name, std::size_t count, std::size_t first = 0, std::size_t total = 0);
     // Adds another tensor to the vector placed last.
     void add_to_last(const std::string& name);
-    Matrix matrix(const std::string& name, int columns, int depth, bool bias);
-    // Several matrices of the same shape as one, `block` rows from each in turn.
-    Matrix stack(const std::vector<std::string>& names, int columns, int depth, int block);
+    // Element i of a row becomes element inputs[i], unless inputs is empty.
+    Matrix matrix(const Part& part, int columns, int depth, bool bias, const std::vector<int>& inputs = {});
+    // Several matrices of the same shape as one, `block` rows from each in turn. Biases need block == columns.
+    Matrix stack(const std::vector<Part>& parts, int columns, int depth, int block, bool bias = false,
+                 const std::vector<int>& inputs = {});
 
     void load(); // Reads and converts everything placed so far.
     std::size_t bytes() const { return size_; }
+    const std::byte* host(std::size_t begin) const { return data_ + begin; }
     void upload(hipStream_t stream, std::size_t begin, std::size_t bytes, void* to) const {
         check(hipMemcpyAsync(to, data_ + begin, bytes, hipMemcpyHostToDevice, stream), "upload weights");
     }
@@ -88,6 +100,8 @@ private:
         int row{}, stride{};        // Elements per row, in the file and in memory.
         int block{}, step{};        // Row r goes to r / block * step + r % block.
         bool half{};
+        std::vector<int> rows, inputs; // New places of the rows (or the elements of a vector) and of a row's elements.
+        float scale{1};
     };
     const VisionTensor& shaped(const std::string& name, int columns, int depth) const;
     std::size_t place(std::size_t bytes);

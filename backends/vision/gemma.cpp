@@ -69,7 +69,7 @@ private:
         }
         const int tokens = int(image.tokens()), rows = tokens * p.merge * p.merge;
         const int width = p.width, heads = int(config_.heads), head = int(config_.head());
-        const int capacity = round_up(int(patch_count(config_, max_tokens_)), kQueryBlock);
+        const int capacity = split_rows(config_, max_tokens_);
         const auto columns = std::size_t(p.nx) * p.merge, lines = std::size_t(p.ny) * p.merge, line = std::size_t(width) * 4;
         weights_.upload(stream_, column_unit_.begin, columns * line, positions_);
         weights_.upload(stream_, line_unit_.begin, lines * line, positions_ + columns * width);
@@ -81,9 +81,9 @@ private:
             const auto& layer = layers_[l];
             const auto* slot = units_.next(weights_, stream_, layer.unit, l + 1 < layers_.size() ? &layers_[l + 1].unit : &projection_unit_);
             product(slot, layer.qkv, h_, width, qkv_, width * 3, rows, Output::Half, Activation::None);
-            split_heads_rms(stream_, qkv_, vector(layer.q_norm), vector(layer.k_norm), rotary_, q_, k_, v_, p.nx, p.merge,
+            split_heads_rms(stream_, qkv_, vector(layer.q_norm), vector(layer.k_norm), rotary_, q_, k_, v_, p,
                             rows, capacity, heads, head, config_.eps);
-            attention(stream_, q_, k_, v_, h_, rows, capacity, heads, head, 1.0f);
+            attention(stream_, q_, k_, v_, h_, 0, rows, capacity, heads, head, 1.0f);
             product(slot, layer.attention_out, h_, width, step, width, rows, Output::Float, Activation::None);
             residual_rms(stream_, step, vector(layer.after_attention), x_, vector(layer.before_ffn), h_, rows, width, config_.eps);
             const int stride = layer.down.depth;

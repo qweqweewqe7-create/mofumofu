@@ -346,9 +346,6 @@ int main() try {
     u.secondary = 1;
     auto gp = std::get<GemmaPlan>(make_plan(dual, &cal, gemma(), u).backend);
     REQUIRE(gp.dev_large == 0 && gp.dev_small == 1);
-    bool one_gpu = false;
-    try { make_plan(dual, &cal, flash_next(), u); } catch (const std::invalid_argument&) { one_gpu = true; }
-    REQUIRE(one_gpu);
     REQUIRE(std::get<DeepSeekPlan>(make_plan(dual, &cal, deepseek(), u).backend).gpu_ids ==
             std::vector<int>{0, 1});
     WeightIndex muse, nemo;
@@ -613,6 +610,22 @@ int main() try {
         REQUIRE(!make_plan(h64, nullptr, qwen4(10), {}).runnable); // No kernel for these experts.
         h64.gpus[0].wddm_shared_usage = 14 * GiB; // Another program holds shared memory.
         REQUIRE(inside(make_plan(h64, nullptr, qwen4(), {}), small));
+
+        // A second GPU takes experts only on request, and only where the first one has too little room.
+        auto h2 = host(192, 16, 2, 170);
+        h2.gpus = {gpu(0, false, true), gpu(1, true, false)};
+        const auto second = [&](const WeightIndex& w, std::optional<int> id) {
+            UserRequest r;
+            r.secondary = id;
+            const auto plan = make_plan(h2, nullptr, w, r);
+            REQUIRE(plan.runnable);
+            const auto& q = std::get<Qwen4ExpPlan>(plan.backend);
+            REQUIRE(q.gpu == 1 && (q.second_gpu < 0 || plan.budget.gpu_weights.size() == 2));
+            return q.second_gpu;
+        };
+        REQUIRE(second(flash_next(), {}) == -1);
+        REQUIRE(second(flash_next(), -1) == -1);
+        REQUIRE(second(flash_next(), 0) == 0);
 
         auto h128 = host(128, 16, 2, 16);
         h128.gpus = {gpu(0, true, false)};

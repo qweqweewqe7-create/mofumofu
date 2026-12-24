@@ -15,6 +15,9 @@ struct Block8 {
     int q[8];
     float d;
 };
+struct Bytes32 {
+    int v[8];
+};
 __device__ __forceinline__ Block8 weights_at(const Mat8& w, int row, int block, int k) {
     Block8 b;
     __builtin_memcpy(b.q, reinterpret_cast<const uint4*>(w.q + size_t(row) * k) + 2 * block, 32);
@@ -58,13 +61,13 @@ __global__ void k_embed(const uint8_t* table, const int* tokens, float* x, int s
 
 // One workgroup a stream.
 template <bool Add, int Turns>
-__global__ __launch_bounds__(256) void k_mix_in(float* __restrict__ x, const float* __restrict__ b, const float* __restrict__ low,
-                                              int low_rank, const float* __restrict__ gamma, float* __restrict__ n,
-                                              Act* __restrict__ q, int E, float eps) {
-    __shared__ float lds[8];
-    const int m = blockIdx.x / kStreams, c = blockIdx.x % kStreams;
+__device__ __forceinline__ void mix_in(int group, float* __restrict__ x, const float* __restrict__ b, const float* __restrict__ low, int low_rank,
+                                       const float* __restrict__ gamma, float* __restrict__ n, Act* __restrict__ q, int E, float eps, float* lds) {
+    const int m = group / kStreams, c = group % kStreams;
     const size_t at = (size_t(m) * kStreams + c) * E;
-    float v[Turns], sum = 0;
+    float v[Turns], g[Turns], sum = 0;
+#pragma unroll
+    for (int t = 0; t < Turns; ++t) g[t] = gamma[c * E + t * 256 + threadIdx.x];
     if constexpr (Add) {
         const float w = 2.0f * sigmoid(0.25f * low[m * (low_rank + kStreams) + low_rank + c]);
         for (int t = 0; t < Turns; ++t) {
@@ -79,53 +82,89 @@ __global__ __launch_bounds__(256) void k_mix_in(float* __restrict__ x, const flo
     const float scale = 1.0f / sqrtf(group_sum(sum, lds) / float(E) + eps);
     for (int t = 0; t < Turns; ++t) {
         const int i = t * 256 + threadIdx.x;
-        const float y = v[t] * scale * gamma[c * E + i];
+        const float y = v[t] * scale * g[t];
         n[at + i] = y;
         store_act(y, q[(at + i) / 32]);
     }
 }
+template <bool Add, int Turns>
+__global__ __launch_bounds__(256) void k_mix_in(float* x, const float* b, const float* low, int low_rank, const float* gamma, float* n, Act* q, int E,
+                                              float eps) {
+    __shared__ float lds[8];
+    mix_in<Add, Turns>(blockIdx.x, x, b, low, low_rank, gamma, n, q, E, eps, lds);
+}
 
-// A workgroup makes 32 outputs. Eight lanes share the dot products of one output, one stream after the other.
+// A workgroup makes 32 outputs of every token. Eight lanes share the dot products of one output, one stream after the other.
 template <int Blocks, bool Columns>
-__global__ __launch_bounds__(256) void k_mix_out(const float* __restrict__ low, Mat8 up, const float* __restrict__ n,
-                                               float* __restrict__ mixed, Act* __restrict__ q, int E) {
+struct MixRead { // What a lane needs of the matrix.
+    static constexpr int kTurns = (Blocks + 7) / 8, kSets = Columns ? kStreams : 1;
+    Bytes32 q[kStreams][kTurns];
+    float d[kSets][kTurns];
+    __device__ __forceinline__ MixRead(int group, const Mat8& up, int E) {
+        const int first = group * 32, i = first + threadIdx.x / 8;
+#pragma unroll
+        for (int c = 0; c < kStreams; ++c)
+#pragma unroll
+            for (int t = 0; t < kTurns; ++t) {
+                q[c][t] = {};
+                if (const int b = (threadIdx.x & 7) + 8 * t; b < Blocks)
+                    __builtin_memcpy(&q[c][t], reinterpret_cast<const uint4*>(up.q + (size_t(c) * E + i) * Blocks * 32) + 2 * b, 32);
+                if constexpr (Columns)
+                    if (const int k = threadIdx.x + 256 * t; k < Blocks * 32) d[c][t] = get(up.d, size_t(c * E + first) / 32 * Blocks * 32 + k);
+            }
+    }
+};
+template <int M, int Blocks, bool Columns>
+__device__ __forceinline__ void mix_out(int group, const float* __restrict__ low, Mat8 up, const float* __restrict__ n, float* __restrict__ mixed,
+                                        Act* __restrict__ q, int E, const MixRead<Blocks, Columns>& read, __half (*in)[Columns ? kStreams : 1][Blocks * 32],
+                                        float (*out)[32]) {
     // The inputs stay in FP16: rounding them to int8 would be the largest error of the whole layer.
     constexpr int K = Blocks * 32, kSets = Columns ? kStreams : 1;
     constexpr float kLift = 64.0f; // Keeps products with small scales in the range of FP16.
-    __shared__ __half in[kSets][K];
-    __shared__ float out[32];
-    const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5, groups = E / 32, m = blockIdx.x / groups, first = blockIdx.x % groups * 32;
-    const auto* l = low + size_t(m) * (K + kStreams);
-    for (int k = threadIdx.x; k < K; k += 256) {
-        const float v = kLift * silu(0.25f * l[k]);
-        for (int c = 0; c < kSets; ++c) in[c][k] = __float2half(Columns ? v * get(up.d, size_t(c * E + first) / 32 * K + k) : v);
+    const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5, first = group * 32;
+    for (int m = 0; m < M; ++m) {
+        const auto* l = low + size_t(m) * (K + kStreams);
+#pragma unroll
+        for (int t = 0; t < read.kTurns; ++t) {
+            const int k = threadIdx.x + 256 * t;
+            if (k >= K) break;
+            const float v = kLift * silu(0.25f * l[k]);
+#pragma unroll
+            for (int c = 0; c < kSets; ++c) in[m][c][k] = __float2half(Columns ? v * read.d[c][t] : v);
+        }
     }
     __syncthreads();
     const int o = threadIdx.x / 8, i = first + o;
-    float sum = 0;
-    for (int c = 0; c < kStreams; ++c) {
-        float gate = 0;
-        const size_t row = size_t(c) * E + i;
-        for (int b = lane & 7; b < Blocks; b += 8) {
-            int8_t q[32];
-            __builtin_memcpy(q, reinterpret_cast<const uint4*>(up.q + row * K) + 2 * b, sizeof(q));
-            float part = 0;
+    for (int m = 0; m < M; ++m) {
+        float sum = 0;
 #pragma unroll
-            for (int k = 0; k < 32; k += 2) {
-                __half2 v;
-                __builtin_memcpy(&v, &in[Columns ? c : 0][b * 32 + k], sizeof(v));
-                part = dot2(__builtin_bit_cast(__half2, Pair16{_Float16(q[k]), _Float16(q[k + 1])}), v, part);
+        for (int c = 0; c < kStreams; ++c) {
+            float gate = 0;
+            const size_t row = size_t(c) * E + i;
+#pragma unroll
+            for (int t = 0; t < read.kTurns; ++t) {
+                // A lane without a block has zeros here. A branch would send the matrix to the scratch memory.
+                const int b = min((lane & 7) + 8 * t, Blocks - 1);
+                int8_t w[32];
+                __builtin_memcpy(w, &read.q[c][t], sizeof(w));
+                float part = 0;
+#pragma unroll
+                for (int k = 0; k < 32; k += 2) {
+                    __half2 v;
+                    __builtin_memcpy(&v, &in[m][Columns ? c : 0][b * 32 + k], sizeof(v));
+                    part = dot2(__builtin_bit_cast(__half2, Pair16{_Float16(w[k]), _Float16(w[k + 1])}), v, part);
+                }
+                gate += Columns ? part : part * get(up.d, row * Blocks + b);
             }
-            gate += Columns ? part : part * get(up.d, row * Blocks + b);
+            for (int s = 4; s; s >>= 1) gate += __shfl_xor(gate, s, 32);
+            sum = fmaf(n[(size_t(m) * kStreams + c) * E + i], sigmoid(gate / kLift), sum);
         }
-        for (int s = 4; s; s >>= 1) gate += __shfl_xor(gate, s, 32);
-        sum = fmaf(n[(size_t(m) * kStreams + c) * E + i], sigmoid(gate / kLift), sum);
+        if (!(lane & 7)) out[m][o] = 0.25f * sum;
     }
-    if (!(lane & 7)) out[o] = 0.25f * sum;
     __syncthreads();
-    if (!wave) {
-        const float v = out[lane];
-        const size_t at = size_t(m) * E + blockIdx.x % groups * 32;
+    if (wave < M) {
+        const float v = out[wave][lane];
+        const size_t at = size_t(wave) * E + first;
         mixed[at + lane] = v;
         store_act(v, q[at / 32]);
     }
@@ -133,9 +172,9 @@ __global__ __launch_bounds__(256) void k_mix_out(const float* __restrict__ low, 
 
 // Each wave takes Rows rows. A lane loads an activation block once for all of them.
 template <int M, int Rows>
-__global__ void k_gemv8(Part8 a, Part8 b, Part8 c, const Act* __restrict__ x, int k) {
+__device__ __forceinline__ void rows8(int wave, Part8 a, Part8 b, Part8 c, const Act* __restrict__ x, int k) {
     const int lane = threadIdx.x & 31;
-    int first = (blockIdx.x * blockDim.x + threadIdx.x) / 32 * Rows;
+    int first = wave * Rows;
     Part8 p = a;
     const auto padded = [](int rows) { return (rows + Rows - 1) / Rows * Rows; };
     if (first >= padded(a.w.rows)) {
@@ -159,6 +198,335 @@ __global__ void k_gemv8(Part8 a, Part8 b, Part8 c, const Act* __restrict__ x, in
     for (int m = 0; m < M; ++m) {
         const float v = sum_each(sum[m]);
         if (lane < Rows && first + lane < p.w.rows) p.y[size_t(m) * p.w.rows + first + lane] = v;
+    }
+}
+
+template <int M, int Rows>
+__global__ void k_gemv8(Part8 a, Part8 b, Part8 c, const Act* __restrict__ x, int k) {
+    rows8<M, Rows>((blockIdx.x * blockDim.x + threadIdx.x) / 32, a, b, c, x, k);
+}
+
+
+// Waits for a number in mapped host memory. A driver reset comes after two seconds, so this gives up before.
+template <int Pause>
+__device__ __forceinline__ void await(const unsigned* word, unsigned number, unsigned* failed) {
+    const uint64_t start = wall_clock64();
+    while (__hip_atomic_load(word, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) != number) {
+        if (__hip_atomic_load(failed, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM)) break;
+        if (wall_clock64() - start > 150000000ull) { // 1.5 s at 100 MHz
+            __hip_atomic_store(failed, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+            break;
+        }
+        __builtin_amdgcn_s_sleep(Pause);
+    }
+}
+// Waits until the host has read the listed experts.
+__device__ __forceinline__ void ask(Faults* f, int layer, int count) {
+    const unsigned number = f->asked + 1;
+    f->layer = layer;
+    f->count = count;
+    __hip_atomic_store(&f->asked, number, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+    await<8>(&f->answered, number, &f->failed);
+}
+// All writes of the group to host memory come before what thread 0 writes next.
+__device__ __forceinline__ void group_release() {
+    __threadfence_system();
+    __syncthreads();
+}
+// Finds room in host memory. The list is as old as the step: somebody may have moved since.
+__device__ __forceinline__ uint64_t host_place(const Spares& s, uint64_t* table, int layer, int& moved_to) {
+    for (unsigned n; (n = atomicAdd(&s.host_head->taken, 1u)) < s.host_head->count;) {
+        const Spare place = s.host_list[n];
+        if (place.index != ~0u) {
+            if (place.layer == layer || table[place.index] != place.home) continue;
+            table[place.index] = kAbsent;
+        }
+        moved_to = int(n);
+        return place.slot;
+    }
+    return 0;
+}
+
+// run(number of tokens, first one) for all tokens. The registers do not hold the inputs of more than two of them.
+template <int M, class F>
+__device__ __forceinline__ void two_by_two(F&& run) {
+#pragma clang loop unroll(disable)
+    for (int from = 0; from + 1 < M; from += 2) run(std::integral_constant<int, 2>{}, from);
+    if constexpr (M & 1) run(std::integral_constant<int, 1>{}, M - 1);
+}
+
+// run(u, o, value of v[u] in lane o) for all lanes of the wave
+template <int N, class T, class F>
+__device__ __forceinline__ void for_each_lane(const T (&v)[N], int turns, F&& run) {
+#pragma unroll
+    for (int u = 0; u < N; ++u) {
+        if (u >= turns) break;
+        const int bits = __builtin_bit_cast(int, v[u]);
+#pragma clang loop unroll(disable)
+        for (int o = 0; o < 32; ++o) run(u, o, __builtin_bit_cast(T, __builtin_amdgcn_readlane(bits, o)));
+    }
+}
+
+// Eight router rows a workgroup, the shared expert's gate behind the last one. The workgroup that finishes last picks
+// the experts and lists each of them once with the tokens it serves. The softmax over all experts cancels out once the
+// picked weights are scaled to a sum of one.
+template <int M, int Top, int Turns, class F> // Turns: E / 256. ready(): returns once h and q are there.
+__device__ __forceinline__ void route(int group, int all_groups, F&& ready, const Router& router, const float* __restrict__ h, const Act* __restrict__ q, int E) {
+    const auto* w = router.w;
+    auto* __restrict__ logits = router.logits;
+    const Routes& r = router.routes;
+    auto* __restrict__ table = router.table;
+    const Spares& spares = router.spares;
+    auto* faults = router.faults;
+    const int layer = router.layer, experts = router.experts;
+    __shared__ float best[M][8 * Top], value[M][Top], power[M][Top];
+    __shared__ int where[M][8 * Top], ids[M * Top], starts[64], last, found, asked, away, picked[64], count[64], route[64][M];
+    const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5, row = group * 8 + wave, rows = experts + 1;
+    const auto* wr = reinterpret_cast<const uint4*>(w + size_t(min(row, rows - 1)) * E);
+    uint4 read[Turns];
+#pragma unroll
+    for (int t = 0; t < Turns; ++t) read[t] = wr[t * 32 + lane];
+    ready();
+    if (row < rows) {
+        two_by_two<M>([&](auto pair, int from) {
+            constexpr int N = decltype(pair)::value;
+            float sum[N] = {};
+#pragma unroll
+            for (int t = 0; t < Turns; ++t) {
+                const int i = t * 32 + lane;
+                __half v[8];
+                __builtin_memcpy(v, &read[t], sizeof(v));
+                for (int m = 0; m < N; ++m) {
+                    float x[8];
+                    __builtin_memcpy(x, reinterpret_cast<const float4*>(h + size_t(from + m) * E) + 2 * i, sizeof(x));
+                    for (int c = 0; c < 8; ++c) sum[m] = fmaf(__half2float(v[c]), x[c], sum[m]);
+                }
+            }
+            for (int m = 0; m < N; ++m) {
+                const float v = wave_sum(sum[m]);
+                if (!lane) logits[size_t(from + m) * rows + row] = v;
+            }
+        });
+    }
+    __syncthreads();
+    __threadfence();
+    if (!threadIdx.x) last = atomicInc(&router.meeting->routed, all_groups - 1) == all_groups - 1;
+    __syncthreads();
+    if (!last) return;
+    if (!threadIdx.x) router.meeting->in = router.meeting->down = router.meeting->out = 0; // Nobody waits any more.
+    __threadfence();
+    const volatile float* seen = logits;
+    // One workgroup is at work here and the GPU waits for it, so what counts is how many instructions follow each other.
+    // Nothing goes to VRAM before all is decided, since every barrier would wait for that.
+    const int self = threadIdx.x;
+    // The best Top of all values of a wave in order. The lower lane wins a tie, then the lower index.
+    const auto best_of = [&]<int N>(float (&v)[N], auto&& take) {
+#pragma unroll
+        for (int k = 0; k < Top; ++k) {
+            float mine = v[0];
+            int t = 0;
+#pragma unroll
+            for (int i = 1; i < N; ++i)
+                if (v[i] > mine) mine = v[i], t = i;
+            const float top = wave_max(mine);
+            if (lane == __ffs(unsigned(__ballot(mine == top))) - 1) {
+                take(k, t, top);
+#pragma unroll
+                for (int i = 0; i < N; ++i)
+                    if (i == t) v[i] = -INFINITY;
+            }
+        }
+    };
+    constexpr int kValues = Turns == 8 ? 1 : 2; // experts / 256
+    for (int m = 0; m < M; ++m) {
+        float v[kValues];
+#pragma unroll
+        for (int t = 0; t < kValues; ++t) v[t] = seen[size_t(m) * rows + t * 256 + self];
+        best_of(v, [&](int k, int t, float top) { best[m][wave * Top + k] = top, where[m][wave * Top + k] = t * 256 + self; });
+    }
+    __syncthreads();
+    if (wave < M) {
+        float v[3];
+#pragma unroll
+        for (int t = 0; t < 3; ++t) v[t] = lane * 3 + t < 8 * Top ? best[wave][lane * 3 + t] : -INFINITY;
+        best_of(v, [&](int k, int t, float top) { value[wave][k] = top, ids[wave * Top + k] = where[wave][lane * 3 + t]; });
+    }
+    __syncthreads();
+    if (self < M * Top) power[self / Top][self % Top] = expf(value[self / Top][self % Top] - value[self / Top][0]);
+    // A job for the first route to each expert, with the later ones.
+    const int n = M * Top;
+    if constexpr (M == 1) {
+        if (self < Top) picked[self] = self, count[self] = 1, route[self][0] = self;
+        if (!self) found = Top, asked = away = 0;
+    } else if (self < 64) {
+        const int all[2] = {lane < n ? ids[lane] : -1, 32 + lane < n ? ids[32 + lane] : -1}, id = self < n ? ids[self] : -1;
+        int mine = 0, first = self < n;
+        for_each_lane(all, 2, [&](int u, int o, int x) {
+            const int i = u * 32 + o;
+            if (i >= n || x != id) return;
+            if (i < self) first = 0;
+            else route[self][mine++] = i + i / Top;
+        });
+        starts[self] = first ? mine : 0;
+    }
+    __syncthreads();
+    if (M > 1 && self < 64) {
+        const int all[2] = {starts[lane], starts[32 + lane]};
+        int job = 0, jobs = 0;
+        for_each_lane(all, 2, [&](int u, int o, int x) { jobs += x > 0, job += x > 0 && u * 32 + o < self; });
+        if (starts[self]) picked[job] = self, count[job] = starts[self];
+        if (!self) found = jobs, asked = away = 0;
+    }
+    __syncthreads();
+    if (const int i = threadIdx.x; i < M * Top) r.ids[i] = ids[i];
+    if (const int i = threadIdx.x, m = i / (Top + 1), k = i % (Top + 1); m < M) {
+        if (k < Top) {
+            float total = 0;
+#pragma unroll
+            for (int o = 0; o < Top; ++o) total += power[m][o];
+            r.weights[i] = power[m][k] / total;
+        } else r.weights[i] = sigmoid(seen[size_t(m) * rows + experts]);
+    }
+    // From here on a thread has one job.
+    const int j = threadIdx.x, from_route = j < found ? picked[j] : 0, expert = ids[from_route];
+    const size_t index = j < found ? size_t(layer) * experts + expert : 0;
+    uint64_t record = j < found ? table[index] : 0, from = 0, to = 0;
+    const bool absent = faults && record == kAbsent;
+    if (faults) {
+        int place = 0;
+        if (absent) {
+            place = atomicAdd(&asked, 1);
+            faults->expert[place] = expert;
+        }
+        __syncthreads();
+        if (!threadIdx.x && asked) ask(faults, layer, asked);
+        __syncthreads();
+        if (absent) record = faults->address[place] | 1;
+    }
+    const Letter& letter = router.letter;
+    const auto fill = [&](Job& job) __attribute__((always_inline)) {
+        job.expert = expert;
+        job.count = count[j];
+#pragma clang loop unroll(disable)
+        for (int i = 0; i < count[j]; ++i) job.route[i] = route[from_route][i];
+        job.record = record;
+        job.from = from;
+        job.to = to;
+    };
+    const bool sent = record & kAway;
+    if (letter.call && j < M * Top) {
+        if (sent) {
+            record -= kAway;
+            fill(letter.jobs[j]);
+            atomicAdd(&away, 1);
+        } else letter.jobs[j].count = 0;
+    }
+    if (j < found && !sent) {
+        if (record & 1) {
+            record -= 1;
+            for (unsigned n; (n = atomicAdd(&spares.head->taken, 1u)) < spares.head->count;) {
+                const Spare spare = spares.list[n];
+                if (spare.layer == layer) continue;
+                uint64_t home = spare.home;
+                if (faults && home == kAbsent) { // No copy of it was made in advance.
+                    to = absent ? host_place(spares, table, layer, spares.moved_to[n]) : record;
+                    home = to | 1;
+                }
+                from = record;
+                record = spare.slot;
+                table[spare.index] = home;
+                table[index] = record;
+                spares.taken_by[n] = int(index);
+                break;
+            }
+        }
+        fill(r.jobs[j]);
+    } else if (j < found) {
+        r.jobs[j].count = -count[j];
+#pragma clang loop unroll(disable)
+        for (int i = 0; i < count[j]; ++i) r.jobs[j].route[i] = route[from_route][i];
+    } else if (j < M * Top) r.jobs[j].count = 0;
+    if (letter.call) {
+        __syncthreads();
+        if (away) {
+            const auto* from = reinterpret_cast<const uint4*>(q);
+            auto* to = reinterpret_cast<uint4*>(letter.x);
+            for (size_t i = self; i < size_t(M) * (E / 32) * sizeof(Act) / 16; i += 256) to[i] = from[i];
+            if (!self) letter.jobs[M * Top].count = 0;
+        }
+        group_release();
+        if (!self) {
+            router.meeting->away = unsigned(away);
+            letter.call->count = unsigned(away);
+            __hip_atomic_store(&letter.call->number, letter.number, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+        }
+    }
+    if (threadIdx.x) return;
+    auto& shared = r.jobs[M * Top]; // The shared expert serves every token.
+    shared.expert = -1;
+    shared.count = M;
+    for (int m = 0; m < M; ++m) shared.route[m] = m * (Top + 1) + Top;
+}
+
+// All of a mixer in one launch, for two reasons: a launch costs as much as some of these parts, and the matrices can be read
+// from VRAM while the part before still runs. The first groups do `in`, the next ones `down`, the rest `out`. Groups wait for
+// others in here. That cannot lock up: groups start in the order of their numbers, and they only wait for lower ones.
+// Top: the mixer in front of the experts has the router behind it, or 0.
+__device__ __forceinline__ void done(unsigned* parts) {
+    __syncthreads();
+    __threadfence();
+    __syncthreads();
+    if (!threadIdx.x) atomicAdd(parts, 1u);
+}
+__device__ __forceinline__ void wait_for(unsigned* parts, unsigned all) {
+    if (!threadIdx.x)
+        while (__hip_atomic_load(parts, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) < all) __builtin_amdgcn_s_sleep(1);
+    __syncthreads();
+    __threadfence();
+}
+template <int M, bool Add, int Blocks, bool Columns, int Top>
+__global__ __launch_bounds__(256) void k_mix(Mix w, float* x, const float* b, const float* spread, float* low, float* n, Act* nq, float* mixed, Act* q,
+                                           Meeting* at, int E, float eps, Router router) {
+    __shared__ float lds[8];
+    __shared__ __half in[M][Columns ? kStreams : 1][Blocks * 32];
+    __shared__ float out[M][32];
+    const int group = blockIdx.x, ins = M * kStreams, downs = (w.down.rows + 7) / 8;
+    if (group < ins) {
+        mix_in<Add, Blocks>(group, x, b, spread, Blocks * 32, w.gamma, n, nq, E, eps, lds);
+        done(&at->in);
+        return;
+    }
+    if (group < ins + downs) {
+        const int row = (group - ins) * 8 + threadIdx.x / 32, lane = threadIdx.x & 31;
+        Block8 read[Blocks];
+#pragma unroll
+        for (int t = 0; t < Blocks; ++t) read[t] = weights_at(w.down, min(row, w.down.rows - 1), t * 32 + lane, Blocks * 1024);
+        wait_for(&at->in, ins);
+        two_by_two<M>([&](auto pair, int from) {
+            constexpr int N = decltype(pair)::value;
+            float sum[N][1] = {};
+#pragma unroll
+            for (int t = 0; t < Blocks; ++t)
+                for (int m = 0; m < N; ++m) sum[m][0] += dot(read[t], input_at(nq[(from + m) * Blocks * 32 + t * 32 + lane]));
+            for (int m = 0; m < N; ++m) {
+                const float v = sum_each(sum[m]);
+                if (!lane && row < w.down.rows) low[size_t(from + m) * w.down.rows + row] = v;
+            }
+        });
+        done(&at->down);
+        return;
+    }
+    const int mine = group - ins - downs, outs = E / 32;
+    if constexpr (Top > 0)
+        if (mine >= outs) return route<M, Top, Blocks>(mine - outs, gridDim.x - ins - downs - outs, [&] { wait_for(&at->out, outs); }, router, mixed, q, E);
+    if (mine >= outs / 2) wait_for(&at->in, ins); // Less traffic beside the first part.
+    const MixRead<Blocks, Columns> read(mine, w.up, E);
+    wait_for(&at->down, downs);
+    mix_out<M, Blocks, Columns>(mine, low, w.up, n, mixed, q, E, read, in, out);
+    if constexpr (Top > 0) done(&at->out); // The router resets it all.
+    else {
+        __syncthreads();
+        if (!threadIdx.x && atomicInc(&at->out, outs - 1) == outs - 1) at->in = at->down = 0; // The last one, so nobody waits.
     }
 }
 
@@ -580,168 +948,6 @@ __global__ __launch_bounds__(256) void k_attn_join(const float* __restrict__ par
         else store_act(value, out[(size_t(m) * heads + h) * 8 + i]);
     }
 }
-
-// Waits until the host has read the listed experts. A driver reset comes after two seconds, so this gives up before.
-__device__ __forceinline__ void ask(Faults* f, int layer, int count) {
-    const unsigned number = f->asked + 1;
-    f->layer = layer;
-    f->count = count;
-    __hip_atomic_store(&f->asked, number, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
-    const uint64_t start = wall_clock64();
-    while (__hip_atomic_load(&f->answered, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) != number) {
-        if (__hip_atomic_load(&f->failed, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM)) break;
-        if (wall_clock64() - start > 150000000ull) { // 1.5 s at 100 MHz
-            __hip_atomic_store(&f->failed, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
-            break;
-        }
-        __builtin_amdgcn_s_sleep(8);
-    }
-}
-// Finds room in host memory. The list is as old as the step: somebody may have moved since.
-__device__ __forceinline__ uint64_t host_place(const Spares& s, uint64_t* table, int layer, int& moved_to) {
-    for (unsigned n; (n = atomicAdd(&s.host_head->taken, 1u)) < s.host_head->count;) {
-        const Spare place = s.host_list[n];
-        if (place.index != ~0u) {
-            if (place.layer == layer || table[place.index] != place.home) continue;
-            table[place.index] = kAbsent;
-        }
-        moved_to = int(n);
-        return place.slot;
-    }
-    return 0;
-}
-
-// Eight router rows a workgroup, the shared expert's gate behind the last one. The workgroup that finishes last picks
-// the experts and lists each of them once with the tokens it serves. The softmax over all experts cancels out once the
-// picked weights are scaled to a sum of one.
-template <int Top>
-__global__ __launch_bounds__(256) void k_router(const uint16_t* __restrict__ w, const float* __restrict__ h, float* __restrict__ logits, unsigned* counter,
-                                              Routes r, uint64_t* __restrict__ table, Spares spares, Faults* faults, int layer, int M, int E, int experts) {
-    __shared__ float best[8];
-    __shared__ int where[8], last, job_of[1024], picked[kMaxRows * Top], found, asked;
-    const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5, row = blockIdx.x * 8 + wave, rows = experts + 1;
-    if (row < rows) {
-        const auto* wr = reinterpret_cast<const uint4*>(w + size_t(row) * E);
-        float sum[kMaxRows] = {};
-        for (int i = lane; i < E / 8; i += 32) {
-            __half v[8];
-            __builtin_memcpy(v, wr + i, sizeof(v));
-            for (int m = 0; m < M; ++m) {
-                float x[8];
-                __builtin_memcpy(x, reinterpret_cast<const float4*>(h + size_t(m) * E) + 2 * i, sizeof(x));
-                for (int c = 0; c < 8; ++c) sum[m] = fmaf(__half2float(v[c]), x[c], sum[m]);
-            }
-        }
-        for (int m = 0; m < M; ++m) {
-            const float v = wave_sum(sum[m]);
-            if (!lane) logits[size_t(m) * rows + row] = v;
-        }
-    }
-    __syncthreads();
-    __threadfence();
-    if (!threadIdx.x) last = atomicInc(counter, gridDim.x - 1) == gridDim.x - 1;
-    __syncthreads();
-    if (!last) return;
-    __threadfence();
-    const volatile float* seen = logits;
-    for (int e = threadIdx.x; e < experts; e += 256) job_of[e] = -1;
-    int jobs = 0;
-    for (int m = 0; m < M; ++m) {
-        float mine[4];
-        for (int t = 0; t < 4; ++t) {
-            const int e = t * 256 + threadIdx.x;
-            mine[t] = e < experts ? seen[size_t(m) * rows + e] : -INFINITY;
-        }
-        float value[Top], total = 0;
-        for (int k = 0; k < Top; ++k) {
-            float v = -INFINITY;
-            int t = 0;
-            for (int i = 0; i < 4; ++i)
-                if (mine[i] > v) v = mine[i], t = i;
-            const float top = wave_max(v);
-            const unsigned holds = unsigned(__ballot(v == top));
-            const int first = holds ? __ffs(holds) - 1 : 0;
-            if (!lane) best[wave] = top;
-            if (lane == first) where[wave] = t * 256 + threadIdx.x;
-            __syncthreads();
-            float all = best[0];
-            int e = where[0];
-            for (int i = 1; i < 8; ++i)
-                if (best[i] > all) all = best[i], e = where[i];
-            value[k] = all;
-            if ((e & 255) == int(threadIdx.x)) mine[e >> 8] = -INFINITY;
-            if (!threadIdx.x) {
-                const int route = m * (Top + 1) + k;
-                r.ids[m * Top + k] = e;
-                if (job_of[e] < 0) {
-                    job_of[e] = jobs;
-                    picked[jobs] = e;
-                    auto& job = r.jobs[jobs++];
-                    job.expert = e;
-                    job.count = 1;
-                    job.route[0] = route;
-                } else {
-                    auto& job = r.jobs[job_of[e]];
-                    job.route[job.count++] = route;
-                }
-            }
-            __syncthreads();
-        }
-        const float top = value[0];
-        for (int k = 0; k < Top; ++k) total += value[k] = expf(value[k] - top);
-        if (!threadIdx.x) {
-            for (int k = 0; k < Top; ++k) r.weights[m * (Top + 1) + k] = value[k] / total;
-            r.weights[m * (Top + 1) + Top] = sigmoid(seen[size_t(m) * rows + experts]);
-        }
-    }
-    if (!threadIdx.x) found = jobs, asked = 0;
-    __syncthreads();
-    const int j = threadIdx.x;
-    const size_t index = j < found ? size_t(layer) * experts + picked[j] : 0;
-    uint64_t record = j < found ? table[index] : 0, from = 0, to = 0;
-    const bool absent = faults && record == kAbsent;
-    if (faults) {
-        int place = 0;
-        if (absent) {
-            place = atomicAdd(&asked, 1);
-            faults->expert[place] = picked[j];
-        }
-        __syncthreads();
-        if (!threadIdx.x && asked) ask(faults, layer, asked);
-        __syncthreads();
-        if (absent) record = faults->address[place] | 1;
-    }
-    if (j < found) {
-        if (record & 1) {
-            record -= 1;
-            for (unsigned n; (n = atomicAdd(&spares.head->taken, 1u)) < spares.head->count;) {
-                const Spare spare = spares.list[n];
-                if (spare.layer == layer) continue;
-                uint64_t home = spare.home;
-                if (faults && home == kAbsent) { // No copy of it was made in advance.
-                    to = absent ? host_place(spares, table, layer, spares.moved_to[n]) : record;
-                    home = to | 1;
-                }
-                from = record;
-                record = spare.slot;
-                table[spare.index] = home;
-                table[index] = record;
-                spares.taken_by[n] = int(index);
-                break;
-            }
-        }
-        r.jobs[j].record = record;
-        r.jobs[j].from = from;
-        r.jobs[j].to = to;
-    }
-    if (threadIdx.x) return;
-    for (int j = jobs; j < M * Top; ++j) r.jobs[j].count = 0;
-    auto& shared = r.jobs[M * Top]; // The shared expert serves every token.
-    shared.expert = -1;
-    shared.count = M;
-    for (int m = 0; m < M; ++m) shared.route[m] = m * (Top + 1) + Top;
-}
-
 template <typename Format>
 __device__ __forceinline__ float slice_dot(const Slice<Format::kParts>& s, int slice, const Act* x) {
     float sum = 0;
@@ -786,10 +992,10 @@ __global__ __launch_bounds__(256) void k_experts_up(Experts e, Routes r, const A
     const int expert = job.expert;
     if (part >= e.ff / 32) {
         const size_t each = (e.down_bytes + kDownParts * 16 - 1) / (kDownParts * 16) * 16, at = (part - e.ff / 32) * each;
-        if (job.count && expert >= 0 && job.from && at < e.down_bytes) copy_in(job, e.down_at + at, min(each, e.down_bytes - at));
+        if (job.count > 0 && expert >= 0 && job.from && at < e.down_bytes) copy_in(job, e.down_at + at, min(each, e.down_bytes - at));
         return;
     }
-    if (job.count && expert >= 0) {
+    if (job.count > 0 && expert >= 0) {
         if (job.from) {
             const size_t rows = size_t(E / 256) * kSuper<Format> * 32, at = part * rows;
             copy_in(job, at, rows);
@@ -851,10 +1057,12 @@ __global__ __launch_bounds__(256) void k_experts_up(Experts e, Routes r, const A
 }
 
 // Eight lanes make one output of every token. Each row of weights is read once, whatever the number of tokens. The
-// weighted sum runs in the order of the ranks, so a token's result does not depend on the others in the step.
+// weighted sum runs in the order of the ranks, so a token's result does not depend on the others in the step. A second GPU
+// answers with the outputs of its routes before the sum, so it changes no result either.
 template <typename Format, int M>
-__global__ __launch_bounds__(256) void k_experts_down(Experts e, Routes r, const Act* __restrict__ act, float* __restrict__ out, int E) {
-    __shared__ float each[M * kMaxTop][32];
+__global__ __launch_bounds__(256) void k_experts_down(Experts e, Routes r, const Act* __restrict__ act, float* __restrict__ out, int E, Letter letter,
+                                                    const unsigned* away, unsigned* parts) {
+    __shared__ __align__(16) float each[M * kMaxTop][32];
     const int lane = threadIdx.x & 7, o = threadIdx.x / 8, n = blockIdx.x * 32 + o, jobs = e.top + 1;
     const size_t row = size_t(e.ff) * kSuper<Format> / 256;
     __shared__ Codes<Format> codes;
@@ -885,11 +1093,57 @@ __global__ __launch_bounds__(256) void k_experts_down(Experts e, Routes r, const
             }
         });
     }
+    // Four outputs a thread of every route that goes to or comes from the other GPU.
+    const auto exchange = [&](int sign, auto&& move) {
+        int q = 0;
+        for (int j = 0; j < M * e.top; ++j) {
+            const Job& job = r.jobs[j];
+#pragma clang loop unroll(disable)
+            for (int i = 0; i < job.count * sign; ++i, ++q)
+                if (const int part = threadIdx.x - q % 32 * 8; part >= 0 && part < 8)
+                    move(reinterpret_cast<float4*>(letter.y + size_t(job.route[i]) * E + blockIdx.x * 32) + part, reinterpret_cast<float4*>(each[job.route[i]]) + part);
+        }
+    };
+    if (away && *away) {
+        if (!threadIdx.x) await<1>(&letter.call->answered, letter.number, letter.failed);
+        __syncthreads();
+        exchange(-1, [](const float4* there, float4* here) { *here = *there; });
+    }
     __syncthreads();
-    if (lane >= M) return;
-    float sum = 0;
-    for (int k = 0; k < jobs; ++k) sum = fmaf(r.weights[lane * jobs + k], each[lane * jobs + k][o], sum);
-    out[size_t(lane) * E + n] = sum;
+    if (!parts) {
+        if (lane >= M) return;
+        float sum = 0;
+        for (int k = 0; k < jobs; ++k) sum = fmaf(r.weights[lane * jobs + k], each[lane * jobs + k][o], sum);
+        out[size_t(lane) * E + n] = sum;
+        return;
+    }
+    exchange(1, [](float4* there, const float4* here) { *there = *here; });
+    group_release();
+    if (!threadIdx.x && atomicInc(parts, gridDim.x - 1) == gridDim.x - 1)
+        __hip_atomic_store(&letter.call->answered, letter.number, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+}
+
+// All reads of a group are on their way before the first one is back.
+template <int Turns>
+__global__ __launch_bounds__(256) void k_receive(Letter letter, uint4* __restrict__ to, int bytes, int jobs) {
+    __shared__ unsigned count;
+    const int self = threadIdx.x;
+    if (!self) {
+        await<1>(&letter.call->number, letter.number, letter.failed);
+        count = letter.call->count;
+    }
+    __syncthreads();
+    if (!count) {
+        if (self < jobs) reinterpret_cast<Job*>(to)[self].count = 0;
+        return;
+    }
+    const auto* __restrict__ from = reinterpret_cast<const uint4*>(letter.jobs);
+    uint4 read[Turns];
+#pragma unroll
+    for (int t = 0; t < Turns; ++t) read[t] = from[min(t * 256 + self, bytes / 16 - 1)];
+#pragma unroll
+    for (int t = 0; t < Turns; ++t)
+        if (t * 256 + self < bytes / 16) to[t * 256 + self] = read[t];
 }
 
 // Each workgroup folds its best logit into one 64-bit maximum: the logit as an ordered integer, then the smaller index.
@@ -1022,12 +1276,25 @@ void launch_mix_in(hipStream_t s, float* x, const float* b, const float* low, in
     else no_kernel("mixer");
     ok("mixer input");
 }
-void launch_mix_out(hipStream_t s, const float* low, int low_rank, Mat8 up, const float* n, float* mixed, Act* q, int M, int E) {
-    const dim3 grid(M * (E / 32)), block(256);
-    if (low_rank == 256) up.columns ? k_mix_out<8, true><<<grid, block, 0, s>>>(low, up, n, mixed, q, E) : k_mix_out<8, false><<<grid, block, 0, s>>>(low, up, n, mixed, q, E);
-    else if (low_rank == 320) up.columns ? k_mix_out<10, true><<<grid, block, 0, s>>>(low, up, n, mixed, q, E) : k_mix_out<10, false><<<grid, block, 0, s>>>(low, up, n, mixed, q, E);
-    else no_kernel("mixer");
-    ok("mixer output");
+void launch_mix(hipStream_t s, const Mix& w, float* x, const float* b, const float* spread, float* low, float* n, Act* nq, float* mixed, Act* q,
+                Meeting* meeting, int M, int E, float eps, const Router* router) {
+    if (E != 2048 && E != 2560) no_kernel("mixer");
+    if (router && !(router->top == 8 && E == 2048 && router->experts == 256) && !(router->top == 10 && E == 2560 && router->experts == 512)) no_kernel("router");
+    with_rows(M, [&]<int R>(std::integral_constant<int, R>) {
+        const auto run = [&]<bool Add, bool Columns>() {
+            const dim3 grid(M * kStreams + groups(w.down.rows, 8) + E / 32 + (router ? groups(router->experts + 1, 8) : 0)), block(256);
+            const auto go = [&]<int Blocks, int Top>() {
+                k_mix<R, Add, Blocks, Columns, Top><<<grid, block, 0, s>>>(w, x, b, spread, low, n, nq, mixed, q, meeting, E, eps, router ? *router : Router{});
+            };
+            if constexpr (Add)
+                if (router) return E == 2048 ? go.template operator()<8, 8>() : go.template operator()<10, 10>();
+            E == 2048 ? go.template operator()<8, 0>() : go.template operator()<10, 0>();
+        };
+        if (b) w.up.columns ? run.template operator()<true, true>() : run.template operator()<true, false>();
+        else if (router) no_kernel("router");
+        else w.up.columns ? run.template operator()<false, true>() : run.template operator()<false, false>();
+    });
+    ok("mixer");
 }
 void launch_gemv8(hipStream_t s, Part8 a, Part8 b, Part8 c, const Act* x, int M, int K) {
     if (M < 1 || M > kMaxRows || K % 32) no_kernel("matrix");
@@ -1077,15 +1344,6 @@ void launch_attn(hipStream_t s, const Attention& a, const Step* step, const uint
     } else no_kernel("attention");
     ok("attention");
 }
-void launch_router(hipStream_t s, const std::uint16_t* w, const float* h, float* logits, unsigned* counter,
-                   const Routes& r, std::uint64_t* table, const Spares& spares, Faults* faults, int layer, int M, int E, int experts, int top) {
-    const dim3 grid(groups(experts + 1, 8)), block(256);
-    if (experts > 1024) no_kernel("router");
-    if (top == 8) k_router<8><<<grid, block, 0, s>>>(w, h, logits, counter, r, table, spares, faults, layer, M, E, experts);
-    else if (top == 10) k_router<10><<<grid, block, 0, s>>>(w, h, logits, counter, r, table, spares, faults, layer, M, E, experts);
-    else no_kernel("router");
-    ok("router");
-}
 void launch_experts_up(hipStream_t s, const Experts& e, const Routes& r, const Act* x, Act* act, int M, int E) {
     with_format(e.gate_up, [&]<class F>(F) {
         with_rows(M, [&]<int R>(std::integral_constant<int, R>) {
@@ -1094,13 +1352,30 @@ void launch_experts_up(hipStream_t s, const Experts& e, const Routes& r, const A
     });
     ok("experts");
 }
-void launch_experts_down(hipStream_t s, const Experts& e, const Routes& r, const Act* act, float* out, int M, int E) {
+void launch_experts_down(hipStream_t s, const Experts& e, const Routes& r, const Act* act, float* out, int M, int E, const Letter& letter, const unsigned* away) {
     with_format(e.down, [&]<class F>(F) {
         with_rows(M, [&]<int R>(std::integral_constant<int, R>) {
-            k_experts_down<F, R><<<dim3(E / 32), dim3(256), 0, s>>>(e, r, act, out, E);
+            k_experts_down<F, R><<<dim3(E / 32), dim3(256), 0, s>>>(e, r, act, out, E, letter, away, nullptr);
         });
     });
     ok("experts");
+}
+void launch_receive(hipStream_t s, const Letter& letter, void* to, int M, int top, int E) {
+    const int bytes = int(Letter::bytes(M, top, E)), turns = groups(bytes, 4096);
+    const auto run = [&]<int T>(auto&& self) {
+        if (turns == T) k_receive<T><<<dim3(1), dim3(256), 0, s>>>(letter, static_cast<uint4*>(to), bytes, M * top + 1);
+        else if constexpr (T < 8) self.template operator()<T + 1>(self);
+        else no_kernel("letter");
+    };
+    run.template operator()<1>(run);
+    ok("letter");
+}
+void launch_away(hipStream_t s, const Experts& e, const Routes& r, const Act* x, Act* act, const Letter& letter, unsigned* parts, int M, int E) {
+    with_rows(M, [&]<int R>(std::integral_constant<int, R>) {
+        with_format(e.gate_up, [&]<class F>(F) { k_experts_up<F, R><<<dim3(e.ff / 32, M * e.top), dim3(256), 0, s>>>(e, r, x, act, E); });
+        with_format(e.down, [&]<class F>(F) { k_experts_down<F, R><<<dim3(E / 32), dim3(256), 0, s>>>(e, r, act, letter.y, E, letter, nullptr, parts); });
+    });
+    ok("experts of the second GPU");
 }
 void launch_candidates(hipStream_t s, const float* logits, const float* best, float gap, float inverse_temperature, Candidates* out, int n) {
     k_candidates<<<dim3(64), dim3(256), 0, s>>>(logits, best, gap, inverse_temperature, out, n);

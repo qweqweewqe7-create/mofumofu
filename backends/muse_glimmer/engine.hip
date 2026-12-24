@@ -8,10 +8,12 @@
 #include "../gemma4/hip_common.hpp"
 #include "../gemma4/kernels_fast.hpp"
 #include "../../src/runtime/tp2_hip_graph.hpp"
+#include <rdna4/runtime/device_clear.hpp>
 #include <rdna4/runtime/stream_done.hpp>
 
 #include <rdna4/hardware.hpp>
 #include <rdna4/prefix_cache.hpp>
+#include <rdna4/runtime/image_batch.hpp>
 #include <rdna4/speculative.hpp>
 #include <rdna4/runtime/tp2_graph.hpp>
 
@@ -593,7 +595,7 @@ public:
             // Allocate KV arena
             const size_t kv_bytes = static_cast<size_t>(kv_bytes_for_context(cfg, context_, max_batch_, model_->kv_q8));
             rs.kv_arena.alloc(rs.dev, kv_bytes);
-            hip_require(hipMemset(rs.kv_arena.ptr, 0, kv_bytes), "zero KV");
+            hip_require(rdna4::runtime::clear_device(rs.kv_arena.ptr, kv_bytes), "zero KV");
             rs.k_cache.resize(cfg.n_layers);
             rs.v_cache.resize(cfg.n_layers);
             uint8_t * kv_cur = static_cast<uint8_t *>(rs.kv_arena.ptr);
@@ -637,7 +639,7 @@ public:
             hip_require(hipMemcpy(rs.tok_dev.ptr, iota.data(), M * sizeof(int32_t), hipMemcpyHostToDevice), "init iota");
             rs.pos_dev.alloc(rs.dev, M * sizeof(int32_t));
             rs.step_dev.alloc(rs.dev, kStepHdr + row_b);
-            hip_require(hipMemset(rs.step_dev.ptr, 0, kStepHdr + row_b), "zero step args");
+            hip_require(rdna4::runtime::clear_device(rs.step_dev.ptr, kStepHdr + row_b), "zero step args");
             rs.argmax_scratch.alloc(rs.dev, sizeof(ArgmaxScratch));
             rs.dec_out.alloc(rs.dev, R * sizeof(rdna4::runtime::SingleTransferDecodeOut));
 
@@ -688,6 +690,7 @@ public:
 
     void reset() override {
         window_policy_ = {};
+        images_.clear();
         ledger_.begin_reset();
         if (prof_ && !prof_->empty()) {
             print_profile("reset");
@@ -708,6 +711,12 @@ public:
     }
 
     std::span<const int32_t> committed_tokens() const override { return ledger_.committed(); }
+    bool accepts_images() const override { return true; }
+    std::span<const rdna4::ImageInput> images() const override { return images_; }
+    void set_images(std::span<const rdna4::ImageInput> images) override {
+        rdna4::runtime::check_images(images, context_);
+        images_.assign(images.begin(), images.end());
+    }
     std::size_t rewind_prefix(std::size_t max_keep) override {
         const auto & cfg = model_->cfg;
         const std::size_t swa_win = cfg.n_swa_layers() > 0 ? static_cast<std::size_t>(cfg.swa_window) : 0;
@@ -727,6 +736,7 @@ public:
         require(!ids.empty(), "empty prefill");
         require(pos_ + ids.size() <= context_, "prefill exceeds context");
         require(last_logits.size() == static_cast<size_t>(model_->cfg.n_vocab), "invalid logits span");
+        rdna4::runtime::check_part(images_, pos_, ids.size());
         ledger_.begin_write(ids.size());
         const size_t n = ids.size();
         // DFlash-2: only the prompt rows a draft anchored at the prompt's end (or later) can read need context taps.
@@ -1383,6 +1393,13 @@ private:
                 static_cast<const float *>(rw.layers[0].attn_norm),
                 static_cast<float *>(rs.x_buf.ptr), nullptr,
                 static_cast<uint16_t *>(rs.x_f16_buf.ptr), M, dim, cfg.rms_eps);
+            rdna4::runtime::for_image_cells(images_, pos_, M, dim, [&](size_t first, const float * rows, size_t count) {
+                float * to = static_cast<float *>(rs.x_buf.ptr) + first * dim;
+                hip_require(hipMemcpyAsync(to, rows, count * dim * sizeof(float), hipMemcpyHostToDevice, s), "copy image rows");
+                launch_embd_rms_norm_q4k(s, nullptr, nullptr, static_cast<const float *>(rw.layers[0].attn_norm), to, nullptr,
+                                         static_cast<uint16_t *>(rs.x_f16_buf.ptr) + first * dim, static_cast<int32_t>(count),
+                                         dim, cfg.rms_eps);
+            });
             mark(prof::kEmbed);
 
             // AllReduce of proj [M, dim] + post-norm / residual / next pre-norm. Small chunks (M * dim within the
@@ -2137,6 +2154,7 @@ private:
     uint32_t max_batch_ = 512;
     uint32_t pos_ = 0;
     rdna4::PrefixLedger ledger_;
+    std::vector<rdna4::ImageInput> images_;
     bool fused_ffn_ = true;
     bool use_graph_ = true;
     bool graph_env_ = true;

@@ -55,7 +55,10 @@ void EngineImpl::place_experts(bool wait) {
     apply_taken();
     patches_end_ = 0;
     if (split_) finish_backups(), finish_saves();
-    if (wait) ok(hipStreamSynchronize(copies_), "expert upload");
+    if (wait) {
+        move_many(kMoves);
+        ok(hipStreamSynchronize(copies_), "expert upload");
+    }
     if (!loading_.empty() && (wait || hipEventQuery(copied_) == hipSuccess)) {
         for (const auto& p : loading_) {
             cache_->put(p.key, p.slot);
@@ -63,6 +66,7 @@ void EngineImpl::place_experts(bool wait) {
         }
         loading_.clear();
     }
+    if (!wait) move_some();
     send_patches();
     if (!wait) offer_spares();
 }
@@ -109,13 +113,9 @@ void EngineImpl::ngram_rows(std::span<const std::int32_t> tokens, float* out) {
 }
 
 // Adds a finished block output to x, then leaves the next block's input in h_ and hq_ and its spread in low_.
-void EngineImpl::mix(const Mixer& m, float* x, const float* b, const float* low, int M) {
-    launch_mix_in(stream_, x, b, low, c_.low_rank, m.gamma, n_, nq_, M, c_.E, c_.eps);
-    mark("mix in");
-    launch_gemv8(stream_, {m.down, low_}, {}, {}, nq_, M, kStreams * c_.E);
-    mark("mix down");
-    launch_mix_out(stream_, low_, c_.low_rank, m.up, n_, h_, hq_, M, c_.E);
-    mark("mix out");
+void EngineImpl::mix(const Mixer& m, float* x, const float* b, const float* low, int M, const Router* router) {
+    launch_mix(stream_, {m.gamma, m.down, m.up}, x, b, low, low_, n_, nq_, h_, hq_, meeting_, M, c_.E, c_.eps, router);
+    mark(router ? "mix, router" : "mix");
 }
 void EngineImpl::raw_product(std::span<const Raw> parts, const Act* x, float* y, int M, int K) {
     int stride = 0;
@@ -166,13 +166,16 @@ void EngineImpl::attention_out(const Layer& y, const Step* step, int first, int 
                 c_.heads, chunks, 2);
     mark("attn");
 }
-void EngineImpl::experts(const Layer& y, int* ids, int M) {
+// Adds b_ to x, then puts the output of the layer's experts in b_.
+void EngineImpl::experts(const Layer& y, float* x, const float* low, int* ids, int M) {
     const Routes routes{ids, route_weights_, jobs_};
-    launch_router(stream_, y.router, h_, router_, counter_, routes, table_, spares(y.kind), faults(), int(&y - layers_.data()), M, c_.E, c_.experts, c_.top);
-    mark("router");
+    const int layer = int(&y - layers_.data());
+    const auto letter = letter_to_peer(layer, M);
+    const Router router{y.router, router_, routes, table_, spares(y.kind), faults(), meeting_, letter, layer, c_.experts, c_.top};
+    mix(y.moe, x, b_, low, M, &router);
     launch_experts_up(stream_, y.experts, routes, hq_, act_, M, c_.E);
     mark("experts up");
-    launch_experts_down(stream_, y.experts, routes, act_, b_, M, c_.E);
+    launch_experts_down(stream_, y.experts, routes, act_, b_, M, c_.E, letter, &meeting_->away);
     mark("experts down");
 }
 void EngineImpl::head(Pick* out, int* next, int M) {
@@ -191,9 +194,13 @@ void EngineImpl::enqueue(int M, const Cut* cut) {
     const float* b = nullptr;
     for (int l = 0; l < c_.layers; ++l) {
         const auto& y = layers_[std::size_t(l)];
+        // Launches stay on the CPU until somebody submits them. The GPU would be idle meanwhile, so the first ones go early:
+        // the start of the first layer, then two layers.
+        if (l == 2) done_.submit(stream_);
         if (l == c_.ngram_layer) {
             launch_mix_in(s, x_, b, low_, c_.low_rank, y.block.gamma, n_, nq_, M, E, c_.eps);
             b = nullptr;
+            ngram_rows(std::span(history_).last(std::size_t(M)), ngram_host_.host<float>());
             g4::launch_quantize_q8_1(s, ngram_host_.device<float>(), hq_, M, E);
             float *key = wide_, *value = b_, *gated = n_;
             launch_gemv8(s, {ngram_key_, key}, {ngram_value_, value}, {}, hq_, M, E);
@@ -219,9 +226,10 @@ void EngineImpl::enqueue(int M, const Cut* cut) {
         launch_gemv8(s, {y.out, b_}, {}, {}, mid_, M, linear ? c_.inner : c_.heads * kHeadDim);
         mark("block out");
         tap("block_out", l, b_, total);
-        mix(y.moe, x_, b_, low_, M);
+        if (l == 0) done_.submit(stream_);
+        if (std::exchange(place_later_, false)) place_experts();
+        experts(y, x_, low_, ids_ + std::size_t(l) * M * c_.top, M);
         tap("moe_in", l, h_, total);
-        experts(y, ids_ + std::size_t(l) * M * c_.top, M);
         tap("moe_out", l, b_, total);
         b = b_;
     }
@@ -272,8 +280,7 @@ void EngineImpl::enqueue_prediction(const Step* step, float* x, int pass, bool l
     const auto* low = low_ + (pass ? 0 : std::size_t(fresh_ - 1) * (c_.low_rank + kStreams));
     launch_gemv8(s, {y.out, b_}, {}, {}, mid_, 1, c_.heads * kHeadDim);
     mark("block out");
-    mix(y.moe, x, b_, low, 1);
-    experts(y, draft_.ids + std::size_t(pass) * c_.top, 1);
+    experts(y, x, low, draft_.ids + std::size_t(pass) * c_.top, 1);
     mix(draft_.last, x, b_, low_, 1);
     head(io_.device<Io>()->drafted + pass, last ? nullptr : draft_.steps[2 + pass].tokens, 1);
     (void)step;
@@ -331,8 +338,10 @@ void EngineImpl::count_routes(const int* ids, int first_layer, int layers, int r
             const Key k{first_layer + l, ids[std::size_t(l) * rows * c_.top + i]};
             if (k.expert < 0 || k.expert >= c_.experts) throw std::runtime_error("the router returned an unknown expert");
             cache_->use(k, stats_.steps);
+            count_uses(k, 1);
             ++stats_.routes;
             if (cache_->slot(k) >= 0) ++stats_.hits;
+            else if (cache_->slot(k) == ExpertCache::kElsewhere) ++stats_.away;
         }
 }
 
@@ -344,17 +353,19 @@ void EngineImpl::run(std::span<const std::int32_t> tokens, bool certain, std::sp
         if (t < 0 || t >= c_.vocab) throw std::invalid_argument("token out of range");
     ok(hipSetDevice(opt_.device), "device");
     ++stats_.steps;
-    place_experts();
+    // Sorting the experts takes the CPU 0.1 ms, so the GPU gets the start of the first layer before.
+    const bool pairs = drafts() && !(paired_ && paired_next_ == tokens[0]);
+    place_later_ = !split_ && !pairs;
+    if (!place_later_) place_experts();
     stages_.clear();
     mark("");
-    if (drafts() && !(paired_ && paired_next_ == tokens[0])) {
+    if (pairs) {
         pair_rows(tokens[0]);
         enqueue_pairs(false);
     }
     if (tapped_ + M > kWaiting) flush_taps();
     history_.resize(std::size_t(pos_));
     history_.insert(history_.end(), tokens.begin(), tokens.end());
-    if (c_.ngram_layer >= 0) ngram_rows(tokens, ngram_host_.host<float>());
     auto& io = *io_.host<Io>();
     io.step.pos = pos_;
     io.step.replay = pos_ - committed_;
@@ -365,11 +376,14 @@ void EngineImpl::run(std::span<const std::int32_t> tokens, bool certain, std::sp
     for (int i = -3; i < M; ++i) rope_at(pos_ + i, io.step.rope[3 + i]);
     rdna4::runtime::copy_pinned(step_, &io_.device<Io>()->step, align_up(sizeof(Step), 16), hipMemcpyHostToDevice, stream_);
     serve_step(true);
+    start_peer(M);
     enqueue(M, cut);
     done_.arm(stream_);
     if (split_) back_up(), save_copies();
+    if (peer_ && stats_.steps % 32 == 0) plan_peer(64); // Meanwhile.
     ok(done_.wait(stream_), "decode");
     serve_step(false);
+    check_peer();
     if (opt_.times) report_marks();
     // An open step leaves the state behind its replayed tokens.
     committed_ = certain ? pos_ + M : pos_;
@@ -384,6 +398,7 @@ void EngineImpl::run(std::span<const std::int32_t> tokens, bool certain, std::sp
     const auto* ids = route_host_.host<int>();
     if (opt_.routes) opt_.routes({ids, std::size_t(c_.layers) * M * c_.top});
     count_routes(ids, 0, c_.layers, M);
+    age_uses(M);
     for (int m = 0; m < M; ++m) {
         if (io.best[m].broken) throw std::runtime_error("the model produced logits that are not finite");
         if (!best.empty()) best[std::size_t(m)] = io.best[m].token;
@@ -409,9 +424,11 @@ bool EngineImpl::listed(rdna4::CompactLogits& out) {
     if (found.count > unsigned(Candidates::kMost)) return false;
     listed_.resize(found.count);
     for (std::size_t i = 0; i < listed_.size(); ++i) listed_[i] = {found.entries[i].token, found.entries[i].logit};
-    std::sort(listed_.begin(), listed_.end(), [](auto& a, auto& b) { return a.id < b.id; });
-    // The tail is a sum of a quarter million floats, good to far better than this.
-    out = {listed_, std::size_t(c_.vocab), std::nextafterf(found.cut, -INFINITY), std::max(0.0, double(found.tail) * 0.999 - 1e-10), double(found.tail) * 1.001 + 1e-10};
+    // The tail is a sum of a quarter million floats: 64 groups of 256 threads add 16 each, so few roundings meet in one path.
+    // Those and the rounded exponents stay below 1e-5 of it.
+    constexpr double kLoose = 2e-5;
+    out = {listed_, std::size_t(c_.vocab), std::nextafterf(found.cut, -INFINITY), std::max(0.0, double(found.tail) * (1 - kLoose) - 1e-10),
+           double(found.tail) * (1 + kLoose) + 1e-10};
     return true;
 }
 std::span<const float> EngineImpl::logits(int row) {

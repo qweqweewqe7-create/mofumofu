@@ -7,6 +7,7 @@
 #include "../gemma4/kernels_ref.hpp"
 
 #include <hip/hip_runtime.h>
+#include <rdna4/runtime/device_clear.hpp>
 #include <rdna4/runtime/image_batch.hpp>
 #include <rdna4/runtime/stream_done.hpp>
 
@@ -302,6 +303,7 @@ private:
     float *rlog_ = nullptr, *wts_ = nullptr, *h_ = nullptr, *e_ = nullptr, *logits_ = nullptr, *fd_ = nullptr;
     int *ids_ = nullptr, *perm_ = nullptr, *tiles_ = nullptr, *n_tiles_ = nullptr;
     unsigned* counter_ = nullptr;
+    void* moe_parts_ = nullptr;
     DecodeGroups* groups_ = nullptr;
     void* argmax_scratch_ = nullptr;
     DeviceCompact* d_compact_ = nullptr;
@@ -588,8 +590,10 @@ void EngineImpl::load() {
     fd_ = alloc<float>(s.fd);
     argmax_scratch_ = alloc<void>(s.argmax);
     counter_ = alloc<unsigned>(256);
-    HIP_OK(hipMemset(argmax_scratch_, 0, s.argmax));
-    HIP_OK(hipMemset(counter_, 0, 256));
+    moe_parts_ = alloc<void>(gpu::moe_step_bytes());
+    HIP_OK(rdna4::runtime::clear_device(moe_parts_, gpu::moe_step_bytes()));
+    HIP_OK(rdna4::runtime::clear_device(argmax_scratch_, s.argmax));
+    HIP_OK(rdna4::runtime::clear_device(counter_, 256));
     // CPU-expert sums land in rin_: the router consumed it earlier in the same layer and the next write is the next
     // layer's moe_prep, after launch_combine read it (stream order). Saves an unbudgeted [batch, n_embd] FP32 buffer.
     d_extra_ = rin_;
@@ -841,6 +845,18 @@ void EngineImpl::enqueue_layers(int M, bool capture, bool step_args, bool verify
         linear(st, L.wo, q8a_, proj_, M, E, Q);
         // FP32 pre2 rows are written only where CPU experts read them.
         const bool cpu_layer = hybrid_ && cpu_.has_cold(il);
+        const bool last = il + 1 == c.n_layer;
+        const bool save_hidden = verify || M == 1;
+        const float* next = last ? output_norm_ : layers_[std::size_t(il) + 1].attn_norm;
+        block_q8_1* q8_out = last ? nullptr : q8a_;
+        float* f32_out = last ? (save_hidden ? d_h_nextn_ : proj_) : nullptr;
+        if (decode && !cpu_layer && !overlap) {
+            gpu::launch_moe_step(st, {x_, proj_, L.post_attn, L.ffn_norm, L.pre2, L.router_scale, L.router, L.down_scale,
+                                      L.gate, L.up, L.down, L.exp_gate_up, L.exp_down, L.table, L.gate_up_stride, L.down_stride,
+                                      L.post1, L.post2, L.post, L.out_scale, next, q8f_, q8p_, q8m_, dact_, rin_, rlog_, wts_,
+                                      mlp_, moe_, ids_, q8_out, f32_out}, moe_parts_, M, c.ff, c.eps);
+            continue;
+        }
         gpu::launch_moe_prep(st, x_, proj_, L.post_attn, L.ffn_norm, L.pre2, L.router_scale, q8f_, q8p_, rin_,
                              cpu_layer ? pre2_ : nullptr, M, E, c.eps);
         if (overlap) {
@@ -903,11 +919,8 @@ void EngineImpl::enqueue_layers(int M, bool capture, bool step_args, bool verify
             }
         }
         if (overlap) HIP_OK(hipStreamWaitEvent(st, ff_done_, 0));
-        const bool last = il + 1 == c.n_layer;
-        const bool save_hidden = verify || M == 1;
         gpu::launch_combine(st, x_, mlp_, rows, rows_per_token, ids_, L.table, extra, L.post1, L.post2, L.post,
-                            L.out_scale, last ? output_norm_ : layers_[std::size_t(il) + 1].attn_norm,
-                            last ? nullptr : q8a_, last ? (save_hidden ? d_h_nextn_ : proj_) : nullptr, M, E, c.eps);
+                            L.out_scale, next, q8_out, f32_out, M, E, c.eps);
     }
     if (want_logits_ && l1 == c.n_layer) {
         const int rows = verify ? M : 1;

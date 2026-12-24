@@ -1,7 +1,9 @@
 #include <rdna4/vision.hpp>
+#include "image_system.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <numbers>
 #include <stdexcept>
 #include <thread>
 
@@ -90,42 +92,58 @@ Pixels oriented(Pixels in, int orientation) {
     return out;
 }
 
+// RGBA on a white page.
+Pixels flattened(std::uint32_t width, std::uint32_t height, const std::uint8_t* rgba) {
+    Pixels out{width, height, {}};
+    const auto count = std::size_t(width) * height;
+    out.rgb.resize(count * 3);
+    for (std::size_t i = 0; i < count; ++i) {
+        const auto* px = rgba + i * 4;
+        for (int c = 0; c < 3; ++c) out.rgb[i * 3 + c] = std::uint8_t((px[c] * px[3] + 255 * (255 - px[3]) + 127) / 255);
+    }
+    return out;
+}
+
 Pixels decode(std::span<const std::byte> file) {
     const auto* bytes = reinterpret_cast<const stbi_uc*>(file.data());
     if (file.empty() || file.size() > INT32_MAX) throw std::invalid_argument("the image is empty or too large");
     int width = 0, height = 0, channels = 0;
-    if (!stbi_info_from_memory(bytes, int(file.size()), &width, &height, &channels))
-        throw std::invalid_argument("unsupported image data; send a JPEG, PNG, BMP or GIF");
-    if (std::uint64_t(width) * std::uint64_t(height) > max_pixels)
-        throw std::invalid_argument("the image has more than 64 megapixels");
+    const auto too_large = [] { return std::invalid_argument("the image has more than 64 megapixels"); };
+    if (!stbi_info_from_memory(bytes, int(file.size()), &width, &height, &channels)) {
+#ifdef _WIN32
+        if (const auto image = decode_with_system(file, max_pixels); image && image->width && image->height) {
+            if (image->rgba.empty()) throw too_large();
+            return flattened(image->width, image->height, image->rgba.data());
+        }
+#endif
+        throw std::invalid_argument("unsupported image data; send a JPEG, PNG, WebP, BMP or GIF");
+    }
+    if (std::uint64_t(width) * std::uint64_t(height) > max_pixels) throw too_large();
     const bool alpha = channels == 2 || channels == 4;
     std::unique_ptr<stbi_uc, decltype(&stbi_image_free)> data(
         stbi_load_from_memory(bytes, int(file.size()), &width, &height, &channels, alpha ? 4 : 3), stbi_image_free);
     if (!data) throw std::invalid_argument("the image data is damaged");
     Pixels out{std::uint32_t(width), std::uint32_t(height), {}};
-    const auto count = std::size_t(width) * std::size_t(height);
-    if (!alpha) {
-        out.rgb.assign(data.get(), data.get() + count * 3);
-    } else {
-        out.rgb.resize(count * 3);
-        for (std::size_t i = 0; i < count; ++i) {
-            const auto* px = data.get() + i * 4;
-            for (int c = 0; c < 3; ++c)
-                out.rgb[i * 3 + c] = std::uint8_t((px[c] * px[3] + 255 * (255 - px[3]) + 127) / 255);
-        }
-    }
+    if (alpha) out = flattened(out.width, out.height, data.get());
+    else out.rgb.assign(data.get(), data.get() + std::size_t(width) * std::size_t(height) * 3);
     return oriented(std::move(out), exif_orientation({bytes, file.size()}));
 }
 
-// Separable antialiased bicubic (a = -0.5) in 22-bit fixed point: the arithmetic of Pillow's Image.resize, which the
-// models' own processors use.
+// The filters of the models' own processors, separable and in 22-bit fixed point. Bicubic (a = -0.5) and Lanczos widen
+// when they shrink an image, as Pillow's Image.resize does. Nearby is OpenCV's cubic (a = -0.75): always four pixels.
+enum class Kernel { Bicubic, Lanczos, Nearby };
 struct Filter {
     unsigned taps{};
     std::vector<std::uint32_t> first, count;
     std::vector<std::int32_t> weight;
 
-    Filter(std::uint32_t in, std::uint32_t out) : first(out), count(out) {
-        const double scale = double(in) / out, stretch = std::max(scale, 1.0), support = 2.0 * stretch;
+    Filter(std::uint32_t in, std::uint32_t out, Kernel kernel) : first(out), count(out) {
+        const double scale = double(in) / out;
+        if (kernel == Kernel::Nearby) {
+            nearby(in, scale);
+            return;
+        }
+        const double stretch = std::max(scale, 1.0), support = (kernel == Kernel::Lanczos ? 3.0 : 2.0) * stretch;
         taps = unsigned(std::ceil(support)) * 2 + 1;
         weight.resize(std::size_t(out) * taps);
         std::vector<double> w(taps);
@@ -134,32 +152,51 @@ struct Filter {
             const int lo = std::max(0, int(center - support + 0.5));
             const int hi = std::min(int(in), int(center + support + 0.5));
             double sum = 0;
-            for (int x = lo; x < hi; ++x) sum += w[x - lo] = cubic((x - center + 0.5) / stretch);
+            for (int x = lo; x < hi; ++x) {
+                const double at = (x - center + 0.5) / stretch;
+                sum += w[x - lo] = kernel == Kernel::Lanczos ? lanczos(at) : cubic(at, -0.5);
+            }
             first[i] = std::uint32_t(lo);
             count[i] = std::uint32_t(hi - lo);
             for (int x = 0; x < hi - lo; ++x) {
-                const double v = sum != 0 ? w[x] / sum : w[x];
-                weight[std::size_t(i) * taps + x] = std::int32_t(v * (1 << 22) + (v < 0 ? -0.5 : 0.5));
+                weight[std::size_t(i) * taps + x] = fixed(sum != 0 ? w[x] / sum : w[x]);
             }
         }
     }
-    static double cubic(double x) {
-        constexpr double a = -0.5;
+    // Pixels outside the image repeat its border.
+    void nearby(std::uint32_t in, double scale) {
+        taps = 4;
+        weight.resize(first.size() * taps);
+        for (std::size_t i = 0; i < first.size(); ++i) {
+            const double center = (i + 0.5) * scale - 0.5;
+            const int base = int(std::floor(center)) - 1, lo = std::clamp(base, 0, int(in) - 1);
+            first[i] = std::uint32_t(lo);
+            count[i] = std::uint32_t(std::min(base + 3, int(in) - 1) - lo + 1);
+            for (int x = base; x < base + 4; ++x)
+                weight[i * taps + std::clamp(x, 0, int(in) - 1) - lo] += fixed(cubic(x - center, -0.75));
+        }
+    }
+    static std::int32_t fixed(double v) { return std::int32_t(v * (1 << 22) + (v < 0 ? -0.5 : 0.5)); }
+    static double cubic(double x, double a) {
         x = std::fabs(x);
         if (x < 1) return ((a + 2) * x - (a + 3)) * x * x + 1;
         if (x < 2) return (((x - 5) * x + 8) * x - 4) * a;
         return 0;
     }
+    static double lanczos(double x) {
+        const auto sinc = [](double v) { return v == 0 ? 1.0 : std::sin(v * std::numbers::pi) / (v * std::numbers::pi); };
+        return x > -3 && x < 3 ? sinc(x) * sinc(x / 3) : 0;
+    }
 };
 std::uint8_t clip8(std::int32_t v) { return std::uint8_t(std::clamp(v >> 22, 0, 255)); }
 
 std::vector<std::uint8_t> resize(const std::uint8_t* in, std::uint32_t w, std::uint32_t h, std::uint32_t out_w,
-                                 std::uint32_t out_h) {
+                                 std::uint32_t out_h, Kernel kernel) {
     std::vector<std::uint8_t> wide(std::size_t(out_w) * h * 3), out(std::size_t(out_w) * out_h * 3);
     if (w == out_w) {
         std::memcpy(wide.data(), in, wide.size());
     } else {
-        const Filter f(w, out_w);
+        const Filter f(w, out_w, kernel);
         parallel_rows(h, [&](std::uint32_t y0, std::uint32_t y1) {
             for (auto y = y0; y < y1; ++y)
                 for (std::uint32_t x = 0; x < out_w; ++x) {
@@ -173,7 +210,7 @@ std::vector<std::uint8_t> resize(const std::uint8_t* in, std::uint32_t w, std::u
         });
     }
     if (h == out_h) return wide;
-    const Filter f(h, out_h);
+    const Filter f(h, out_h, kernel);
     const std::size_t stride = std::size_t(out_w) * 3;
     parallel_rows(out_h, [&](std::uint32_t y0, std::uint32_t y1) {
         std::vector<std::int32_t> sum(stride);
@@ -209,6 +246,42 @@ std::pair<std::uint32_t, std::uint32_t> target_size(double w, double h, double s
     }
     return {std::uint32_t(tw), std::uint32_t(th)};
 }
+
+// Muse: the scale that keeps the area below the limit, then of the four ways to round both sides the one closest to the
+// image's proportions, and among equals the largest.
+std::pair<std::uint32_t, std::uint32_t> closest_grid(double w, double h, double side, double max_tokens) {
+    double tw = w / side, th = h / side;
+    const double ratio = tw / th;
+    if (tw * th > max_tokens) {
+        th = std::sqrt(max_tokens / ratio);
+        tw = th * ratio;
+    }
+    double best_w = 0, best_h = 0, best = 0;
+    for (const double y : {std::floor(th), std::ceil(th)})
+        for (const double x : {std::floor(tw), std::ceil(tw)}) {
+            if (x < 1 || y < 1 || x * y > max_tokens) continue;
+            const double miss = std::fabs(y / x - h / w);
+            if (best_w && (miss > best || (miss == best && x * y <= best_w * best_h))) continue;
+            best_w = x;
+            best_h = y;
+            best = miss;
+        }
+    if (!best_w) { // A strip narrower than one token.
+        best_w = std::min(std::max(1.0, std::round(tw)), max_tokens);
+        best_h = std::min(std::max(1.0, std::round(th)), std::floor(max_tokens / best_w));
+    }
+    return {std::uint32_t(best_w), std::uint32_t(best_h)};
+}
+
+// Pixtral: only images with a side beyond `longest` shrink, then both sides round up to whole tokens. A lower token
+// limit shrinks them further. Every line but the last ends in one more token.
+std::pair<std::uint32_t, std::uint32_t> covering_grid(double w, double h, double side, double longest, double max_tokens) {
+    for (double shrink = std::max({1.0, w / longest, h / longest});; shrink *= 1.01) {
+        const auto cover = [&](double v) { return std::max(1.0, std::ceil(std::max(1.0, std::floor(v / shrink)) / side)); };
+        const double tw = cover(w), th = cover(h);
+        if (tw * th + th - 1 <= max_tokens || (tw == 1 && th == 1)) return {std::uint32_t(tw), std::uint32_t(th)};
+    }
+}
 } // namespace
 
 VisionImage prepare_pixels(const VisionConfig& c, std::span<const std::uint8_t> rgb, std::uint32_t width,
@@ -218,10 +291,20 @@ VisionImage prepare_pixels(const VisionConfig& c, std::span<const std::uint8_t> 
     const auto side = c.patch * c.merge;
     const auto limit = std::clamp(max_tokens, c.min_tokens, c.max_tokens);
     VisionImage out;
-    std::tie(out.nx, out.ny) = target_size(width, height, side, c.min_tokens, limit);
+    auto kernel = Kernel::Bicubic;
+    if (c.family == VisionFamily::Muse) {
+        kernel = Kernel::Lanczos;
+        std::tie(out.nx, out.ny) = closest_grid(width, height, side, limit);
+    } else if (c.family == VisionFamily::Pixtral) {
+        kernel = Kernel::Nearby;
+        std::tie(out.nx, out.ny) = covering_grid(width, height, side, c.longest_edge, limit);
+    } else {
+        std::tie(out.nx, out.ny) = target_size(width, height, side, c.min_tokens, limit);
+    }
+    out.breaks = c.row_breaks ? out.ny - 1 : 0;
     out.patches_x = out.nx * c.merge;
     out.patches_y = out.ny * c.merge;
-    out.rgb = resize(rgb.data(), width, height, out.nx * side, out.ny * side);
+    out.rgb = resize(rgb.data(), width, height, out.nx * side, out.ny * side, kernel);
     std::uint64_t key = 0xcbf29ce484222325ull;
     const auto mix = [&key](std::uint64_t v) { key = (key ^ v) * 0x100000001b3ull; key ^= key >> 32; };
     mix(out.nx);

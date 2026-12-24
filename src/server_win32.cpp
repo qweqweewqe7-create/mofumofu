@@ -481,7 +481,8 @@ private:
                     if (!cancel_) send_response(socket, response, job.origin);
                 }
                 telemetry_.finish(turn);
-            } catch (const std::exception&) {
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "[mofu] request failed: %s\n", e.what());
                 if (produced) telemetry_.finish(turn);
                 else telemetry_.fail();
                 if (cancel_) continue;

@@ -369,13 +369,14 @@ function metaHtml(m){
   if(m.note)p.push(`<span class="pill">${esc(m.note)}</span>`);
   return p.join("");
 }
+function thinkHtml(m){return `<details class="think"${m.thinkOpen?" open":""}><summary>${m.streaming&&!m.content?"Thinking…":"Thinking"}</summary><div>${esc(m.think)}</div></details>`}
 function msgHtml(m,i){
   const last=i===msgs.length-1;
   if(m.role==="user")return `<div class="msg user"><div class="bubble">${m.images?`<div class="pics">${m.images.map((u,k)=>`<img src="${esc(u)}" alt="Attached image ${k+1}">`).join("")}</div>`:""}${m.content?`<div class="body">${esc(m.content)}</div>`:""}</div></div>`;
-  const body=m.content?md(m.content):m.streaming?phaseLine():m.error||m.stopped?"":'<p class="sub">(no text)</p>';
+  const body=m.content?md(m.content):m.streaming?(m.think?"":phaseLine()):m.error||m.stopped?"":'<p class="sub">(no text)</p>';
   const acts=m.streaming?"":`<span class="acts">${m.content?`<button class="btn sm ghost" data-act="copy" data-i="${i}">Copy</button>`:""}${last?`<button class="btn sm ghost" data-act="regen" data-i="${i}">${m.error||m.stopped?"Retry":"Regenerate"}</button>`:""}</span>`;
   const err=m.error?`<div class="err" role="alert"><b>${esc(m.error.title)}</b>${esc(m.error.message)}${m.error.hint?`<span class="sub">${esc(m.error.hint)}</span>`:""}</div>`:"";
-  return `<div class="msg assistant"><img class="av" src="${ART.face}" alt="mofu"><div class="bubble"><div class="body${m.streaming?" cursor":""}" id="b${i}">${body}</div>${err}<div class="meta" id="m${i}">${metaHtml(m)}${acts}</div></div></div>`;
+  return `<div class="msg assistant"><img class="av" src="${ART.face}" alt="mofu"><div class="bubble"><div id="t${i}">${m.think?thinkHtml(m):""}</div><div class="body${m.streaming?" cursor":""}" id="b${i}">${body}</div>${err}<div class="meta" id="m${i}">${metaHtml(m)}${acts}</div></div></div>`;
 }
 const STARTERS=[
   ["Explain RDNA 4","Explain what is new in AMD RDNA 4 GPUs in three short bullet points."],
@@ -397,7 +398,8 @@ function render(){
 function nearBottom(){return scroller.scrollHeight-scroller.scrollTop-scroller.clientHeight<120}
 function scrollDown(force){if(force||nearBottom())scroller.scrollTop=scroller.scrollHeight}
 let raf=0;
-function paintLast(){if(raf)return;raf=requestAnimationFrame(()=>{raf=0;const i=msgs.length-1,m=msgs[i],stick=nearBottom();const b=$("#b"+i);if(b)b.innerHTML=md(m.content);if(stick)scrollDown(true)})}
+function paintLast(){if(raf)return;raf=requestAnimationFrame(()=>{raf=0;const i=msgs.length-1,m=msgs[i],stick=nearBottom();const b=$("#b"+i);if(b&&(m.content||m.think))b.innerHTML=md(m.content);
+  const t=$("#t"+i);if(t&&m.think&&t.dataset.n!==m.think.length+"|"+!!m.content){t.dataset.n=m.think.length+"|"+!!m.content;const d=t.querySelector("details");if(d)m.thinkOpen=d.open;t.innerHTML=thinkHtml(m);const x=t.querySelector("details>div");x.scrollTop=x.scrollHeight}if(stick)scrollDown(true)})}
 thread.addEventListener("click",e=>{
   const s=e.target.closest("[data-start]");
   if(s){if(!generating){input.value=STARTERS[+s.dataset.start][1];autosize();send()}return}
@@ -449,8 +451,9 @@ async function run(a){
         let j;try{j=JSON.parse(d)}catch{continue}
         if(j.error){a.error=failure(0,j.error.message||"generation failed");continue}
         const c=j.choices&&j.choices[0];
-        if(c&&c.delta&&typeof c.delta.content==="string"&&c.delta.content){
-          if(!first){first=performance.now();setPhase("gen")}pieces++;a.content+=c.delta.content;paintLast();
+        const say=c&&c.delta&&c.delta.content||"",thought=c&&c.delta&&c.delta.reasoning_content||"";
+        if(say||thought){
+          if(!first){first=performance.now();setPhase("gen")}pieces++;a.content+=say;if(thought)a.think=(a.think||"")+thought;paintLast();
           const el=(performance.now()-first)/1000;$("#live").textContent=pieces+" tok"+(el>.25?" · "+(pieces/el).toFixed(1)+" tok/s":"");
         }
         if(c&&c.finish_reason)a.finish=c.finish_reason;

@@ -51,9 +51,15 @@ template <Activation A> __device__ __forceinline__ float activate(float x) {
 }
 
 struct PatchAt { int x, y; };
-__device__ __forceinline__ PatchAt patch_at(int n, int nx, int merge) {
-    const int token = n / (merge * merge), in = n % (merge * merge);
-    return {token % nx * merge + in % merge, token / nx * merge + in / merge};
+__device__ __forceinline__ PatchAt patch_at(int n, const Patches& p) {
+    int token = n / (p.merge * p.merge);
+    const int in = n % (p.merge * p.merge);
+    const int wy = token / (p.window * p.nx), height = min(p.window, p.ny - wy * p.window);
+    token -= wy * p.window * p.nx;
+    const int wx = token / (p.window * height), width = min(p.window, p.nx - wx * p.window);
+    token -= wx * p.window * height;
+    return {(wx * p.window + token % width) * p.merge + in % p.merge,
+            (wy * p.window + token / width) * p.merge + in / p.merge};
 }
 __device__ __forceinline__ float patch_sum(const std::uint8_t* __restrict__ rgb, const float* __restrict__ weight,
                                            const Patches& p, PatchAt at, int e, float sum) {
@@ -72,15 +78,27 @@ __device__ __forceinline__ float patch_sum(const std::uint8_t* __restrict__ rgb,
 
 __global__ void k_patch_embed(const std::uint8_t* __restrict__ rgb, const float* __restrict__ weight,
                               const float* __restrict__ bias, const float* __restrict__ positions,
-                              float* __restrict__ x, Patches p) {
+                              float* __restrict__ x, Patches p, PositionGrid kind) {
     const size_t index = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     const int n = (int)(index / p.width), e = (int)(index % p.width);
     if (n >= p.nx * p.ny * p.merge * p.merge) return;
-    const auto at = patch_at(n, p.nx, p.merge);
+    const auto at = patch_at(n, p);
     const int gx = p.nx * p.merge, gy = p.ny * p.merge;
-    float sum = patch_sum(rgb, weight, p, at, e, bias[e]);
+    float sum = patch_sum(rgb, weight, p, at, e, bias ? bias[e] : 0);
+    if (kind == PositionGrid::None) {
+        x[index] = sum;
+        return;
+    }
     const int last = p.position_side - 1;
-    const float fy = gy > 1 ? (float)at.y * last / (gy - 1) : 0, fx = gx > 1 ? (float)at.x * last / (gx - 1) : 0;
+    float fy, fx;
+    if (kind == PositionGrid::Corners) {
+        fy = gy > 1 ? (float)at.y * last / (gy - 1) : 0;
+        fx = gx > 1 ? (float)at.x * last / (gx - 1) : 0;
+    } else {
+        const int raster = at.y * gx + at.x;
+        fy = fminf(fmaxf((raster / gy + 0.5f) * p.position_side / gx - 0.5f, 0), last);
+        fx = fminf(fmaxf((raster % gy + 0.5f) * p.position_side / gy - 0.5f, 0), last);
+    }
     const int y0 = min((int)fy, last), x0 = min((int)fx, last), y1 = min(y0 + 1, last), x1 = min(x0 + 1, last);
     const float wy = fy - y0, wx = fx - x0;
     const auto grid = [&](int gy_, int gx_) { return positions[((size_t)gy_ * p.position_side + gx_) * p.width + e]; };
@@ -94,7 +112,7 @@ __global__ void k_patch_embed_axes(const std::uint8_t* __restrict__ rgb, const f
     const size_t index = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     const int n = (int)(index / p.width), e = (int)(index % p.width);
     if (n >= p.nx * p.ny * p.merge * p.merge) return;
-    const auto at = patch_at(n, p.nx, p.merge);
+    const auto at = patch_at(n, p);
     x[index] = patch_sum(rgb, weight, p, at, e, 0) + columns[(size_t)at.x * p.width + e] + lines[(size_t)at.y * p.width + e];
 }
 
@@ -115,9 +133,10 @@ __device__ __forceinline__ float wave_sum(float v) {
     return v + swap_halves(v);
 }
 
-// One wave per row.
-__global__ void k_layer_norm(const float* __restrict__ x, const float* __restrict__ weight,
-                             const float* __restrict__ bias, _Float16* __restrict__ h, int rows, int width, float eps) {
+// One wave per row. Without a bias the mean stays, too.
+template <class Out>
+__global__ void k_layer_norm(const float* x, const float* __restrict__ weight, const float* __restrict__ bias, Out* h,
+                             int rows, int width, float eps) {
     const int row = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
     if (row >= rows) return;
     const float* in = x + (size_t)row * width;
@@ -126,7 +145,7 @@ __global__ void k_layer_norm(const float* __restrict__ x, const float* __restric
         const auto v = load<float4>(in + i);
         sum += v.x + v.y + v.z + v.w;
     }
-    const float mean = wave_sum(sum) / width;
+    const float mean = bias ? wave_sum(sum) / width : 0;
     float square = 0;
     for (int i = lane * 4; i < width; i += 128) {
         const auto v = load<float4>(in + i);
@@ -134,11 +153,12 @@ __global__ void k_layer_norm(const float* __restrict__ x, const float* __restric
         square += a * a + b * b + c * c + d * d;
     }
     const float scale = 1.0f / sqrtf(wave_sum(square) / width + eps);
-    _Float16* out = h + (size_t)row * width;
+    Out* out = h + (size_t)row * width;
     for (int i = lane * 4; i < width; i += 128) {
-        const auto v = load<float4>(in + i), w = load<float4>(weight + i), b = load<float4>(bias + i);
-        const _Float16 y[4] = {(_Float16)((v.x - mean) * scale * w.x + b.x), (_Float16)((v.y - mean) * scale * w.y + b.y),
-                               (_Float16)((v.z - mean) * scale * w.z + b.z), (_Float16)((v.w - mean) * scale * w.w + b.w)};
+        const auto v = load<float4>(in + i), w = load<float4>(weight + i);
+        const auto b = bias ? load<float4>(bias + i) : make_float4(0, 0, 0, 0);
+        const Out y[4] = {(Out)((v.x - mean) * scale * w.x + b.x), (Out)((v.y - mean) * scale * w.y + b.y),
+                          (Out)((v.z - mean) * scale * w.z + b.z), (Out)((v.w - mean) * scale * w.w + b.w)};
         __builtin_memcpy(out + i, y, sizeof(y));
     }
 }
@@ -267,7 +287,7 @@ __global__ void __launch_bounds__(256) k_gemm(const _Float16* __restrict__ x, in
             __syncthreads();
         }
     }
-    if constexpr (A == Activation::Geglu) {
+    if constexpr (A == Activation::Geglu || A == Activation::Swiglu) {
         static_assert(O == Output::Half && kGateBlock == 16);
         const int n = (n0 + wn) / 2 + half * 8;
         if (n0 + wn >= columns) return;
@@ -277,7 +297,11 @@ __global__ void __launch_bounds__(256) k_gemm(const _Float16* __restrict__ x, in
             if (m >= rows) continue;
             float8 v;
 #pragma unroll
-            for (int l = 0; l < 8; ++l) v[l] = activate<Activation::GeluTanh>(acc[0][mi][l]) * acc[1][mi][l];
+            for (int l = 0; l < 8; ++l) {
+                const float gate = acc[0][mi][l], partner = acc[1][mi][l];
+                v[l] = A == Activation::Geglu ? activate<Activation::GeluTanh>(gate) * partner
+                                              : gate / (1.0f + expf(-gate)) * (partner * (1.0f / kSwigluScale));
+            }
             const half8 out = narrow(v);
             __builtin_memcpy((_Float16*)y + (size_t)m * y_stride + n, &out, sizeof(out));
         }
@@ -309,16 +333,16 @@ __global__ void __launch_bounds__(256) k_gemm(const _Float16* __restrict__ x, in
 }
 
 // One wave per 8 rows and head. Q and K: a lane rotates four pairs of one row. V: a lane gathers one column.
-__global__ void k_split_heads(const _Float16* __restrict__ qkv, const float* __restrict__ rotary,
-                              _Float16* __restrict__ q, _Float16* __restrict__ k, _Float16* __restrict__ v, int nx,
-                              int rows, int capacity, int heads, int head) {
+__global__ void k_split_heads(const _Float16* __restrict__ qkv, const float* __restrict__ lines,
+                              const float* __restrict__ columns, _Float16* __restrict__ q, _Float16* __restrict__ k,
+                              _Float16* __restrict__ v, Patches p, int rows, int capacity, int heads, int head) {
     const int item = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
     const int n0 = item / heads * 8, h = item % heads, n = n0 + (lane & 7);
     if (n0 >= rows) return;
     const int width = heads * head, half = head / 2, quarter = head / 4;
     const int padded = (head + kHeadAlign - 1) / kHeadAlign * kHeadAlign;
     if (n < rows) {
-        const auto at = patch_at(n, nx, 2);
+        const auto at = patch_at(n, p);
         const _Float16* in = qkv + (size_t)n * width * 3 + h * head;
         const size_t to = ((size_t)h * capacity + n) * padded;
         const auto turn = [&](const _Float16* from, _Float16* out, int i, int count) __attribute__((always_inline)) {
@@ -328,7 +352,8 @@ __global__ void k_split_heads(const _Float16* __restrict__ qkv, const float* __r
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
                 const int pair = min(i + j, half - 1);
-                const auto cs = load<float2>(rotary + ((size_t)(pair < quarter ? at.y : at.x) * quarter + pair % quarter) * 2);
+                const auto cs = load<float2>(pair < quarter ? lines + ((size_t)at.y * quarter + pair) * 2
+                                                             : columns + ((size_t)at.x * quarter + pair - quarter) * 2);
                 const float a = lo[j], b = hi[j];
                 lo[j] = (_Float16)(a * cs.x - b * cs.y);
                 hi[j] = (_Float16)(b * cs.x + a * cs.y);
@@ -360,14 +385,14 @@ __global__ void k_split_heads(const _Float16* __restrict__ qkv, const float* __r
 // The same shape of work. Each row and head first needs its three mean squares.
 __global__ void k_split_heads_rms(const _Float16* __restrict__ qkv, const float* __restrict__ q_scale,
                                   const float* __restrict__ k_scale, const float* __restrict__ rotary,
-                                  _Float16* __restrict__ q, _Float16* __restrict__ k, _Float16* __restrict__ v, int nx,
-                                  int merge, int rows, int capacity, int heads, int head, float eps) {
+                                  _Float16* __restrict__ q, _Float16* __restrict__ k, _Float16* __restrict__ v, Patches p,
+                                  int rows, int capacity, int heads, int head, float eps) {
     const int item = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
     const int n0 = item / heads * 8, h = item % heads, n = n0 + (lane & 7);
     if (n0 >= rows) return;
     const int width = heads * head, half = head / 2, quarter = head / 4;
     const int padded = (head + kHeadAlign - 1) / kHeadAlign * kHeadAlign;
-    const auto at = patch_at(n, nx, merge);
+    const auto at = patch_at(n, p);
     const size_t to = ((size_t)h * capacity + n) * padded;
     const _Float16* in = qkv + (size_t)min(n, rows - 1) * width * 3 + h * head;
     // Four lanes share a row: pair i holds elements i and i + quarter of the head's first or second half.
@@ -412,18 +437,20 @@ __global__ void k_split_heads_rms(const _Float16* __restrict__ qkv, const float*
     }
 }
 
-// A block computes 256 query rows of one head, each wave 32 of them, against all keys, 64 at a time from LDS. The
+// A block computes 256 query rows of one head (128 of a wide one, for want of registers), each of its 8 waves the same
+// number of them, against all keys, 64 at a time from LDS. The
 // softmax runs online: every query keeps the largest score seen (raised in steps of at least kRaise) and its sum.
+template <int DT> inline constexpr int kQueryTiles = DT > 6 ? 1 : 2;
 template <int DT>
 __global__ void __launch_bounds__(256) k_attention(const _Float16* __restrict__ q, const _Float16* __restrict__ k,
                                                    const _Float16* __restrict__ v, _Float16* __restrict__ out, int rows,
                                                    int capacity, int heads, int head, float divisor) {
-    constexpr int kPadded = DT * 16, kTile = 64, kQT = 2, kVectors = kTile * kPadded / 8, kFetch = kVectors * 2 / 256;
+    constexpr int kPadded = DT * 16, kTile = 64, kQT = kQueryTiles<DT>, kVectors = kTile * kPadded / 8, kFetch = kVectors * 2 / 256;
     constexpr float kRaise = 4.0f, kLog2e = 1.44269504088896340736f;
     static_assert(kVectors * 2 % 256 == 0);
     __shared__ uint4 k_sh[2][kTile][DT * 2], v_sh[2][kPadded][kTile / 8];
     const int tid = threadIdx.x, wave = tid >> 5, lane = tid & 31, i16 = lane & 15, half = lane >> 4;
-    const int h = blockIdx.y, m0 = blockIdx.x * kQueryBlock + wave * 16 * kQT + i16;
+    const int h = blockIdx.y, m0 = (blockIdx.x * 8 + wave) * 16 * kQT + i16;
     const _Float16* kh = k + (size_t)h * capacity * kPadded;
     const _Float16* vh = v + (size_t)h * capacity * kPadded;
     const float scale = kLog2e / divisor;
@@ -545,9 +572,9 @@ void launch_gemm(hipStream_t stream, const _Float16* x, int x_stride, const _Flo
 } // namespace
 
 void patch_embed(hipStream_t stream, const std::uint8_t* rgb, const float* weight, const float* bias,
-                 const float* positions, float* x, const Patches& p) {
+                 const float* positions, float* x, const Patches& p, PositionGrid grid) {
     k_patch_embed<<<blocks((size_t)p.nx * p.ny * p.merge * p.merge * p.width), dim3(256), 0, stream>>>(
-        rgb, weight, bias, positions, x, p);
+        rgb, weight, bias, positions, x, p, grid);
     launched("patch embedding");
 }
 void patch_embed_axes(hipStream_t stream, const std::uint8_t* rgb, const float* weight, const float* columns,
@@ -575,6 +602,10 @@ void layer_norm(hipStream_t stream, const float* x, const float* weight, const f
     k_layer_norm<<<waves(rows), dim3(256), 0, stream>>>(x, weight, bias, h, rows, width, eps);
     launched("layer norm");
 }
+void normalize(hipStream_t stream, float* x, const float* weight, const float* bias, int rows, int width, float eps) {
+    k_layer_norm<<<waves(rows), dim3(256), 0, stream>>>(x, weight, bias, x, rows, width, eps);
+    launched("norm");
+}
 void gemm(hipStream_t stream, const _Float16* x, int x_stride, const _Float16* w, const float* bias, void* y,
           int y_stride, int rows, int columns, int depth, Output output, Activation activation) {
     const auto run = [&]<Output O, Activation A> {
@@ -586,30 +617,44 @@ void gemm(hipStream_t stream, const _Float16* x, int x_stride, const _Float16* w
                        run.template operator()<Output::Half, Activation::GeluTanh>() ||
                        run.template operator()<Output::Half, Activation::GeluErf>() ||
                        run.template operator()<Output::Half, Activation::Geglu>() ||
+                       run.template operator()<Output::Half, Activation::Swiglu>() ||
                        run.template operator()<Output::Add, Activation::None>() ||
                        run.template operator()<Output::Float, Activation::None>();
-    if (!known || depth % kDepthAlign || columns % (activation == Activation::Geglu ? 2 * kGateBlock : 8)) throw std::logic_error("vision encoder: unsupported product");
+    if (!known || depth % kDepthAlign ||
+        columns % (activation == Activation::Geglu || activation == Activation::Swiglu ? 2 * kGateBlock : 8))
+        throw std::logic_error("vision encoder: unsupported product");
     launched("matrix product");
 }
-void split_heads(hipStream_t stream, const _Float16* qkv, const float* rotary, _Float16* q, _Float16* k, _Float16* v,
-                 int nx, int rows, int row_capacity, int heads, int head) {
-    k_split_heads<<<waves((rows + 7) / 8 * heads), dim3(256), 0, stream>>>(qkv, rotary, q, k, v, nx, rows, row_capacity,
-                                                                           heads, head);
+void split_heads(hipStream_t stream, const _Float16* qkv, const float* lines, const float* columns, _Float16* q,
+                 _Float16* k, _Float16* v, const Patches& p, int rows, int row_capacity, int heads, int head) {
+    k_split_heads<<<waves((rows + 7) / 8 * heads), dim3(256), 0, stream>>>(qkv, lines, columns, q, k, v, p, rows,
+                                                                           row_capacity, heads, head);
     launched("head split");
 }
 void split_heads_rms(hipStream_t stream, const _Float16* qkv, const float* q_scale, const float* k_scale,
-                     const float* rotary, _Float16* q, _Float16* k, _Float16* v, int nx, int merge, int rows,
+                     const float* rotary, _Float16* q, _Float16* k, _Float16* v, const Patches& p, int rows,
                      int row_capacity, int heads, int head, float eps) {
     if (head % 8) throw std::logic_error("vision encoder: unsupported head width");
     k_split_heads_rms<<<waves((rows + 7) / 8 * heads), dim3(256), 0, stream>>>(
-        qkv, q_scale, k_scale, rotary, q, k, v, nx, merge, rows, row_capacity, heads, head, eps);
+        qkv, q_scale, k_scale, rotary, q, k, v, p, rows, row_capacity, heads, head, eps);
     launched("head split");
 }
-void attention(hipStream_t stream, const _Float16* q, const _Float16* k, const _Float16* v, _Float16* out, int rows,
-               int row_capacity, int heads, int head, float divisor) {
-    const dim3 grid((rows + kQueryBlock - 1) / kQueryBlock, heads);
-    switch ((head + kHeadAlign - 1) / kHeadAlign) {
-    case 5: k_attention<5><<<grid, dim3(256), 0, stream>>>(q, k, v, out, rows, row_capacity, heads, head, divisor); break;
+void attention(hipStream_t stream, const _Float16* q, const _Float16* k, const _Float16* v, _Float16* out, int first,
+               int rows, int row_capacity, int heads, int head, float divisor) {
+    const int padded = (head + kHeadAlign - 1) / kHeadAlign * kHeadAlign;
+    q += (size_t)first * padded;
+    k += (size_t)first * padded;
+    v += first;
+    out += (size_t)first * heads * head;
+    const auto run = [&]<int DT> {
+        const int block = 128 * kQueryTiles<DT>;
+        k_attention<DT><<<dim3((rows + block - 1) / block, heads), dim3(256), 0, stream>>>(q, k, v, out, rows,
+                                                                                           row_capacity, heads, head, divisor);
+    };
+    switch (padded / kHeadAlign) {
+    case 5: run.template operator()<5>(); break;
+    case 6: run.template operator()<6>(); break;
+    case 8: run.template operator()<8>(); break;
     default: throw std::logic_error("vision encoder: unsupported head width");
     }
     launched("attention");

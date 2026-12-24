@@ -23,8 +23,9 @@ namespace dsv41 {
 // event; the worker reuses that buffer only after the event has completed.
 class ExpertStager {
 public:
-    // Fills dst with the expert's bytes; returns false if the expert cannot be read.
-    using CopyFn = std::function<bool(uint32_t layer, uint32_t exp_id, uint8_t* dst, size_t* nbytes)>;
+    // Returns where the expert's bytes are: dst, after filling it, or memory registered with this device that already holds
+    // them. nullptr if the expert cannot be read.
+    using CopyFn = std::function<const uint8_t*(uint32_t layer, uint32_t exp_id, uint8_t* dst, size_t* nbytes)>;
 
     struct Ready {
         uint32_t layer = 0;

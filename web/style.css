@@ -185,6 +185,7 @@ main{min-width:0;min-height:0;display:flex}
 dl.kv{display:grid;grid-template-columns:max-content 1fr;gap:6px 18px;margin:0 0 14px;font-size:14px}
 dl.kv dt{color:var(--ink3)}dl.kv dd{margin:0;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
 details summary{cursor:pointer;color:var(--ink2);font-size:13.5px}
+.think{margin:5px 0 4px}.think>div{margin-top:6px;padding:8px 12px;max-height:220px;overflow:auto;background:var(--sunk);border-left:3px solid var(--line2);border-radius:6px;color:var(--ink2);font-size:13px;white-space:pre-wrap;overflow-wrap:anywhere}
 details ul{margin:8px 0 0;padding-left:18px;color:var(--ink2);font-size:13px;overflow-wrap:anywhere}
 .chart svg{display:block;width:100%;height:auto}
 .ax{fill:var(--ink3);font:11px var(--sans)}
