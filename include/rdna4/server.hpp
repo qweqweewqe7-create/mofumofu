@@ -24,6 +24,7 @@ struct HttpRequest {
     std::string method, path, authorization, body;
     // Host and Origin headers as received; absent headers stay empty.
     std::optional<std::string> host, origin;
+    bool service_worker = false; // Service-Worker: script, which browsers send when they fetch or update a worker.
 };
 inline constexpr std::string_view json_content_type = "application/json; charset=utf-8";
 inline constexpr std::string_view html_content_type = "text/html; charset=utf-8";
@@ -134,7 +135,7 @@ public:
 
     // Validate and tokenize before committing a response or placing work on the inference queue.
     // GET / and /index.html serve the embedded web UI without a key so the browser can ask for one.
-    // GET /sw.js retires a service worker left by another local web UI that used the same address.
+    // GET for a service worker script, at any path, retires the worker another local web UI left on this address.
     std::variant<HttpResponse, CompletionRequest> prepare(const HttpRequest&) const;
     // The optional turn receives timings and token counts for telemetry.
     HttpResponse complete(Session&, SpeculativeSession*, const CompletionRequest&,

@@ -1124,6 +1124,10 @@ void loopback_tests(const Tokenizer& tokenizer) {
     REQUIRE(page == dashboard_ui_html() && page.find("<html") != page.npos && page.find("mofu") != page.npos);
     REQUIRE(http_body(raw("GET /index.html HTTP/1.1\r\nHost: localhost\r\n\r\n"), 200) == page);
     // A service worker left by another web UI on this address gets a replacement that removes itself.
+    for (const auto* worker_request : {"GET /service-worker.js HTTP/1.1\r\nHost: localhost\r\n\r\n",
+             "GET /app/any.js HTTP/1.1\r\nHost: localhost\r\nService-Worker: script\r\n\r\n"})
+        REQUIRE(http_body(raw(worker_request), 200).find("registration.unregister()") != std::string::npos);
+    REQUIRE(!http_body(raw("GET /app/any.js HTTP/1.1\r\nHost: localhost\r\n\r\n"), 401).empty());
     response = raw("GET /sw.js HTTP/1.1\r\nHost: localhost\r\n\r\n");
     REQUIRE(response.find("Content-Type: text/javascript; charset=utf-8\r\n") != response.npos);
     REQUIRE(response.find("Cache-Control: no-cache\r\n") != response.npos);

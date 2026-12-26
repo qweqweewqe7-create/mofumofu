@@ -496,5 +496,8 @@ async function run(a){
 }
 
 /* ---------- boot ---------- */
+// Another local web UI that ran on this address may have left a service worker, which would show its page again on
+// the next refresh. This page has none of its own. Saved data stays.
+if(navigator.serviceWorker)navigator.serviceWorker.getRegistrations().then(rs=>rs.forEach(r=>r.unregister())).catch(()=>{});
 buildFields();render();show(location.hash.slice(1)||"chat");
 probeAuth().then(()=>{poll().then(()=>{render();renderApi()});loop()});

@@ -194,6 +194,8 @@ ReadResult read_request(SOCKET socket, std::size_t max_body) {
             auto& slot = lower == "host" ? request.host : request.origin;
             if (slot) return api_error(400, "duplicate " + std::string(name) + " header");
             slot = std::string(value);
+        } else if (lower == "service-worker") {
+            request.service_worker = value == "script";
         } else if (lower == "transfer-encoding") {
             return api_error(400, "use Content-Length for request bodies");
         } else if (lower == "expect") {

@@ -607,7 +607,9 @@ std::variant<HttpResponse, CompletionRequest> OpenAiApi::prepare(const HttpReque
     if (request.method == "GET" && (request.path == "/" || request.path == "/index.html"))
         return HttpResponse{200, dashboard_ui_html(), std::string(html_content_type)};
     if (request.method == "GET" && request.path == "/favicon.ico") return HttpResponse{204, {}};
-    if (request.method == "GET" && request.path == "/sw.js")
+    // Our UI has no worker, so every script asked for belongs to another one. llama.cpp used /sw.js, then /service-worker.js.
+    if (request.method == "GET" &&
+        (request.service_worker || request.path == "/sw.js" || request.path == "/service-worker.js"))
         return HttpResponse{200, std::string(retire_service_worker_js), std::string(js_content_type)};
     if (!authorized(request)) return api_error(401, "invalid bearer token");
     if (request.method == "GET" && request.path == "/api/status") {
