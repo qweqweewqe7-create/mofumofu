@@ -34,7 +34,10 @@ __device__ __forceinline__ float sum_each(float (&v)[N]) {
     int bit = 1, n = N;
     for (; n > 1; n /= 2, bit *= 2)
         for (int i = 0; i < n / 2; ++i) {
-            const float keep = lane & bit ? v[2 * i + 1] : v[2 * i], give = lane & bit ? v[2 * i] : v[2 * i + 1];
+            // Values first: a choice between two array elements is a choice of address, which compiles to a compare and
+            // a select for every element of the array.
+            const float even = v[2 * i], odd = v[2 * i + 1];
+            const float keep = lane & bit ? odd : even, give = lane & bit ? even : odd;
             v[i] = keep + __shfl_xor(give, bit, 32);
         }
     for (; bit < 32; bit *= 2) v[0] += __shfl_xor(v[0], bit, 32);

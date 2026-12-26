@@ -1,8 +1,10 @@
 #include "tokenizer_detail.hpp"
 #include "gguf_reader.hpp"
+#include <rdna4/json_grammar.hpp>
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <mutex>
 #include <unordered_set>
 
 namespace rdna4 {
@@ -14,7 +16,14 @@ struct Tokenizer::Data {
     bool add_bos = false, add_eos = false, add_prefix = false;
     std::vector<Id> eog;
     std::array<std::vector<Id>, 256> specials;
+    mutable std::once_flag json_index_once;
+    mutable std::unique_ptr<const JsonTokenIndex> json_index;
 };
+
+const JsonTokenIndex& Tokenizer::json_token_index() const {
+    std::call_once(data_->json_index_once, [&] { data_->json_index = std::make_unique<JsonTokenIndex>(*this); });
+    return *data_->json_index;
+}
 
 namespace {
 constexpr std::string_view replacement = "\xef\xbf\xbd";

@@ -26,7 +26,8 @@ ReplyStyle reply_style(std::string_view gguf_template, std::string_view family);
 // Tool messages follow the assistant message whose calls they answer.
 // Throws std::invalid_argument for a template without a known form for the request.
 std::string format_chat(std::span<const ChatMessage> messages, std::string_view gguf_template,
-                        std::string_view family, bool add_assistant = true, std::span<const json::Value> tools = {});
+                        std::string_view family, bool add_assistant = true, std::span<const json::Value> tools = {},
+                        std::size_t* assistant_begin = nullptr);
 
 // Text that opens a call, put after the prompt when the client demands one. Without a name the model picks it.
 std::string call_opening(ReplyStyle style, std::string_view name);

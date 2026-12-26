@@ -31,6 +31,7 @@ using namespace std::chrono_literals;
 
 namespace {
 enum : Id { unknown, bos, eog, a, b, c, d, han, geul, byte_base };
+enum : Id { think_open = byte_base + 256, think_and_key, json_text, think_and_invalid, fixture_vocab };
 
 template<class T> void put(std::ofstream& out, T value) {
     out.write(reinterpret_cast<const char*>(&value), sizeof(value));
@@ -74,7 +75,7 @@ struct Fixture {
         put_string(out, "tokenizer.ggml.tokens");
         put(out, 9u);
         put(out, 8u);
-        put<std::uint64_t>(out, byte_base + 256);
+        put<std::uint64_t>(out, fixture_vocab);
         for (const auto* piece : {"<unk>", "<s>", "</s>", "A", "B", "C", "D", "한", "글"})
             put_string(out, piece);
         constexpr std::string_view hex = "0123456789ABCDEF";
@@ -82,6 +83,7 @@ struct Fixture {
             const char piece[] = {'<', '0', 'x', hex[i >> 4], hex[i & 15], '>'};
             put_string(out, {piece, sizeof(piece)});
         }
+        for (const auto* piece : {"<think>", "</think>{\"a\":", "\"<think>\"}", "</think>oops"}) put_string(out, piece);
         out.close();
         REQUIRE(out.good());
         return Tokenizer::load(path);
@@ -142,6 +144,7 @@ void dashboard_tests() {
     REQUIRE(html.starts_with("<!doctype html>") && html.find("<html") != html.npos);
     REQUIRE(html.find("</html>") != html.npos && html.find("mofu") != html.npos);
     REQUIRE(html.find("/api/status") != html.npos && html.find("/v1/chat/completions") != html.npos);
+    REQUIRE(html.find("id=\"responseFormat\"") != html.npos && html.find("body.response_format={type:formatEl.value}") != html.npos);
     REQUIRE(html.find("KV hit ") != html.npos && html.find("kvHit(t)") != html.npos);
     std::string lower(html);
     for (auto& c : lower) if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
@@ -288,6 +291,7 @@ struct MockSession final : SpeculativeSession {
     bool full_logits;
     std::size_t cursor = 0;
     unsigned prefill_calls = 0, decode_calls = 0, block_calls = 0, last_bound = 0;
+    Id boosted = -1;
     std::vector<float> rows;
     std::function<void()> before_prefill;
 
@@ -310,7 +314,7 @@ struct MockSession final : SpeculativeSession {
         const auto produced = std::min(bound, 3u);
         SpeculativeBlock block{{}, produced, produced - 1};
         if (full_logits) {
-            constexpr auto vocab = byte_base + 256;
+            constexpr auto vocab = fixture_vocab;
             rows.resize(produced * vocab);
             for (unsigned i = 0; i < produced; ++i) write(std::span(rows).subspan(i * vocab, vocab));
             block.logits = rows;
@@ -324,6 +328,7 @@ private:
     void write(std::span<float> logits) {
         std::ranges::fill(logits, -10.0f);
         logits[static_cast<std::size_t>(script.at(cursor++))] = 10.0f;
+        if (boosted >= 0) logits[boosted] = 20;
     }
 };
 
@@ -590,6 +595,16 @@ void api_tests(const Tokenizer& tokenizer) {
             generation.sampler.seed == std::numeric_limits<std::uint64_t>::max());
     REQUIRE(generation.stop_strings == std::vector<std::string>{"AB", "CD"});
 
+    const auto chat_body = R"({"messages":[{"role":"user","content":"A"}],"max_tokens":1})";
+    const auto chat = std::get<CompletionRequest>(api.prepare({"POST", "/v1/chat/completions", "Bearer key", chat_body}));
+    const auto counted = std::get<HttpResponse>(api.prepare({"POST", "/v1/chat/tokenize", "Bearer key", chat_body}));
+    REQUIRE(counted.status == 200);
+    REQUIRE(num(member(json::parse(counted.body), "prompt_tokens")) == chat.generation.prompt_tokens.size());
+    REQUIRE(std::get<HttpResponse>(api.prepare({"POST", "/v1/chat/tokenize", {}, chat_body})).status == 401);
+    REQUIRE(std::get<HttpResponse>(api.prepare({"POST", "/v1/chat/tokenize", "Bearer nope", chat_body})).status == 401);
+    REQUIRE(std::get<HttpResponse>(api.prepare({"GET", "/v1/chat/tokenize", "Bearer key", {}})).status == 404);
+    REQUIRE(std::get<HttpResponse>(api.prepare({"POST", "/v1/chat/tokenize", "Bearer key", "{}"})).status == 400);
+
     for (const auto* body : {"{", "[]", "{}", R"({"prompt":3})", R"({"prompt":"A","max_tokens":100})",
              R"({"prompt":"A","stream":1})", R"({"prompt":"A","stop":[1]})", R"({"prompt":"A","top_p":0})"}) {
         request.body = body;
@@ -757,8 +772,7 @@ void compatibility_tests(const Tokenizer& tokenizer) {
              R"({"messages":[{"role":"user","content":3}]})",
              R"({"messages":[{"role":"tool","content":"A","tool_call_id":"x"}]})",
              R"({"messages":[{"role":"user","content":"A"}],"n":2})",
-             R"({"messages":[{"role":"user","content":"A"}],"tools":[{"type":"function"}]})",
-             R"({"messages":[{"role":"user","content":"A"}],"response_format":{"type":"json_object"}})"}) {
+             R"({"messages":[{"role":"user","content":"A"}],"tools":[{"type":"function"}]})"}) {
         const auto response = std::get<HttpResponse>(chat(body));
         REQUIRE(response.status == 400);
     }
@@ -769,6 +783,76 @@ void compatibility_tests(const Tokenizer& tokenizer) {
         completion.body = body;
         REQUIRE(std::get<HttpResponse>(api.prepare(completion)).status == 400);
     }
+}
+
+constexpr std::string_view object_format = R"({"type":"json_object"})";
+constexpr std::string_view schema_format = R"({"type":"json_schema","json_schema":{"name":"reply_1","strict":true,
+    "schema":{"type":"object","properties":{"a":{"const":"<think>"}},"required":["a"],"additionalProperties":false}}})";
+constexpr std::string_view chat_path = "/v1/chat/completions";
+
+std::string structured_body(std::string_view format, std::string_view extra = {}) {
+    return R"({"messages":[{"role":"user","content":"A"}],"response_format":)" + std::string(format) +
+           std::string(extra) + "}";
+}
+
+void check_structured_error(std::string_view body, std::string_view param, std::string_view pointer) {
+    const auto result = json::parse(body);
+    const auto& error = member(result, "error");
+    REQUIRE(str(member(error, "type")) == "invalid_request_error");
+    REQUIRE(str(member(error, "param")) == param);
+    REQUIRE(str(member(error, "message")).find(pointer) != std::string::npos);
+}
+
+void structured_api_tests(const Tokenizer& tokenizer) {
+    OpenAiApi api(tokenizer, "fixture", 128, "key");
+    const auto prepare = [&](std::string_view path, std::string body) {
+        return api.prepare({"POST", std::string(path), "Bearer key", std::move(body)});
+    };
+    const auto request = accepted(prepare(chat_path, structured_body(schema_format, R"(,"max_tokens":1)")));
+    const auto text = accepted(prepare(chat_path, structured_body(R"({"type":"text"})", R"(,"max_tokens":1)")));
+    REQUIRE(request.generation.prompt_tokens == text.generation.prompt_tokens);
+    const std::atomic<bool> live{false};
+    MockSession partial({byte_base + '{'});
+    const auto reply = api.complete(partial, nullptr, request, live);
+    const auto choice = first(member(json::parse(reply.body), "choices"));
+    REQUIRE(str(member(choice, "finish_reason")) == "length" && str(member(member(choice, "message"), "content")) == "{");
+    MockSession utf8({byte_base + '{', byte_base + '"', byte_base + 0xf0});
+    const auto incomplete = accepted(prepare(chat_path, structured_body(object_format, R"(,"max_tokens":3)")));
+    const auto broken = first(member(json::parse(api.complete(utf8, nullptr, incomplete, live).body), "choices"));
+    REQUIRE(str(member(broken, "finish_reason")) == "length" && str(member(member(broken, "message"), "content")) == "{\"");
+
+    for (const auto& [format, path] : std::vector<std::pair<std::string_view, std::string_view>>{
+         {"null", "/response_format"}, {R"({"type":null})", "/response_format/type"},
+         {R"({"type":"json_object","json_schema":{}})", "/response_format/json_schema"},
+         {R"({"type":"json_object","streict":true})", "/response_format/streict"},
+         {R"({"type":"json_schema","json_schema":{"name":"a b","schema":{}}})", "/response_format/json_schema/name"},
+         {R"({"type":"json_schema","json_schema":{"name":"a","schema":null}})", "/response_format/json_schema/schema"},
+         {R"({"type":"json_schema","json_schema":{"name":"a","schema":{},"strict":null}})", "/response_format/json_schema/strict"},
+         {R"({"type":"json_schema","json_schema":{"name":"a","schema":{"properties":{"a/~":{"pattern":"x"}}}}})",
+          "/response_format/json_schema/schema/properties/a~1~0/pattern"},
+         {R"({"type":"json_schema","json_schema":{"name":"a","schema":{"oneOf":[{"type":"integer"},{"type":"number"}]}}})",
+          "/response_format/json_schema/schema/oneOf/1"}}) {
+        const auto response = std::get<HttpResponse>(prepare(chat_path, structured_body(format, R"(,"stream":true)")));
+        REQUIRE(response.status == 400);
+        check_structured_error(response.body, "response_format", path);
+    }
+    for (const auto& [extra, param, path] : std::vector<std::array<std::string_view, 3>>{
+         {R"(,"stop":["","x"])", "stop", "/stop/1"},
+         {R"(,"tools":[{"type":"function","function":{"name":"f"}}])", "tools", "/tools"},
+         {R"(,"tool_choice":"required")", "tool_choice", "/tool_choice"}}) {
+        const auto response = std::get<HttpResponse>(prepare(chat_path, structured_body(object_format, extra)));
+        REQUIRE(response.status == 400);
+        check_structured_error(response.body, param, path);
+    }
+    const auto tools_disabled = accepted(prepare(chat_path, structured_body(object_format,
+        R"(,"tools":[{"type":"function","function":{"name":"f"}}],"tool_choice":"none")")));
+    REQUIRE(tools_disabled.tools.empty());
+    for (const auto path : {"/v1/completions", "/v1/chat/tokenize"})
+        for (const auto format : {object_format, schema_format}) {
+            const auto response = std::get<HttpResponse>(prepare(path, structured_body(format)));
+            REQUIRE(response.status == 400);
+            check_structured_error(response.body, "response_format", path);
+        }
 }
 
 #ifdef _WIN32
@@ -839,10 +923,10 @@ std::string_view http_body(std::string_view response, unsigned status) {
 }
 
 void check_stream(std::string_view response, bool chat, std::string_view expected, std::string_view finish,
-                  unsigned completion_tokens, std::size_t prompt_tokens) {
+                  unsigned completion_tokens, std::size_t prompt_tokens, std::string_view expected_reasoning = {}) {
     REQUIRE(response.find("Content-Type: text/event-stream") != response.npos);
     auto frame = http_body(response, 200);
-    std::string collected, id;
+    std::string collected, id, reasoning;
     bool saw_role = false, saw_finish = false;
     while (frame != "data: [DONE]\n\n") {
         REQUIRE(frame.starts_with("data: "));
@@ -871,10 +955,45 @@ void check_stream(std::string_view response, bool chat, std::string_view expecte
             if (delta.get_if<Value::Object>()->contains("role")) {
                 REQUIRE(!saw_role && collected.empty() && str(member(delta, "role")) == "assistant");
                 saw_role = true;
+            } else if (has(delta, "reasoning_content")) {
+                REQUIRE(saw_role && collected.empty());
+                reasoning += str(member(delta, "reasoning_content"));
             } else collected += str(member(delta, "content"));
         } else collected += str(member(choice, "text"));
     }
-    REQUIRE(collected == expected && saw_finish && saw_role == chat);
+    REQUIRE(collected == expected && reasoning == expected_reasoning && saw_finish && saw_role == chat);
+}
+
+void structured_loopback_tests(const Tokenizer& tokenizer) {
+    MockSession target({d});
+    MockSession active({think_open, a, think_and_key, json_text});
+    active.boosted = think_and_invalid;
+    Server server({.port = 0, .api_key = "key"}, target, tokenizer, "fixture", 128, &active);
+    server.start();
+    const auto post = [&](std::string_view path, std::string_view body) {
+        Client client(server.port());
+        client.write(http_request("POST", path, body));
+        return client.read();
+    };
+    const auto expected = R"({"a":"<think>"})";
+    for (const auto format : {object_format, schema_format}) {
+        const auto response = post(chat_path, structured_body(format));
+        const auto result = json::parse(http_body(response, 200));
+        const auto& choice = first(member(result, "choices"));
+        REQUIRE(str(member(choice, "finish_reason")) == "stop");
+        const auto& message = member(choice, "message");
+        REQUIRE(str(member(message, "content")) == expected && str(member(message, "reasoning_content")) == "A");
+        REQUIRE(str(member(json::parse(str(member(message, "content"))), "a")) == "<think>");
+        const auto tokens = static_cast<std::size_t>(num(member(member(result, "usage"), "prompt_tokens")));
+        check_stream(post(chat_path, structured_body(format, R"(,"stream":true)")), true, expected, "stop", 4, tokens, "A");
+    }
+    const auto error = post(chat_path, structured_body(R"({"type":"json_object","bad":0})", R"(,"stream":true)"));
+    REQUIRE(error.find("text/event-stream") == error.npos);
+    check_structured_error(http_body(error, 400), "response_format", "/response_format/bad");
+    for (const auto route : {"/v1/completions", "/v1/chat/tokenize"})
+        check_structured_error(http_body(post(route, structured_body(schema_format)), 400), "response_format", route);
+    server.stop();
+    REQUIRE(active.prefill_calls == 4 && active.decode_calls == 12 && active.block_calls == 0 && target.prefill_calls == 0);
 }
 
 // A server without a key answers its own and loopback pages with an echoed origin and refuses others.
@@ -987,7 +1106,7 @@ void loopback_tests(const Tokenizer& tokenizer) {
     response = http("GET", "/v1/models", {}, "wrong");
     REQUIRE(response.find("WWW-Authenticate: Bearer\r\n") != response.npos);
     REQUIRE(!http_body(response, 401).empty());
-    response = raw("POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4194305\r\n\r\n");
+    response = raw("POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: " + std::to_string(http_max_body + 1) + "\r\n\r\n");
     REQUIRE(!http_body(response, 413).empty());
     response = raw("POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nContent-Length: 0\r\n\r\n");
     REQUIRE(!http_body(response, 400).empty());
@@ -1146,9 +1265,11 @@ int main() try {
     image_api_tests(tokenizer);
     origin_tests(tokenizer);
     compatibility_tests(tokenizer);
+    structured_api_tests(tokenizer);
 #ifdef _WIN32
     keyless_server_tests(tokenizer);
     loopback_tests(tokenizer);
+    structured_loopback_tests(tokenizer);
     status_server_tests(tokenizer);
     queue_tests(tokenizer);
     disconnect_tests(tokenizer);

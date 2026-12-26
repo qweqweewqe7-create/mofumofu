@@ -96,7 +96,8 @@ public:
         auto family=identify(w.model);
         if(placement && (!placement->runnable || placement->family!=family))
             throw std::invalid_argument("placement plan does not match the model");
-        if(w.files.empty() || family!=p.family || !opt.context || opt.context>262144 ||
+        if(opt.context>max_context(w)) throw std::invalid_argument(context_too_long(w,opt.context));
+        if(w.files.empty() || family!=p.family || !opt.context ||
            !opt.batch || opt.batch>4096 || !opt.threads || opt.threads>128 ||
            opt.primary<0 || opt.secondary< -1 || opt.primary==opt.secondary)
             throw std::invalid_argument("invalid model or backend options");
@@ -132,6 +133,7 @@ public:
             qx::BackendOptions qo;
             qo.inference=opt;
             qo.vram_reserve=plan.vram_reserve_bytes;
+            qo.kv_q8=plan.kv_q8;
             qo.inference.secondary=plan.second_gpu;
             qo.second_reserve=plan.second_reserve_bytes;
             qo.expert_ram=plan.host_pinned_bytes;
@@ -187,6 +189,7 @@ public:
                 no.vram_reserve_secondary=np.vram_reserve_secondary;
                 no.expert_cache_primary=np.expert_cache_primary;
                 no.expert_cache_secondary=np.expert_cache_secondary;
+                no.expert_pin=np.expert_pin_bytes;
                 no.max_batch=np.max_batch;
                 opt.primary=no.gpu_primary;
                 opt.secondary=no.gpu_secondary;
@@ -202,6 +205,7 @@ public:
             if (nc->active_secondary()>=0) actual.gpu_ids.push_back(nc->active_secondary());
             actual.expert_cache_primary=no.expert_cache_primary;
             actual.expert_cache_secondary=actual.gpu_ids.size()>1?no.expert_cache_secondary:0;
+            actual.expert_pin_bytes=no.expert_pin;
             resolved.backend=std::move(actual);
             delegated=std::move(nc);
             return;
@@ -238,7 +242,7 @@ public:
             delegated=std::move(gd);
             return;
         }
-        else throw std::invalid_argument("no forward backend for "+std::string(family));
+        else throw std::invalid_argument(unsupported_model(w.model));
         if(!s->vocab) throw std::runtime_error("empty vocabulary");
         state=std::move(s);
     }

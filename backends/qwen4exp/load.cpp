@@ -1,4 +1,5 @@
 #include "impl.hpp"
+#include "../muse_glimmer/kv_q8.hpp"
 
 #include <rdna4/runtime/device_clear.hpp>
 #include <cstring>
@@ -156,11 +157,11 @@ void EngineImpl::load_dense() {
             y.out = matrix(l, "attn_output.weight");
             y.index_q = matrix(l, "indexer.q_proj.weight");
             y.index_k = matrix(l, "indexer.k_proj.weight");
-            const std::size_t cells = opt_.context;
+            const std::size_t cells = opt_.context, kv_values = rdna4::kvq8::cache_bytes(opt_.kv_q8, kKvHeads * cells, kHeadDim) / sizeof(std::uint16_t);
             y.attention = {floats(*t("attn_q_norm.weight")), floats(*t("attn_k_norm.weight")), floats(*t("indexer.q_norm.weight")),
-                           floats(*t("indexer.k_norm.weight")), d_freqs, dense_.of<std::uint16_t>(kKvHeads * cells * kHeadDim),
-                           dense_.of<std::uint16_t>(kKvHeads * cells * kHeadDim), dense_.of<float>(std::size_t(kRing) * kIndexDim),
-                           dense_.of<float>((cells / kPool + 1) * kIndexDim), int(cells)};
+                           floats(*t("indexer.k_norm.weight")), d_freqs, dense_.of<std::uint16_t>(kv_values),
+                           dense_.of<std::uint16_t>(kv_values), dense_.of<float>(std::size_t(kRing) * kIndexDim),
+                           dense_.of<float>((cells / kPool + 1) * kIndexDim), int(cells), opt_.kv_q8};
         }
         if (l == c_.ngram_layer) {
             ngram_key_ = matrix(l, "ple_key.weight");
@@ -237,7 +238,9 @@ void EngineImpl::load_dense() {
     pick_ = dense_.take(std::size_t(M) * kPickScratch);
     ok(rdna4::runtime::clear_device(pick_, std::size_t(M) * kPickScratch), "scratch");
     index_q_ = rows(std::size_t(kIndexHeads) * kIndexDim);
-    pool_score_ = rows(std::size_t(opt_.context) / kPool + 1);
+    pool_score_ = rows(std::size_t(pool_stride(int(opt_.context))));
+    pool_space_ = dense_.take(pool_space(M, int(opt_.context)));
+    ok(rdna4::runtime::clear_device(pool_space_, pool_space(M, int(opt_.context))), "scratch");
     pool_list_ = dense_.of<int>(std::size_t(M) * kListed);
     kv_ = rows(std::size_t(2 * kKvHeads * kHeadDim));
     index_ = rows(std::size_t(kIndexDim));
@@ -257,7 +260,7 @@ void EngineImpl::load_dense() {
     if (opt_.batch % kTileRows) throw std::invalid_argument("the batch size has to be a multiple of 64");
     if (opt_.batch) {
         const auto n = std::size_t(opt_.batch);
-        batch_score_ = dense_.of<float>(std::size_t(kAttend) * (opt_.context / kPool + 1));
+        batch_score_ = dense_.of<float>(std::size_t(kAttend) * std::size_t(pool_stride(int(opt_.context))));
         batch_list_ = dense_.of<int>(std::size_t(kAttend) * kListed);
         batch_host_.reset(new BatchHost{Pinned(align_up(n * sizeof(int), 16)), Pinned(align_up((n + 4) * sizeof(int[3]), 16)),
                                         Pinned(align_up((n / kAttend + 2) * sizeof(Step), 16)), Pinned(align_up(n * c_.top * sizeof(int), 16)),

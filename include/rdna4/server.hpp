@@ -14,7 +14,8 @@
 #include <variant>
 
 namespace rdna4 {
-inline constexpr std::size_t http_max_body = 4 * 1024 * 1024;
+// A prompt of a million tokens has 4 to 6 MB of text, more with JSON escapes.
+inline constexpr std::size_t http_max_body = 16 * 1024 * 1024;
 // With image input: base64 pictures travel inside the request.
 inline constexpr std::size_t http_max_image_body = 64 * 1024 * 1024;
 inline constexpr std::size_t max_prompt_images = 32;

@@ -1,4 +1,5 @@
 #include <rdna4/chat.hpp>
+#include <rdna4/json_grammar.hpp>
 #include <algorithm>
 #include <optional>
 #include <stdexcept>
@@ -196,6 +197,17 @@ std::string call_opening(ReplyStyle style, std::string_view name) {
     case ReplyStyle::Plain: break;
     }
     return {};
+}
+
+ReplyEnvelope json_reply_envelope(ReplyStyle style, std::string_view assistant_header) {
+    if (style == ReplyStyle::Muse) return {};
+    const auto m = markers(style);
+    const auto open = m.think.empty() ? std::string_view("<think>") : m.think;
+    const auto close = m.unthink.empty() ? std::string_view("</think>") : m.unthink;
+    const auto opening = assistant_header.rfind(open);
+    const auto closing = assistant_header.rfind(close);
+    if (closing != assistant_header.npos && (opening == assistant_header.npos || closing > opening)) return {};
+    return {opening == assistant_header.npos ? ReasoningStart::Optional : ReasoningStart::Open, open, close};
 }
 
 std::vector<std::string_view> ReplyParser::visible(ReplyStyle style, bool tools) {

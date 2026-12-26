@@ -101,6 +101,25 @@ constexpr bool peer_uses_q8(PeerPrecision p, int M) noexcept {
 // Byte sizes of the Q8_32 staging buffers for [tokens, dim] activations (40-byte nc::Q8Block32 blocks).
 constexpr size_t q8_32_bytes(size_t tokens, size_t dim) noexcept { return tokens * (dim / 32) * 40; }
 
+// Bytes for pinned copies of experts: what was planned, or what a cap on all pins leaves after the staging buffers. In whole records.
+constexpr size_t pin_budget(size_t planned, size_t cap, size_t staging, size_t record) noexcept {
+    if (cap) planned = std::min(planned, cap > staging ? cap - staging : 0);
+    return record ? planned / record * record : 0;
+}
+
+// Which experts to pin first. where(id): -2 = none of the routed layers', -1 = RAM only, otherwise a GPU. Those in RAM come first,
+// the most used ones in front. Those in VRAM follow, the least used ones in front, as they are the first to leave it.
+template <class Where>
+std::vector<int> pin_order(std::span<const int> ranking, Where&& where) {
+    std::vector<int> order;
+    order.reserve(ranking.size());
+    for (const int id : ranking)
+        if (where(id) == -1) order.push_back(id);
+    for (size_t i = ranking.size(); i-- > 0;)
+        if (where(ranking[i]) >= 0) order.push_back(ranking[i]);
+    return order;
+}
+
 struct PrefillBucket {
     int count;
     int residency;

@@ -357,6 +357,7 @@ private:
     std::uint16_t* q_ = nullptr;
     float *index_q_ = nullptr, *pool_score_ = nullptr;
     int* pool_list_ = nullptr;
+    void* pool_space_ = nullptr;
     void* pick_ = nullptr;
     float *kv_ = nullptr, *index_ = nullptr, *partial_ = nullptr, *logits_ = nullptr;
     float *router_ = nullptr, *route_weights_ = nullptr;

@@ -157,7 +157,7 @@ void EngineImpl::attention_out(const Layer& y, const Step* step, int first, int 
     int chunks = (end + kChunkPools * kPool - 1) / (kChunkPools * kPool);
     const int* list = nullptr;
     if (sparse(end)) {
-        launch_pools(stream_, y.attention, step, index_q_ + row * kIndexHeads * kIndexDim, pool_score_, pool_list_, M, end);
+        launch_pools(stream_, y.attention, step, index_q_ + row * kIndexHeads * kIndexDim, pool_score_, pool_list_, M, end, pool_space_, [&] { mark("attn pool scores"); });
         list = pool_list_;
         chunks = kListed / kChunkPools;
         mark("attn pools");

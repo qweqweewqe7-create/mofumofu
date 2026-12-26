@@ -295,10 +295,31 @@ int main() try {
     const auto g = std::get<GemmaPlan>(p.backend);
     REQUIRE(g.mode == GemmaPlan::Tp2 && g.dev_small == 0 && g.dev_large == 1);
     REQUIRE(g.ff0_blocks == 27 && g.vocab0 == 76800 && g.swa_kv0 == 5 && g.glb_kv0 == 1);
-    REQUIRE(g.max_batch == 1024);
+    REQUIRE(g.max_batch == 2048);
+    u.images = true;
+    REQUIRE(std::get<GemmaPlan>(make_plan(dual, &cal, gemma(), u).backend).max_batch == 1024);
+    u.images = false;
+    REQUIRE(std::get<MusePlan>(make_plan(dual, &cal, muse_release(), u).backend).max_batch == 1024);
+    // Both step down where too little VRAM is left.
+    for (const auto& index : {gemma(), muse_release()}) {
+        auto less = u;
+        less.context = 32768;
+        unsigned last = 4096;
+        bool smaller = false;
+        for (Bytes limit = 16 * GiB; limit >= 8 * GiB; limit -= 32 * MiB) {
+            less.gpu_limit = limit;
+            const auto at = make_plan(dual, &cal, index, less);
+            const auto* m = std::get_if<MusePlan>(&at.backend);
+            const unsigned batch = m ? m->max_batch : std::get<GemmaPlan>(at.backend).max_batch;
+            REQUIRE(batch <= last);
+            if (at.runnable) fits(at), smaller |= batch < last && last != 4096;
+            last = batch;
+        }
+        REQUIRE(smaller);
+    }
     u.fitq = true;
     const auto fitq = std::get<GemmaPlan>(make_plan(dual, &cal, gemma(), u).backend);
-    REQUIRE(fitq.ff0_blocks == 42 && fitq.vocab0 == 131072 && fitq.swa_kv0 == 8 && fitq.glb_kv0 == 2);
+    REQUIRE(fitq.max_batch == 1024 && fitq.ff0_blocks == 42 && fitq.vocab0 == 131072 && fitq.swa_kv0 == 8 && fitq.glb_kv0 == 2);
     u.fitq = false;
     p = make_plan(dual, &cal, deepseek(), u);
     fits(p);
@@ -574,6 +595,104 @@ int main() try {
         try { make_plan(big, nullptr, a4b_release(), r); } catch (const std::invalid_argument&) { rejected = true; }
         REQUIRE(rejected);
     }
+
+    // 512K and 1M: only for the audited backends, as far as the GGUF goes, with 64-bit byte math.
+    {
+        auto big = host(192, 16, 2, 16);
+        enable_avx512(big.cpu);
+        big.gpus = {gpu(0, true, false)};
+        const auto with_context = [](WeightIndex w, std::uint64_t n) {
+            w.metadata[w.model.architecture + ".context_length"] = n;
+            return w;
+        };
+        const auto rejection = [&](const WeightIndex& w, unsigned n) -> std::string {
+            UserRequest r;
+            r.context = n;
+            try { make_plan(big, nullptr, w, r); } catch (const std::invalid_argument& e) { return e.what(); }
+            return {};
+        };
+        for (const auto& w : {qwen4(), muse_release(), nemochonk()}) {
+            REQUIRE(max_context(w) == 262144 && max_context(with_context(w, 262144)) == 262144); // Unknown is not 1M.
+            REQUIRE(max_context(with_context(w, 524288)) == 524288 && max_context(with_context(w, 1ull << 40)) == 1048576);
+            REQUIRE(!rejection(w, 262145).empty() && !rejection(with_context(w, 524288), 524289).empty());
+            REQUIRE(rejection(with_context(w, 1048576), 1048576).empty() && !rejection(with_context(w, 1048576), 1048577).empty());
+        }
+        // 256K models and backends that were not checked beyond that.
+        for (const auto& w : {gemma(), a4b_release(), flash_next(), deepseek(), generic_dense()}) {
+            REQUIRE(max_context(with_context(w, 262144)) == 262144);
+            const auto text = rejection(with_context(w, 262144), 262145);
+            REQUIRE(text.find("--ctx 262145 is too long") == 0 && text.find("supports up to 262144 tokens") != std::string::npos);
+        }
+        REQUIRE(max_context(with_context(deepseek(), 1048576)) == 262144 && max_context(with_context(gemma(), 1048576)) == 262144);
+
+        UserRequest r;
+        for (const unsigned n : {524288u, 1048576u}) {
+            r.context = n;
+            p = make_plan(big, nullptr, with_context(muse_release(), 1048576), r);
+            REQUIRE(p.budget.gpu_kv[0] == (Bytes(39) * (2048 + std::get<MusePlan>(p.backend).max_batch) + Bytes(13) * n) * 544);
+            p = make_plan(big, nullptr, with_context(nemochonk(), 1048576), r);
+            REQUIRE(p.budget.gpu_kv[0] == Bytes(6400) * n && std::get<NemoChonkPlan>(p.backend).max_ctx == n);
+            // Q8_0 keys and values: 10 layers and the draft layer, two heads of 272 + 272 bytes and 128 of pooled index keys.
+            p = make_plan(big, nullptr, with_context(qwen4(), 1048576), r);
+            REQUIRE(std::get<Qwen4ExpPlan>(p.backend).kv_q8 && std::get<Qwen4ExpPlan>(p.backend).context == n);
+            REQUIRE(p.needs.kv_per_token == 11 * (2 * 2 * 272 + 128) && p.budget.gpu_kv[0] == p.needs.kv_per_token * n);
+        }
+        // The Muse drafter lives on the large GPU. At 512K the small one takes over weights to make room for it.
+        auto two = big;
+        two.gpus = {gpu(0, true, false), gpu(1, false, false)};
+        two.gpus[0].arch = "gfx1201", two.gpus[1].arch = "gfx1200";
+        const auto share = [&](unsigned n, bool draft) {
+            UserRequest q;
+            q.context = n;
+            if (draft) q.draft_path = "drafter.gguf", q.draft_bytes = 1883987232;
+            const auto plan = make_plan(two, nullptr, with_context(muse_release(), 1048576), q);
+            REQUIRE(plan.runnable);
+            return std::get<MusePlan>(plan.backend).ratio_small;
+        };
+        REQUIRE(share(262144, true) == share(262144, false) && share(524288, false) == share(262144, false));
+        REQUIRE(share(524288, true) > share(524288, false) && share(524288, true) <= 0.45);
+
+        r.context = 262144; // FP16 up to here.
+        p = make_plan(big, nullptr, with_context(qwen4(), 1048576), r);
+        REQUIRE(!std::get<Qwen4ExpPlan>(p.backend).kv_q8 && p.needs.kv_per_token == 11 * (2 * 2 * 512 + 128));
+        set_env("MOFU_QWEN4_KV_Q8", "1");
+        REQUIRE(std::get<Qwen4ExpPlan>(make_plan(big, nullptr, qwen4(), r).backend).kv_q8);
+        set_env("MOFU_QWEN4_KV_Q8", nullptr);
+    }
+
+    // Gemma 26B reads prompts in batches of 2048 as long as that leaves every expert in VRAM.
+    {
+        auto one = host(64, 8, 2, 8);
+        one.gpus = {gpu(0, true, false)};
+        const auto batch = [&](UserRequest r) {
+            const auto q = make_plan(one, nullptr, a4b_release(), r);
+            return std::get<GemmaMoePlan>(q.backend);
+        };
+        UserRequest r;
+        r.context = 32768;
+        auto g = batch(r);
+        REQUIRE(g.max_batch == 2048 && g.resident_experts == g.total_experts);
+        for (unsigned n = 1024; n <= 262144; n *= 2) { // Never at the price of an expert.
+            r.context = n;
+            g = batch(r);
+            auto less = r;
+            less.max_batch = 1024;
+            REQUIRE(g.resident_experts >= batch(less).resident_experts);
+            REQUIRE(g.max_batch <= 1024 || g.resident_experts == g.total_experts);
+        }
+        r.context = 262144;
+        REQUIRE(batch(r).max_batch <= 1024);
+        r.context = 32768;
+        r.max_batch = 512; // A given batch stays.
+        REQUIRE(batch(r).max_batch == 512);
+        r.max_batch = 0;
+        r.images = true;
+        REQUIRE(batch(r).max_batch <= 1024);
+        r.images = false;
+        one.gpus[0].vram_free = 13 * GiB; // Too little room for all experts.
+        g = batch(r);
+        REQUIRE(g.max_batch <= 1024 && g.resident_experts < g.total_experts);
+    }
     std::cout << "single display 9070 XT: DXGI-aware 1 GiB display headroom; 256K context planning\n";
 
     // WDDM pinned memory budget on 32 GiB and 64 GiB Windows systems:
@@ -594,6 +713,38 @@ int main() try {
         h32.gpus[0].wddm_shared_usage = 1 * GiB;
         const Bytes pin32 = wddm_pin_budget(h32, h32.gpus[0]);
         REQUIRE(pin32 >= 4 * GiB && pin32 <= 8 * GiB);
+
+        // NemoChonk pins copies of experts within that budget and what the RAM has left, and none on 32 GB.
+        const auto nemo_pins = [](const HardwareProfile& h, UserRequest r = {}) {
+            const auto plan = make_plan(h, nullptr, nemochonk(), r);
+            const auto pins = std::get<NemoChonkPlan>(plan.backend).expert_pin_bytes;
+            REQUIRE(plan.runnable && plan.budget.host_pinned == pins);
+            REQUIRE(!pins || pins + plan.budget.host_reserve <= std::min(h.available_ram, h.available_commit));
+            return pins;
+        };
+        REQUIRE(nemo_pins(h32) == 0);
+        REQUIRE(nemo_pins(h64) > 8 * GiB && nemo_pins(h64) <= pin64);
+        auto busy = h64;
+        busy.available_ram = 10 * GiB;
+        REQUIRE(nemo_pins(busy) <= 2 * GiB);
+        busy = h64;
+        busy.available_commit = 9 * GiB;
+        REQUIRE(nemo_pins(busy) <= 1 * GiB);
+        busy.available_commit = 6 * GiB;
+        REQUIRE(nemo_pins(busy) == 0);
+        busy = h64;
+        busy.gpus[0].wddm_shared_usage = 30 * GiB;
+        REQUIRE(nemo_pins(busy) == 0);
+        auto h192 = host(192, 16, 2, 16);
+        h192.gpus = {gpu(0, true, false)};
+        h192.gpus[0].wddm_shared_known = true;
+        h192.gpus[0].wddm_shared_budget = 96 * GiB;
+        REQUIRE(nemo_pins(h192) == Bytes(42456) * MiB); // All of them.
+        UserRequest limited;
+        limited.host_limit = 32 * GiB;
+        REQUIRE(nemo_pins(h192, limited) == 0);
+        limited.host_limit = 64 * GiB;
+        REQUIRE(nemo_pins(h192, limited) > 8 * GiB && nemo_pins(h192, limited) <= 18 * GiB);
 
         // Qwen4 35B keeps all experts pinned where that leaves room, and spreads them over all memories elsewhere.
         const auto d64 = make_plan(h64, nullptr, qwen4(), {});

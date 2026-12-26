@@ -1,5 +1,6 @@
 #pragma once
 #include <rdna4/engine.hpp>
+#include <rdna4/json_grammar.hpp>
 #include <rdna4/sampler.hpp>
 #include <rdna4/tokenizer.hpp>
 #include <rdna4/vision.hpp>
@@ -21,6 +22,8 @@ struct GenerationRequest {
     // Tokens at the end of the prompt that open the reply. Later turns may drop them, so recurrent models keep their
     // checkpoint in front of them. 0: unknown.
     std::size_t reply_header = 0;
+    std::shared_ptr<const JsonGrammar> json_grammar;
+    ReplyEnvelope json_reply;
 };
 struct SpeculativeTelemetry {
     std::size_t draft_tokens = 0, accepted_draft_tokens = 0, verify_rounds = 0;
@@ -36,6 +39,7 @@ struct GenerationResult : SpeculativeTelemetry {
     // Includes a sampled token if it contains a text stop. EOG IDs are excluded.
     std::vector<std::int32_t> tokens;
     std::string text;
+    std::string reasoning;
     std::size_t prompt_count = 0, decode_count = 0; // Full prompt size and tokens processed by decode calls.
     std::size_t reused_prompt_tokens = 0;
     std::size_t prefilled_prompt_tokens = 0;
@@ -56,5 +60,6 @@ std::size_t reply_header_tokens(const Tokenizer&, std::span<const ChatMessage> m
                                 std::span<const std::int32_t> prompt, std::span<const json::Value> tools = {});
 GenerationResult generate(Session&, const Tokenizer&, const GenerationRequest&,
                           TokenCallback callback = {}, const std::atomic<bool>* cancel = nullptr,
-                          SpeculativeSession* spec = nullptr, VisionEncoder* vision = nullptr);
+                          SpeculativeSession* spec = nullptr, VisionEncoder* vision = nullptr,
+                          TokenCallback reasoning_callback = {});
 } // namespace rdna4

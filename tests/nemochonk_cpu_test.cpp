@@ -18,6 +18,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <random>
 #include <span>
 #include <vector>
@@ -910,6 +911,20 @@ void test_decode_peer_policy() {
     CHECK(nc::decode_peer_roundtrip(p, false, 900.0) == 900.0);
 }
 
+void test_pinned_experts() {
+    constexpr size_t G = size_t(1) << 30, record = 3342336;
+    CHECK(nc::pin_budget(10 * G, 0, 2 * G, record) == 10 * G / record * record);
+    CHECK(nc::pin_budget(10 * G, 8 * G, 2 * G, record) == 6 * G / record * record); // The cap is for all pins.
+    CHECK(nc::pin_budget(4 * G, 64 * G, 2 * G, record) == 4 * G / record * record); // It never raises the plan.
+    CHECK(nc::pin_budget(10 * G, 2 * G, 2 * G, record) == 0 && nc::pin_budget(10 * G, G, 2 * G, record) == 0);
+    CHECK(nc::pin_budget(record - 1, 0, 0, record) == 0 && nc::pin_budget(G, 0, 0, 0) == 0);
+
+    // 3 and 0 are in VRAM, 5 is of a layer without routed experts.
+    const std::array ranking{3, 1, 5, 0, 4, 2};
+    const std::array<int, 6> at{0, -1, -1, 1, -1, -2};
+    CHECK((nc::pin_order(ranking, [&](int id) { return at[size_t(id)]; }) == std::vector<int>{1, 4, 2, 0, 3}));
+}
+
 void test_expert_moves() {
     nc::ExpertUse use(2, 4);
     const std::array ids{0, 1, 0, 2}; // Two tokens of two experts.
@@ -933,6 +948,18 @@ void test_expert_moves() {
     CHECK(moves.size() == 1 && moves[0].in == 4 && moves[0].out == 3);
     pick(0, 0);
     CHECK(moves.empty());
+
+    // 2 on GPU 1 is used more than 1 on GPU 0, 3 is not used enough.
+    const std::array<float, 8> busy{3, 0, 4, 0.2f, 9, 5, 0.4f, 9};
+    const auto where = [&](int id) { return at[id]; };
+    nc::pick_promotions(busy, where, 2, moves);
+    CHECK(moves.size() == 1 && moves[0].in == 2 && moves[0].out == 1 && moves[0].gpu == 0);
+    nc::pick_promotions(busy, where, 0, moves);
+    CHECK(moves.empty());
+    nc::pick_promotions(used, where, 2, moves);
+    CHECK(moves.empty());
+    CHECK(nc::most_used_absent(busy, where) == 4);
+    CHECK(nc::most_used_absent(busy, [](int) { return 0; }) == -1);
 }
 
 void test_bucket_partition() {
@@ -1201,6 +1228,23 @@ void test_indexer_topk_select() {
             CHECK(static_cast<int64_t>(chunk) * nb >= kv_len);
         }
     }
+    // Half a million and a million cells: chunks, list and cache offsets.
+    for (int32_t kv_len : {524288, 1048576 - 3, 1048576}) {
+        std::vector<float> sc(static_cast<size_t>(kv_len));
+        for (auto& v : sc) v = normal(rng);
+        sc.back() = sc[static_cast<size_t>(kv_len) / 2] = 100.f;
+        const auto expected = sort_topk_reference(sc, top_k);
+        for (int32_t nb : {1, nc::topk::blocks_per_row(256), nc::topk::blocks_per_row(1)}) {
+            CHECK(static_cast<int64_t>(nc::topk::chunk_size(kv_len, nb)) * nb >= kv_len);
+            CHECK(static_cast<int64_t>(nc::topk::chunk_size(kv_len, nb)) * nb <= std::numeric_limits<int32_t>::max());
+            std::vector<int32_t> got(static_cast<size_t>(top_k), -7);
+            nc::topk::select_reference(sc.data(), kv_len, top_k, nb, got.data());
+            CHECK(got == expected);
+        }
+    }
+    static_assert(rdna4::kvq8::cache_bytes(true, size_t(8) * 1048576, 256) == 2281701376ull, "above 2^31 bytes");
+    static_assert(rdna4::kvq8::cache_bytes(false, size_t(8) * 1048576, 256) == 4294967296ull, "above 2^32 bytes");
+    static_assert(rdna4::kvq8::scale_offset(size_t(8) * 1048576, 256) == 2147483648ull, "scales behind 2^31 codes");
     CHECK(nc::topk::blocks_per_row(1) == nc::topk::kMaxBlocks);
     CHECK(nc::topk::blocks_per_row(nc::topk::kMaxRows) >= 1);
 }
@@ -1281,6 +1325,7 @@ int main() {
     test_pruned_expert_compute();
     test_variable_expert_pool_accounting();
     test_prefill_peer_policy();
+    test_pinned_experts();
     test_expert_moves();
     test_bucket_partition();
     test_adaptive_prefill_stream();

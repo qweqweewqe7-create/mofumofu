@@ -75,9 +75,11 @@ void SpeculativeTelemetry::summarize(std::span<double> token_intervals) {
         p95_ms += (rank - double(index)) * (token_intervals[index + 1] - p95_ms);
 }
 
-GenerationResult generate(Session& session, const Tokenizer& tokenizer, const GenerationRequest& request,
-                          TokenCallback callback, const std::atomic<bool>* cancel, SpeculativeSession* spec,
-                          VisionEncoder* vision) {
+template<bool Structured>
+static GenerationResult generate_reply(Session& session, const Tokenizer& tokenizer, const GenerationRequest& request,
+                                       const TokenCallback& callback, const std::atomic<bool>* cancel,
+                                       SpeculativeSession* spec, VisionEncoder* vision,
+                                       const TokenCallback& reasoning_callback) {
     using Clock = std::chrono::steady_clock;
     const auto ms = [](Clock::time_point start) {
         return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
@@ -98,7 +100,10 @@ GenerationResult generate(Session& session, const Tokenizer& tokenizer, const Ge
     Sampler sampler(request.sampler);
     if (spec) result.extra_vram_bytes = spec->extra_vram_bytes();
     const bool greedy = request.sampler.is_greedy();
-    if (spec && !greedy && !spec->supports_sampled_decode()) {
+    auto* structured_session = spec ? static_cast<Session*>(spec) : &session;
+    if constexpr (Structured) {
+        if (spec && !spec->supports_constrained_verify()) spec = nullptr;
+    } else if (spec && !greedy && !spec->supports_sampled_decode()) {
         static std::once_flag noted;
         std::call_once(noted, [] {
             std::fputs("This model's draft is greedy-only: decoding with the target alone when temperature > 0 "
@@ -108,9 +113,9 @@ GenerationResult generate(Session& session, const Tokenizer& tokenizer, const Ge
     }
     const auto limit = std::min(request.max_tokens, request.context - prompt.size());
     if (!limit) return result;
-    const bool fast = !spec && greedy && session.has_greedy_decode();
+    const bool fast = !Structured && !spec && greedy && session.has_greedy_decode();
     const auto& sampling = request.sampler;
-    const bool compact = !spec && sampling.can_sample_compact() && session.has_compact_decode();
+    const bool compact = !Structured && !spec && sampling.can_sample_compact() && session.has_compact_decode();
     CompactLogits packed;
     std::vector<float> logits(vocab);
     std::vector<std::int32_t> history;
@@ -119,20 +124,40 @@ GenerationResult generate(Session& session, const Tokenizer& tokenizer, const Ge
     auto last_token = generation_start;
     if (request.sampler.repeat_penalty != 1) history = prompt;
 
-    Utf8StreamDecoder stream;
+    Utf8StreamDecoder stream, reasoning_stream;
     std::string pending;
+    std::vector<JsonTokenIndex::Kind> kinds;
+    std::optional<ConstrainedDecode> constrained;
+    if constexpr (Structured) {
+        const auto& index = tokenizer.json_token_index();
+        kinds = index.classify(request.visible_tokens, request.stop_tokens);
+        constrained.emplace(ConstrainedDecode{index, kinds, JsonDecodeState(request.json_grammar, request.json_reply)});
+    }
     const auto emit = [&](std::string_view text) {
         if (text.empty()) return;
         result.text.append(text);
         if (callback) callback(text);
     };
+    const auto emit_reasoning = [&](std::string_view text) {
+        if (text.empty() || cancelled()) return;
+        result.reasoning.append(text);
+        if (reasoning_callback) reasoning_callback(text);
+    };
     const auto eog = tokenizer.eog_ids();
     const auto consume = [&](std::int32_t id) {
         if (cancelled()) return false;
         if (id < 0 || std::size_t(id) >= vocab) throw std::runtime_error("session returned an invalid token");
-        const bool visible = std::ranges::find(request.visible_tokens, id) != request.visible_tokens.end();
-        if ((!visible && std::binary_search(eog.begin(), eog.end(), id)) ||
-            std::ranges::find(request.stop_tokens, id) != request.stop_tokens.end()) {
+        bool visible = false;
+        const bool end = [&] {
+            if constexpr (Structured) return constrained->end(id);
+            else {
+                visible = std::ranges::find(request.visible_tokens, id) != request.visible_tokens.end();
+                return (!visible && std::binary_search(eog.begin(), eog.end(), id)) ||
+                       std::ranges::find(request.stop_tokens, id) != request.stop_tokens.end();
+            }
+        }();
+        if (end) {
+            if constexpr (Structured) constrained->advance(id);
             result.finish_reason = "stop";
             return false;
         }
@@ -144,30 +169,44 @@ GenerationResult generate(Session& session, const Tokenizer& tokenizer, const Ge
         result.tokens.push_back(id);
         ++result.generated_tokens;
         if (request.sampler.repeat_penalty != 1) history.push_back(id);
-        if (visible || !tokenizer.is_control(id)) pending += tokenizer.decode_token(id);
-        auto stop_at = std::string::npos;
-        std::size_t hold = 0;
-        for (const auto& stop : request.stop_strings) {
-            if (stop.empty()) continue;
-            stop_at = std::min(stop_at, pending.find(stop));
-            for (auto n = std::min(pending.size(), stop.size() - 1); n > hold; --n) {
-                if (pending.ends_with(std::string_view(stop).substr(0, n))) { hold = n; break; }
+        if constexpr (Structured) {
+            ReplyChunks chunks;
+            const bool was_final = constrained->state.in_final();
+            constrained->advance(id, &chunks);
+            emit_reasoning(reasoning_stream.push(chunks.reasoning));
+            if (!was_final && constrained->state.in_final()) emit_reasoning(reasoning_stream.flush());
+            if (!cancelled()) emit(stream.push(chunks.content));
+            if (constrained->state.sealed() && !cancelled()) {
+                result.finish_reason = "stop";
+                return false;
             }
+            return !cancelled() && result.generated_tokens < limit;
+        } else {
+            if (visible || !tokenizer.is_control(id)) pending += tokenizer.decode_token(id);
+            auto stop_at = std::string::npos;
+            std::size_t hold = 0;
+            for (const auto& stop : request.stop_strings) {
+                if (stop.empty()) continue;
+                stop_at = std::min(stop_at, pending.find(stop));
+                for (auto n = std::min(pending.size(), stop.size() - 1); n > hold; --n) {
+                    if (pending.ends_with(std::string_view(stop).substr(0, n))) { hold = n; break; }
+                }
+            }
+            if (stop_at != std::string::npos) {
+                emit(stream.push(std::string_view(pending).substr(0, stop_at)));
+                pending.clear();
+                result.finish_reason = "stop";
+                cancelled();
+                return false;
+            }
+            const auto ready = pending.size() - hold;
+            emit(stream.push(std::string_view(pending).substr(0, ready)));
+            pending.erase(0, ready);
+            return !cancelled() && result.generated_tokens < limit;
         }
-        if (stop_at != std::string::npos) {
-            emit(stream.push(std::string_view(pending).substr(0, stop_at)));
-            pending.clear();
-            result.finish_reason = "stop";
-            cancelled();
-            return false;
-        }
-        const auto ready = pending.size() - hold;
-        emit(stream.push(std::string_view(pending).substr(0, ready)));
-        pending.erase(0, ready);
-        return !cancelled() && result.generated_tokens < limit;
     };
 
-    auto& active = spec ? static_cast<Session&>(*spec) : session;
+    auto& active = Structured ? *structured_session : spec ? static_cast<Session&>(*spec) : session;
     std::vector<ImageInput> images;
     std::vector<VisionEncoder::Rows> image_rows;
     for (const auto& [begin, image] : request.images) {
@@ -247,17 +286,28 @@ GenerationResult generate(Session& session, const Tokenizer& tokenizer, const Ge
     result.reused_prompt_tokens = reused;
     result.prefilled_prompt_tokens = suffix.size();
     if (cancelled()) return result;
-    auto id = sampler.sample(logits, history);
+    const auto sample = [&] {
+        if constexpr (Structured) {
+            if (greedy)
+                if (const auto best = Sampler::finite_argmax(logits); best && constrained->allows(*best)) return *best;
+            return sampler.sample_allowed(logits, constrained->allowed(), history);
+        }
+        else return sampler.sample(logits, history);
+    };
+    auto id = sample();
     bool more = consume(id);
     while (more && !cancelled()) {
         start = Clock::now();
         if (spec) {
             const auto left = static_cast<unsigned>(std::min<std::size_t>(
                 limit - result.generated_tokens, std::numeric_limits<unsigned>::max()));
-            const auto block = greedy ? spec->decode_greedy_fast(id, left)
-                                      : spec->decode_sampled(id, left, sampler, history);
+            const auto block = [&] {
+                if constexpr (Structured) return spec->decode_constrained(id, left, sampler, history, *constrained);
+                else return greedy ? spec->decode_greedy_fast(id, left) : spec->decode_sampled(id, left, sampler, history);
+            }();
             result.decode_ms += ms(start);
-            if ((!greedy && !block.logits.empty()) || !block.produced || block.produced > left || block.produced - 1 > block.drafted ||
+            if (((Structured || !greedy) && !block.logits.empty()) || !block.produced || block.produced > left ||
+                block.produced - 1 > block.drafted ||
                 (block.logits.empty() ? block.produced > block.tokens.size()
                                       : block.logits.size() / vocab != block.produced ||
                                             block.logits.size() % vocab != 0))
@@ -266,10 +316,17 @@ GenerationResult generate(Session& session, const Tokenizer& tokenizer, const Ge
             result.record(*spec, block.drafted, block.produced);
             ++result.draft_steps;
             for (unsigned i = 0; i < block.produced && more && !cancelled(); ++i) {
-                id = block.logits.empty() ? block.tokens[i]
-                    : sampler.sample(block.logits.subspan(std::size_t(i) * vocab, vocab));
+                if constexpr (Structured) id = block.tokens[i];
+                else id = block.logits.empty() ? block.tokens[i]
+                        : sampler.sample(block.logits.subspan(std::size_t(i) * vocab, vocab));
                 more = consume(id);
             }
+        } else if constexpr (Structured) {
+            active.decode(id, logits);
+            ++result.decode_count;
+            if (!cancelled()) id = sample();
+            result.decode_ms += ms(start);
+            more = consume(id);
         } else {
             bool available = false;
             if (fast) id = session.decode_greedy(id);
@@ -286,7 +343,7 @@ GenerationResult generate(Session& session, const Tokenizer& tokenizer, const Ge
                     id = *sampled;
                 } else {
                     if (compact) session.read_decode_logits(logits);
-                    id = sampler.sample(logits, history);
+                    id = sample();
                 }
             }
             result.decode_ms += ms(start); // With the sampling, as for drafts.
@@ -298,12 +355,25 @@ GenerationResult generate(Session& session, const Tokenizer& tokenizer, const Ge
         active.save_prefix_checkpoint();
     }
     // A pending stop prefix is ordinary text on EOS/length. Cancellation stops delivery.
-    if (!cancelled()) {
+    if constexpr (Structured) {
+        if (!cancelled()) {
+            emit_reasoning(reasoning_stream.push(constrained->state.finish_reasoning()));
+            emit_reasoning(reasoning_stream.flush());
+        }
+    } else if (!cancelled()) {
         emit(stream.push(pending));
         if (!cancelled()) emit(stream.flush());
         cancelled();
     }
     result.summarize(token_intervals);
     return result;
+}
+
+GenerationResult generate(Session& session, const Tokenizer& tokenizer, const GenerationRequest& request,
+                          TokenCallback callback, const std::atomic<bool>* cancel, SpeculativeSession* spec,
+                          VisionEncoder* vision, TokenCallback reasoning_callback) {
+    if (request.json_grammar)
+        return generate_reply<true>(session, tokenizer, request, callback, cancel, spec, vision, reasoning_callback);
+    return generate_reply<false>(session, tokenizer, request, callback, cancel, spec, vision, reasoning_callback);
 }
 } // namespace rdna4

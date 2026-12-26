@@ -35,8 +35,16 @@ struct WeightIndex {
 };
 WeightIndex inspect(const std::filesystem::path& first);
 std::string_view identify(const ModelSpec& model);
+// Error text for a model without a backend: what the file is and what runs instead.
+std::string unsupported_model(const ModelSpec& model);
 // Models of backends/qwen4exp.
 inline bool qwen4exp_family(std::string_view family) { return family == "qwen3.8-flash-next" || family == "qwen4-35b-a3b"; }
+// Longest session context in tokens. Every backend takes 256K. Beyond that, up to 1M, the backend has to be one whose cell
+// arithmetic is known to hold there, and the context_length in the GGUF has to cover it.
+inline constexpr unsigned base_context = 262144, longest_context = 1048576;
+unsigned max_context(const WeightIndex& index);
+// Error text for a context above max_context().
+std::string context_too_long(const WeightIndex& index, unsigned context);
 struct Budget {
     // Caller supplies net budgets after KV, scratch, OS and driver reservations.
     Bytes gpu{}, host{};

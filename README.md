@@ -6,7 +6,7 @@
 
 **A native Windows GGUF inference engine for AMD Radeon RDNA 4 GPUs, with a built-in web UI and an OpenAI-compatible API.**
 
-[![Release v0.2.1](https://img.shields.io/badge/release-v0.2.1-f0604d)](https://github.com/qweqweewqe7-create/mofumofu/releases/tag/v0.2.1)
+[![Release v0.2.2](https://img.shields.io/badge/release-v0.2.2-f0604d)](https://github.com/qweqweewqe7-create/mofumofu/releases/tag/v0.2.2)
 ![Windows x64](https://img.shields.io/badge/Windows-x64-0078d4)
 ![AMD RDNA 4 gfx1200 / gfx1201](https://img.shields.io/badge/AMD_RDNA_4-gfx1200%2F1201-c8102e)
 ![ROCm 10.4 bundled](https://img.shields.io/badge/ROCm_10.4-bundled-2d7d46)
@@ -14,7 +14,7 @@
 
 **English** | [한국어](README.ko.md)
 
-**[Download v0.2.1](https://github.com/qweqweewqe7-create/mofumofu/releases/tag/v0.2.1)** · [Quick start](#quick-start) · [Performance](#performance) · [Supported models](#supported-models) · [Current limits](#current-limits)
+**[Download v0.2.2](https://github.com/qweqweewqe7-create/mofumofu/releases/tag/v0.2.2)** · [Quick start](#quick-start) · [Performance](#performance) · [Supported models](#supported-models) · [Current limits](#current-limits)
 
 </div>
 
@@ -29,13 +29,13 @@
 - **Fast on a single 16 GB card.** On one RX 9070 XT, Gemma 4 26B A4B writes **291 tok/s** with its MTP draft, against 222 tok/s for the best `llama.cpp` setup on the same inputs.
 - **Native MoE engine for 64 GB PCs.** The built-in `qwen4exp` engine runs **Qwen4-35B-A3B** at **155 tok/s** and **Qwen3.8-Flash-Next (QFN)** at **95 tok/s** on one 16 GB GPU, both with drafts. A second RDNA 4 GPU takes QFN to **126 tok/s**.
 - **Speculative decoding in normal chat.** Gemma 4 / Qwen4 / NemoChonk MTP drafts and Muse-Glimmer / QFN DFlash-2 drafts all work with `temperature`, `top_k`, `top_p`, `min_p` and `repeat_penalty`. Exact rejection sampling preserves the target model's output distribution.
-- **Tool calling and image input.** The OpenAI API answers with `tool_calls` for every chat model, streamed or not, and works with clients such as Open WebUI. With `--mmproj`, **Gemma 4 26B/31B**, **Qwen4-35B-A3B**, **Qwen3.8-Flash-Next**, **Muse-Glimmer** and **NemoChonk** also read images.
-- **Long context without the short-chat penalty.** Gemma 4 26B with `--ctx 262144` still runs at **174 tok/s** on a 4K prompt — KV memory grows only as the conversation does. Mixed dual-GPU setups (RX 9070 XT + RX 9060 XT) are also supported.
+- **Tool calling, JSON output, and image input.** The OpenAI API supports `tool_calls` and grammar-constrained `response_format` (`json_object` / `json_schema`), streamed or not, and works with clients such as Open WebUI. With `--mmproj`, **Gemma 4 26B/31B**, **Qwen4-35B-A3B**, **Qwen3.8-Flash-Next**, **Muse-Glimmer** and **NemoChonk** also read images.
+- **Fast long context up to 512K–1M.** Context limits now follow each model's GGUF ceiling (up to 1M). On a single RX 9070 XT, **Qwen4-35B-A3B** sustains **4,325 tok/s PP** and **138–142 tok/s TG** at **500K** tokens; **Gemma 4 26B** Elastic KV keeps **174 tok/s** at 4K even with `--ctx 262144`. Mixed dual-GPU setups (RX 9070 XT + RX 9060 XT) are also supported.
 - **One ~66 MB download.** Engine, web UI, API server, ROCm 10.4 runtime and Visual C++ runtime ship in a single standalone ZIP — no toolkit installation required.
 
 ## Quick Start
 
-1. Download **`mofu-0.2.1-win64-rdna4-standalone.zip`** (~66 MB) from the [v0.2.1 release](https://github.com/qweqweewqe7-create/mofumofu/releases/tag/v0.2.1) and unzip it. All you need besides is a current AMD graphics driver. *(Binaries are not code-signed, so Windows SmartScreen may show a one-time warning on first run.)*
+1. Download **`mofu-0.2.2-win64-rdna4-standalone.zip`** (~66 MB) from the [v0.2.2 release](https://github.com/qweqweewqe7-create/mofumofu/releases/tag/v0.2.2) and unzip it. All you need besides is a current AMD graphics driver. *(Binaries are not code-signed, so Windows SmartScreen may show a one-time warning on first run.)*
 2. Download a GGUF model (models are not included in the ZIP). On a single 16 GB GPU, [`gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf`](https://huggingface.co/unsloth/gemma-4-26B-A4B-it-qat-GGUF/blob/main/gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf) is a great starting point.
 3. Open PowerShell in the unzipped folder:
 
@@ -104,16 +104,18 @@ MTP and DFlash-2 also work with sampling. At `temp 0.7, top-p 0.9` on one RX 907
 |---|---|---:|---:|---:|
 | **Gemma 4 26B A4B** + MTP | Single | 42K | 4,357 | **246–255** |
 | | | 177K | 1,747 | **143–154** |
-| **Qwen4-35B-A3B** + MTP | Single | 44K | 4,099 | **122–147** |
-| | | 184K | 1,982 | **101–115** |
+| **Qwen4-35B-A3B** + MTP *(0.2.2)* | Single | 44K | 6,069 | **178–179** |
+| | | 184K | 5,443 | **155–156** |
+| | | 500K | 4,325 | **138–142** |
 | **Qwen3.8-Flash-Next** + DFlash-2 | Single | 44K | 2,058 | **54–63** |
 | | | 184K | 1,244 | **53–60** |
 | | Dual | 44K | 2,092 | **74–85** |
 | | | 184K | 1,250 | **70–77** |
-| **NemoChonk-Nano-95B** + MTP | Dual | 34K | 1,022 | **64–73** |
-| | | 143K | 1,133 | **70** |
+| **NemoChonk-Nano-95B** + MTP *(0.2.2)* | Single | 500K | 1,069 | **64–65** |
+| | Dual | 256K | 1,255 | **73–75** |
+| | | 500K | 1,156 | **66–67** |
 
-`--ctx 262144`; the TG range is the first answer after the prompt and the answer to a short follow-up. In 0.2.0, without drafts: Gemma 4 26B wrote 106 tok/s after 256K, Muse-Glimmer 29.9 after 256K on two GPUs, DeepSeek-V4.1-Flash 18.4 after 128K on two GPUs.
+500K rows use `--ctx 524288`; earlier rows use `--ctx 262144` (200K for Qwen4 44K/184K). The TG range covers the first answer after the prompt and a repeated/follow-up reply. In 0.2.0, without drafts: Gemma 4 26B wrote 106 tok/s after 256K, Muse-Glimmer 29.9 after 256K on two GPUs, DeepSeek-V4.1-Flash 18.4 after 128K on two GPUs.
 
 - **Elastic KV (Gemma 4 26B)**: lends unused KV memory to model weights and takes it back only as the conversation grows, so a large `--ctx` does not slow down short chats.
 - **Packed 4-bit KV (DeepSeek-V4.1-Flash)**: fits 131,072 tokens of KV cache and index keys into **115 MiB**.
@@ -158,7 +160,11 @@ With the OpenAI Python SDK, set `base_url="http://127.0.0.1:8080/v1"`. Pass your
 <details>
 <summary>Request compatibility and browser access</summary>
 
-**Requests.** `content` accepts a string, `null`, or an array of `text` and (with `--mmproj`) `image_url` parts. Images must be `data:image/...;base64,` URLs in any format Windows can decode (JPEG, PNG, WebP, GIF, BMP, TIFF, and HEIC with its codec); remote URLs are not fetched. The `developer` role maps to `system`, and `max_completion_tokens` overrides `max_tokens`. `tools` and `tool_choice` (`auto`, `none`, `required` or one function) work with each model's own call format, and `tool` messages carry the results back. The thinking part of a reply arrives as `reasoning_content`. `n != 1` and JSON output formats return `400` with an explanation. Responses include a `timings` object with speed, TTFT, KV reuse and draft stats.
+**Requests.** `content` accepts a string, `null`, or an array of `text` and (with `--mmproj`) `image_url` parts. Images must be `data:image/...;base64,` URLs in any format Windows can decode (JPEG, PNG, WebP, GIF, BMP, TIFF, and HEIC with its codec); remote URLs are not fetched. The `developer` role maps to `system`, and `max_completion_tokens` overrides `max_tokens`. `tools` and `tool_choice` (`auto`, `none`, `required` or one function) work with each model's own call format, and `tool` messages carry the results back. The thinking part of a reply arrives as `reasoning_content`. Requests require `n = 1`. Responses include a `timings` object with speed, TTFT, KV reuse and draft stats.
+
+**JSON output.** On `/v1/chat/completions`, set `response_format` to `{"type":"json_object"}` or `{"type":"json_schema","json_schema":{"name":"reply","strict":true,"schema":{...}}}`. The web UI Settings panel offers **Text** and **JSON object**. JSON Schema v1 supports scalar types and nullable type arrays, object properties and required keys, `additionalProperties`, homogeneous arrays with `items`, `minItems` and `maxItems`, `enum`, `const`, local `$ref` and `$defs`, `anyOf`, and `oneOf` with disjoint types or required discriminator values. Schema validation applies for every accepted `strict` setting. Invalid or unsupported schemas return HTTP 400 with `error.param` and a JSON Pointer in the message.
+
+JSON output requires an empty `stop` and disabled tools. Describe the desired output and field meanings in the messages. The current backends use exact target-only sampling for these requests. Reasoning is streamed separately and `finish_reason: "stop"` guarantees a complete JSON value. A `"length"` result may be partial. Limits include 256 KiB per schema, 64 nested levels, 4,096 members or items per container, 16 KiB per key, 1,024 bytes per number and 1 MiB for JSON content.
 
 **Browser access.** Without `--api-key`, browser requests are accepted only from the built-in web UI and loopback origins (`localhost`, `127.x`, `[::1]`), returning `403` for other sites or non-loopback `Host` names. Pass `--allow-origin http://mypc.lan:8080` (`*` allows all) to permit another page. With `--api-key`, any origin sending the key is allowed. Non-browser clients (`curl`, SDKs) omit `Origin`, so only the `Host` check applies.
 
@@ -183,7 +189,7 @@ With the OpenAI Python SDK, set `base_url="http://127.0.0.1:8080/v1"`. Pass your
 .\mofu.exe serve $model --draft D:\models\mtp-gemma-4-26B-A4B-it.gguf --ctx 262144
 ```
 
-Already have the matching ROCm runtime (`amdhip64_7.dll`) on `PATH` and the [Visual C++ Redistributable](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist)? Download the smaller **`mofu-0.2.1-win64-rdna4-bin.zip`** (~15 MB) instead.
+Already have the matching ROCm runtime (`amdhip64_7.dll`) on `PATH` and the [Visual C++ Redistributable](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist)? Download the smaller **`mofu-0.2.2-win64-rdna4-bin.zip`** (~15 MB) instead.
 
 ## Current Limits
 
@@ -191,7 +197,7 @@ Already have the matching ROCm runtime (`amdhip64_7.dll`) on `PATH` and the [Vis
 - **Memory:** Gemma 4 31B does not fit on a single 16 GB card. Driving a monitor from the compute GPU reduces usable VRAM.
 - **Speculative decoding:** MTP, DFlash-2, and Gemma 4 `--draft-lookup` work with sampling. Prompt lookup on other models requires `temperature 0` and `repeat_penalty 1`.
 - **Images:** not for DeepSeek and Generic Dense. Only via `mofu serve` (web UI and API). No audio or video.
-- **API & concurrency:** No JSON output mode. Requests share one KV cache and run one at a time; first-time prefill of very long documents can take minutes.
+- **API & concurrency:** Requests share one KV cache and run one at a time. First-time prefill of very long documents can take minutes.
 
 ## Reference
 
@@ -280,7 +286,7 @@ ctest --test-dir build-hip --output-on-failure
 ```
 
 - Outputs: `bin\mofu.exe`, `bin\mofu-calibrate.exe`, `bin\mofu-inspect.exe` and test executables. Keep `mofu.exe` and `mofu-calibrate.exe` in the same directory.
-- Package a Release build with `python tools/package_windows.py bin --sdk "$env:ROCM_PATH"` from a Visual Studio prompt (Python 3.10+). It verifies the bundled DLLs against the SDK, smoke-tests the extracted standalone binaries with a clean `PATH`, and writes both ZIPs plus `SHA256SUMS.txt` to `out/mofu-0.2.1` (pass `--out` for a custom folder).
+- Package a Release build with `python tools/package_windows.py bin --sdk "$env:ROCM_PATH"` from a Visual Studio prompt (Python 3.10+). It verifies the bundled DLLs against the SDK, smoke-tests the extracted standalone binaries with a clean `PATH`, and writes both ZIPs plus `SHA256SUMS.txt` to `out/mofu-0.2.2` (pass `--out` for a custom folder).
 - `MOFU_BUNDLE_ROCM=ON` (default) copies the minimal ROCm runtime DLLs beside `mofu.exe`; `MOFU_PATH_PREFIX_MAP=ON` (default) strips checkout paths from compiled `__FILE__` strings.
 
 ## Roadmap

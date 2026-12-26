@@ -9,6 +9,7 @@
 #include <vector>
 
 namespace rdna4 {
+class JsonTokenIndex;
 class Tokenizer {
 public:
     static Tokenizer load(const std::filesystem::path& first_shard);
@@ -27,6 +28,7 @@ public:
     std::string_view architecture() const;
     std::span<const std::int32_t> eog_ids() const;
     bool is_control(std::int32_t id) const;
+    const JsonTokenIndex& json_token_index() const;
 
 private:
     struct Data;
@@ -45,6 +47,6 @@ private:
 };
 
 std::string format_chat(const Tokenizer&, std::span<const ChatMessage> messages, bool add_assistant = true,
-                        std::span<const json::Value> tools = {});
+                        std::span<const json::Value> tools = {}, std::size_t* assistant_begin = nullptr);
 ReplyStyle reply_style(const Tokenizer&);
 } // namespace rdna4

@@ -67,4 +67,31 @@ void pick_moves(std::span<const float> score, Where&& where, std::array<int, 2> 
         out.push_back({id, warm[g][next[g]++].second, g});
     }
 }
+
+// The most used experts of GPU 1 against the least used ones of GPU 0, at most n. They run on GPU 1 until their copy has landed.
+template <class Where>
+void pick_promotions(std::span<const float> score, Where&& where, int n, std::vector<ExpertMove>& out) {
+    out.clear();
+    if (n <= 0) return;
+    thread_local std::vector<std::pair<float, int>> hot, weak;
+    hot.clear(), weak.clear();
+    for (int id = 0; id < int(score.size()); ++id) {
+        const int g = where(id);
+        if (g == 1 && score[id] > 1.0f) hot.push_back({-score[id], id});
+        else if (g == 0) weak.push_back({score[id], id});
+    }
+    const auto count = std::min({std::size_t(n), hot.size(), weak.size()});
+    std::partial_sort(hot.begin(), hot.begin() + std::ptrdiff_t(count), hot.end());
+    std::partial_sort(weak.begin(), weak.begin() + std::ptrdiff_t(count), weak.end());
+    for (std::size_t i = 0; i < count && -hot[i].first > weak[i].first + 0.5f; ++i) out.push_back({hot[i].second, weak[i].second, 0});
+}
+
+// -1 if every expert is on a GPU or on its way.
+template <class Where>
+int most_used_absent(std::span<const float> score, Where&& where) {
+    int best = -1;
+    for (int id = 0; id < int(score.size()); ++id)
+        if (where(id) == -1 && (best < 0 || score[id] > score[best])) best = id;
+    return best;
+}
 } // namespace nc

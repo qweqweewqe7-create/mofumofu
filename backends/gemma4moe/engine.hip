@@ -54,15 +54,34 @@ struct HostCompact {
     rdna4::LogitCandidate entries[kMaxCompact];
 };
 
+__device__ float nextdown_f32(float x) {
+    if (!(x == x) || x == -INFINITY) return x;
+    if (x == 0.0f) return __uint_as_float(0x80000001u);
+    unsigned u = __float_as_uint(x);
+    u = x > 0.0f ? (u - 1u) : (u + 1u);
+    return __uint_as_float(u);
+}
+
+__device__ int floor_small(double v) {
+    const int i = int(v);
+    return double(i) > v ? i - 1 : i;
+}
+
+__device__ int ceil_small(double v) {
+    const int i = int(v);
+    return double(i) < v ? i + 1 : i;
+}
+
 __device__ float compact_cut(float max, double offset) {
     const double cut = double(max) + offset;
-    return cut < -FLT_MAX ? -INFINITY : nextafterf(float(cut), -INFINITY);
+    return cut < -FLT_MAX ? -INFINITY : nextdown_f32(float(cut));
 }
 
 __device__ bool can_bound_tail(float max, double inv_temp) {
     // Bound the absolute difference from separately scaling the two logits on
     // the CPU. For gaps near [-38, -20] the error is under 1e-5 in this range.
-    return inv_temp > 0 && fabs(double(max)) * inv_temp <= 1e9;
+    const double a = double(max);
+    return inv_temp > 0 && (a < 0.0 ? -a : a) * inv_temp <= 1e9;
 }
 
 template<bool BoundTail>
@@ -82,9 +101,9 @@ __global__ void k_compact_logits(const float* logits, int n, double offset, doub
                 // Enclose exp(gap) between powers of two. Fixed-point addition
                 // preserves both bounds independent of the GPU reduction order.
                 const double exponent = gap * 0x1.71547652b82fep+0; // log2(e)
-                upper += 1ull << (60 + int(ceil(exponent + 0.0001)));
+                upper += 1ull << (60 + ceil_small(exponent + 0.0001));
                 if (gap >= -37.99999)
-                    lower += 1ull << (60 + int(floor(exponent - 0.0001)));
+                    lower += 1ull << (60 + floor_small(exponent - 0.0001));
             }
         }
         const unsigned mask = unsigned(__ballot(id < n && logit >= cut));
@@ -115,7 +134,7 @@ __global__ void k_publish_compact(const DeviceCompact* in, double offset, double
     if (i == 0) {
         out->count = argmax.count;
         out->nonfinite = argmax.nonfinite;
-        out->omitted_logit_upper = nextafterf(compact_cut(argmax.max_logit, offset), -INFINITY);
+        out->omitted_logit_upper = nextdown_f32(compact_cut(argmax.max_logit, offset));
         out->bounded_tail = can_bound_tail(argmax.max_logit, inv_temp);
         out->tail_lower = argmax.tail_lower;
         out->tail_upper = argmax.tail_upper;

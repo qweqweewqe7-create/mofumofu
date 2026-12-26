@@ -204,7 +204,7 @@ ReadResult read_request(SOCKET socket, std::size_t max_body) {
     buffer.erase(0, header_end + 4);
     if (expect_continue && buffer.size() < content_length &&
         !send_all(socket, "HTTP/1.1 100 Continue\r\n\r\n")) return {};
-    if (content_length > http_max_body) // Images over a slow link: at least 1 MiB/s.
+    if (content_length > 4 * MiB) // Images or very long prompts over a slow link: at least 1 MiB/s.
         deadline += std::chrono::milliseconds(content_length * 1000 >> 20);
     while (buffer.size() < content_length) {
         if (!read(content_length - buffer.size())) return api_error(400, "incomplete HTTP body");

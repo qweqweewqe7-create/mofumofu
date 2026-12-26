@@ -48,6 +48,43 @@ void read_number(const Object& object, std::string_view key, T& out) {
     }
 }
 
+template<class T>
+const T& format_field(const Object& object, std::string_view key, std::string_view parent, const char* type) {
+    if (const auto* value = field(object, key))
+        if (const auto* converted = value->get_if<T>()) return *converted;
+    throw JsonSchemaError(json_pointer_child(parent, key), std::string("expected ") + type);
+}
+
+std::shared_ptr<const JsonGrammar> response_grammar(const Object& request, std::string_view route) {
+    constexpr std::string_view path = "/response_format", schema_path = "/response_format/json_schema";
+    if (!field(request, "response_format")) return {};
+    const auto& envelope = format_field<Object>(request, "response_format", "", "an object");
+    if (envelope.empty()) return {}; // Keep the legacy empty-object default.
+    const auto& type = format_field<std::string>(envelope, "type", path, "a string");
+    if (type != "text" && type != "json_object" && type != "json_schema")
+        throw JsonSchemaError("/response_format/type", "expected text, json_object or json_schema");
+    for (const auto& [key, value] : envelope)
+        if (key != "type" && !(key == "json_schema" && type == "json_schema"))
+            throw JsonSchemaError(json_pointer_child(path, key), "unexpected response_format member");
+    if (type == "text") return {};
+    if (route != "/v1/chat/completions")
+        throw JsonSchemaError(std::string(path), "structured response_format is unsupported on " + std::string(route));
+    if (type == "json_object") return compile_json_object();
+
+    const auto& spec = format_field<Object>(envelope, "json_schema", path, "an object");
+    const auto& name = format_field<std::string>(spec, "name", schema_path, "a string");
+    if (name.empty() || name.size() > 64 || !std::ranges::all_of(name, [](unsigned char c) {
+            return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-';
+        })) throw JsonSchemaError("/response_format/json_schema/name", "expected 1 to 64 characters from [A-Za-z0-9_-]");
+    if (field(spec, "description")) (void)format_field<std::string>(spec, "description", schema_path, "a string");
+    if (field(spec, "strict")) (void)format_field<bool>(spec, "strict", schema_path, "a boolean");
+    for (const auto& [key, value] : spec)
+        if (key != "name" && key != "description" && key != "strict" && key != "schema")
+            throw JsonSchemaError(json_pointer_child(schema_path, key), "unexpected json_schema member");
+    const auto& schema = format_field<Object>(spec, "schema", schema_path, "a schema object");
+    return compile_json_schema(schema, "/response_format/json_schema/schema");
+}
+
 std::string lower_ascii(std::string_view text) {
     std::string out(text);
     for (auto& c : out) if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
@@ -557,7 +594,8 @@ std::variant<HttpResponse, CompletionRequest> OpenAiApi::prepare(const HttpReque
                              {"data", Array{Object{{"id", model_}, {"object", "model"}, {"owned_by", "mofu"}}}}});
 
     CompletionRequest completion;
-    completion.chat = request.path == "/v1/chat/completions";
+    const bool tokenize = request.path == "/v1/chat/tokenize";
+    completion.chat = tokenize || request.path == "/v1/chat/completions";
     if (request.method != "POST" || (!completion.chat && request.path != "/v1/completions"))
         return api_error(404, "unknown endpoint");
 
@@ -581,12 +619,7 @@ std::variant<HttpResponse, CompletionRequest> OpenAiApi::prepare(const HttpReque
             completion.tools = require<Array>(tools, "tools must be an array");
             for (const auto& tool : completion.tools) (void)tool_function(tool);
         }
-        if (const auto* format = option(object, "response_format")) {
-            const auto& spec = require<Object>(format, "response_format must be an object");
-            const auto* type = option(spec, "type");
-            if (type && require<std::string>(type, "response_format type must be a string") != "text")
-                throw std::invalid_argument("only response_format type 'text' is supported");
-        }
+        generation.json_grammar = response_grammar(object, request.path);
         read_number(object, "temperature", generation.sampler.temperature);
         read_number(object, "top_p", generation.sampler.top_p);
         read_number(object, "top_k", generation.sampler.top_k);
@@ -596,6 +629,20 @@ std::variant<HttpResponse, CompletionRequest> OpenAiApi::prepare(const HttpReque
         if (generation.sampler.temperature < 0) throw std::invalid_argument("temperature must be non-negative");
         (void)Sampler(generation.sampler);
         if (const auto* stop = option(object, "stop")) {
+            if (generation.json_grammar) {
+                if (const auto* list = stop->get_if<Array>()) {
+                    for (std::size_t i = 0; i < list->size(); ++i) {
+                        const auto* value = (*list)[i].get_if<std::string>();
+                        if (!value || !value->empty())
+                            throw JsonSchemaError(json_pointer_child("/stop", std::to_string(i)),
+                                                  "structured responses require an empty stop string");
+                    }
+                } else {
+                    const auto* value = stop->get_if<std::string>();
+                    if (!value || !value->empty())
+                        throw JsonSchemaError("/stop", "structured responses require an empty stop string or list");
+                }
+            }
             if (const auto* text = stop->get_if<std::string>()) generation.stop_strings.push_back(*text);
             else for (const auto& item : require<Array>(stop, "stop must be a string or array of strings"))
                 generation.stop_strings.push_back(require<std::string>(&item, "stop entries must be strings"));
@@ -608,7 +655,16 @@ std::variant<HttpResponse, CompletionRequest> OpenAiApi::prepare(const HttpReque
             if (messages.empty()) throw std::invalid_argument("messages must not be empty");
             chat.reserve(messages.size());
             completion.style = reply_style(tokenizer_);
-            if (const auto* choice = option(object, "tool_choice")) choose_tool(completion, *choice);
+            if (const auto* choice = option(object, "tool_choice")) {
+                if (generation.json_grammar) {
+                    const auto* mode = choice->get_if<std::string>();
+                    if (!mode || (*mode != "none" && (*mode != "auto" || !completion.tools.empty())))
+                        throw JsonSchemaError("/tool_choice", "structured responses cannot select a tool");
+                }
+                choose_tool(completion, *choice);
+            }
+            if (generation.json_grammar && !completion.tools.empty())
+                throw JsonSchemaError("/tools", "structured responses require tool_choice 'none' when tools are supplied");
             std::vector<std::string> answered; // The call id of each tool message.
             std::function<std::string(std::string_view)> image;
             if (vision_) image = [&](std::string_view url) {
@@ -638,13 +694,22 @@ std::variant<HttpResponse, CompletionRequest> OpenAiApi::prepare(const HttpReque
                 }
             }
             match_answers(chat, answered);
-            text = format_chat(tokenizer_, chat, true, completion.tools) + completion.opening;
+            std::size_t assistant_begin = std::string::npos;
+            text = format_chat(tokenizer_, chat, true, completion.tools, generation.json_grammar ? &assistant_begin : nullptr)
+                 + completion.opening;
             const auto ids = [&](const std::vector<std::string_view>& markers, std::vector<std::int32_t>& out) {
                 for (const auto marker : markers)
                     if (const auto id = tokenizer_.encode(marker, false); id.size() == 1) out.push_back(id.front());
             };
             ids(ReplyParser::visible(completion.style, !completion.tools.empty()), generation.visible_tokens);
             ids(ReplyParser::stop(completion.style, !completion.tools.empty()), generation.stop_tokens);
+            if (generation.json_grammar) {
+                const auto header = assistant_begin == std::string::npos ? std::string_view{}
+                    : std::string_view(text).substr(assistant_begin);
+                generation.json_reply = json_reply_envelope(completion.style, header);
+                if (generation.json_reply.reasoning != ReasoningStart::Final)
+                    ids({generation.json_reply.opener, generation.json_reply.closer}, generation.visible_tokens);
+            }
         } else {
             const auto* prompt = field(object, "prompt");
             // OpenAI also accepts a batch of prompts; one completion per request means a batch of one.
@@ -658,10 +723,15 @@ std::variant<HttpResponse, CompletionRequest> OpenAiApi::prepare(const HttpReque
         if (completion.chat) generation.reply_header = reply_header_tokens(tokenizer_, chat, text, generation.prompt_tokens, completion.tools);
         if (vision_) place_images(generation, image_token_);
         const auto prompt = generation.prompt_tokens.size();
+        if (tokenize) return response(200, {{"prompt_tokens", integer(prompt)}});
         if (!prompt || prompt > context_ || (prompt == context_ && generation.max_tokens) ||
             (explicit_limit && generation.max_tokens > context_ - prompt))
             throw std::invalid_argument("prompt and max_tokens must fit within the session context");
         return completion;
+    } catch (const JsonSchemaError& e) {
+        const std::string_view pointer = e.pointer();
+        const auto param = pointer.substr(1, pointer.find('/', 1) - 1);
+        return response(400, {{"error", Object{{"message", e.what()}, {"type", "invalid_request_error"}, {"param", param}}}});
     } catch (const std::invalid_argument& e) {
         return api_error(400, e.what());
     }
@@ -727,7 +797,11 @@ HttpResponse OpenAiApi::complete(Session& session, SpeculativeSession* spec, con
     if (turn) *turn = metrics;
     auto body = completion_base(model_, request.chat, false);
     Object choice{{"index", integer(0)}, {"finish_reason", result.finish_reason}};
-    if (request.chat) {
+    if (request.generation.json_grammar) {
+        Object message{{"role", "assistant"}, {"content", result.text}};
+        if (!result.reasoning.empty()) message["reasoning_content"] = result.reasoning;
+        choice["message"] = std::move(message);
+    } else if (request.chat) {
         std::string text, reasoning;
         Array calls;
         ReplyParser reply(request.style, request.tools,
@@ -785,15 +859,20 @@ void OpenAiApi::stream(Session& session, SpeculativeSession* spec, const Complet
                            item["index"] = integer(calls++);
                            delta({{"tool_calls", Array{std::move(item)}}});
                        }});
-    if (request.chat) reply.push(request.opening);
-    const auto result = generate(session, tokenizer_, request.generation, [&](std::string_view piece) {
+    const bool structured = bool(request.generation.json_grammar);
+    if (request.chat && !structured) reply.push(request.opening);
+    TokenCallback content;
+    if (structured) content = [&](std::string_view piece) { delta({{"content", piece}}); };
+    else content = [&](std::string_view piece) {
         if (request.chat) reply.push(piece);
         else chunk({{"text", piece}, {"logprobs", nullptr}, {"finish_reason", nullptr}});
-    }, &cancel, spec, vision_);
+    };
+    const auto result = generate(session, tokenizer_, request.generation, std::move(content), &cancel, spec, vision_,
+                                 [&](std::string_view piece) { delta({{"reasoning_content", piece}}); });
     const auto metrics = make_turn(result, request.generation.prompt_tokens.size(), request.chat, true);
     if (turn) *turn = metrics;
     if (cancel.load(std::memory_order_relaxed)) return;
-    if (request.chat) reply.finish();
+    if (request.chat && !structured) reply.finish();
     begin();
     body["usage"] = usage(request.generation.prompt_tokens.size(), result.generated_tokens);
     body["timings"] = timings(metrics);

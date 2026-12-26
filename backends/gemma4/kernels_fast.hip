@@ -2893,6 +2893,8 @@ void k_flash_prefill_wmma(
             for (int qh = 0; qh < G_Q; ++qh) {
                 halfx8_t p8;
                 __builtin_memcpy(&p8, &sh.p_sh[qh][lane_i][lane_h * 8], 16);
+                const uint4 bits = __builtin_bit_cast(uint4, p8);
+                if (!__any((bits.x | bits.y | bits.z | bits.w) != 0u)) continue; // All 16 x 16 weights are zero in FP16.
                 const halfx8_t pq = p8 * vs8;
                 o_acc[qh][qbl * 2 + 0] = wmma_f32_16x16x16_f16(pq, vf0, o_acc[qh][qbl * 2 + 0]);
                 o_acc[qh][qbl * 2 + 1] = wmma_f32_16x16x16_f16(pq, vf1, o_acc[qh][qbl * 2 + 1]);

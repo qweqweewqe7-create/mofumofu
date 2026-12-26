@@ -8,8 +8,11 @@
 #include <rdna4/prefix_cache.hpp>
 #include <rdna4/speculative.hpp>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
+#include <map>
 #include <mutex>
 
 namespace qx {
@@ -17,6 +20,39 @@ namespace {
 using Id = std::int32_t;
 using Clock = std::chrono::steady_clock;
 double ms_since(Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); }
+
+// Sums of stage times. Prints and starts again after 16 batches of a prompt or 256 steps, and at the change between them.
+class Stages {
+public:
+    ~Stages() { print(); }
+    void add(const char* stage, double ms) {
+        const std::string_view name = stage;
+        const bool batch = name.starts_with("batch");
+        if (name == "batch embed" || name == "embed") {
+            if (batch != batch_ || rounds_ == (batch ? 16 : 256)) print();
+            batch_ = batch;
+            ++rounds_;
+        }
+        sums_[std::string(name)] += ms;
+    }
+
+private:
+    void print() {
+        if (!rounds_) return;
+        std::vector<std::pair<double, std::string>> order;
+        double total = 0;
+        for (const auto& [name, ms] : sums_) order.emplace_back(ms, name), total += ms;
+        std::ranges::sort(order, std::greater{});
+        std::fprintf(stderr, "[mofu] qwen4exp profile: %d %s, %.3f ms each:", rounds_, batch_ ? "batches" : "steps", total / rounds_);
+        for (const auto& [ms, name] : order) std::fprintf(stderr, " | %s %.3f", name.c_str(), ms / rounds_);
+        std::fputc('\n', stderr);
+        sums_.clear();
+        rounds_ = 0;
+    }
+    std::map<std::string, double> sums_;
+    int rounds_ = 0;
+    bool batch_ = false;
+};
 
 // The engine holds one sequence, so there is one session at a time.
 struct Shared {
@@ -251,12 +287,16 @@ public:
         o.context = i.context;
         o.batch = i.batch > 1 ? int(std::max(64u, i.batch / 64 * 64)) : 0;
         o.draft = options_.draft;
+        o.kv_q8 = options_.kv_q8;
         o.drafter = options_.drafter;
         o.reserve = options_.vram_reserve;
         o.peer = i.secondary;
         o.peer_reserve = options_.second_reserve;
         o.expert_ram = options_.expert_ram;
         o.expert_loose = options_.expert_loose;
+        // MOFU_QWEN4_PROFILE=1: GPU time of each stage on stderr. The time stamps between the launches cost some speed.
+        const auto* profile = std::getenv("MOFU_QWEN4_PROFILE");
+        if (profile && std::string_view(profile) != "0") o.times = [stages = std::make_shared<Stages>()](const char* stage, double ms) { stages->add(stage, ms); };
         auto shared = std::make_shared<Shared>();
         shared->engine = Engine::load(index, o);
         shared->vocab = std::size_t(shared->engine->config().vocab);

@@ -56,6 +56,11 @@ public:
     // The part of history that the repeat penalty reads. Empty when the penalty is off.
     std::span<const std::int32_t> recent(std::span<const std::int32_t> history) const;
     std::int32_t sample(std::span<const float> logits, std::span<const std::int32_t> history = {});
+    // allowed is a nonempty, sorted list of unique vocabulary IDs.
+    std::int32_t sample_allowed(std::span<const float> logits, std::span<const std::int32_t> allowed,
+                                std::span<const std::int32_t> history = {});
+    // For unpenalized greedy requests, a legal vocabulary-wide winner settles the masked result.
+    static std::optional<std::int32_t> finite_argmax(std::span<const float> logits);
     // An unresolved cutoff leaves the RNG untouched so the same logits can be sampled in full.
     std::optional<std::int32_t> sample_compact(const CompactLogits& logits);
 
@@ -63,6 +68,8 @@ public:
     // draft_dist, or picked without looking at the target row (null draft_dist, a point mass on draft_id),
     // out_token is distributed exactly as target. Returns false when out_token replaces the draft.
     SampleDist distribution(std::span<const float> logits, std::span<const std::int32_t> history = {});
+    SampleDist distribution_allowed(std::span<const float> logits, std::span<const std::int32_t> allowed,
+                                    std::span<const std::int32_t> history = {});
     // The same from compact logits, unless they leave the cutoff open.
     std::optional<SampleDist> compact_distribution(const CompactLogits& logits);
     std::int32_t sample_from(const SampleDist& dist);
@@ -71,6 +78,8 @@ public:
 private:
     // Leaves the support in candidates_ (unnormalized weights) and returns its mass.
     double select(std::span<const float> logits, std::span<const std::int32_t> history, bool ranked);
+    double select_allowed(std::span<const float> logits, std::span<const std::int32_t> allowed,
+                          std::span<const std::int32_t> history, bool ranked);
     std::optional<double> select_compact(const CompactLogits& logits);
     SampleDist normalized(double mass) const;
     void order(std::size_t k);

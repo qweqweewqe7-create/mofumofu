@@ -1,6 +1,7 @@
 #include <rdna4/plan.hpp>
 
 #include "../backends/gemma4moe/budget.hpp"
+#include "../backends/muse_glimmer/kv_q8.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -198,7 +199,7 @@ void plan_gemma_moe(PlacementPlan& out, const UserRequest& u, const HardwareProf
     const auto cfg = g4moe::default_a4b_config();
     GemmaMoePlan p;
     p.max_ctx = u.context;
-    const unsigned requested = std::min(u.max_batch ? u.max_batch : 1024u, u.context);
+    unsigned requested = std::min(u.max_batch ? u.max_batch : 1024u, u.context);
     p.max_batch = requested;
     p.total_experts = std::size_t(cfg.n_layer) * std::size_t(cfg.n_expert);
     const Bytes draft_scratch = u.draft_path.empty() ? 0 : 32 * MiB;
@@ -216,6 +217,13 @@ void plan_gemma_moe(PlacementPlan& out, const UserRequest& u, const HardwareProf
     add_gpu(out.budget, *gpu, u, 0);
     p.gpu = gpu->hip_ordinal;
     p.vram_budget = remaining(out.budget.gpu_available[0], p.draft_vram_bytes);
+    // Batches of 2048 read prompts about 10% faster, but their buffers must not push experts out of VRAM. Images keep 1024:
+    // the batch decides how the rows around them are cut.
+    if (!u.max_batch && !u.images && u.context >= 2048 &&
+        g4moe::plan_memory(cfg, n.dense, p.vram_budget, u.context, 2048).resident == p.total_experts) {
+        requested = 2048;
+        out.rationale.emplace_back("Prefill batch 2048: all experts fit in VRAM beside its buffers.");
+    }
     // Experts are interchangeable with prefill scratch: step the batch down only when dense + KV do not fit.
     g4moe::MemoryPlan mem{};
     for (unsigned batch : {requested, 512u, 256u, 128u}) {
@@ -271,7 +279,10 @@ void plan_gemma(PlacementPlan& out, const WeightIndex& w, const UserRequest& u,
     p.draft_topk = u.draft_topk;
     if (u.max_batch && u.max_batch < 3 && !u.draft_path.empty())
         throw std::invalid_argument("Gemma MTP requires --batch of at least 3");
-    const auto requested = std::min(u.max_batch ? u.max_batch : 1024u, u.context);
+    // Two GPUs overlap the halves of a batch with their exchange, which pays off more the larger the batch is.
+    // The batch does not change the logits of text, but it does with images.
+    const unsigned automatic = devices.size() == 2 && !u.fitq && !u.images ? 2048 : 1024;
+    const auto requested = std::min(u.max_batch ? u.max_batch : automatic, u.context);
     p.max_batch = u.draft_path.empty() ? requested : std::max(3u, requested);
     if (devices.empty()) {
         out.shortfall = w.bytes + u.draft_bytes +
@@ -329,7 +340,7 @@ void plan_gemma(PlacementPlan& out, const WeightIndex& w, const UserRequest& u,
     };
     out.shortfall = price();
     // An explicit maximum is a cap. An automatic prefill may step down without changing weights or context.
-    for (unsigned batch : {512, 256}) {
+    for (unsigned batch : {1024, 512, 256}) {
         if (!out.shortfall || batch >= p.max_batch) continue;
         p.max_batch = batch;
         out.shortfall = price();
@@ -358,7 +369,7 @@ void plan_deepseek(PlacementPlan& out, const WeightIndex& w, const HardwareProfi
     auto& n = out.needs;
     DeepSeekPlan p;
     p.max_context = u.context;
-    const unsigned def_prefill = devices.size() >= 2 ? 4096u : 1024u;
+    const unsigned def_prefill = 4096u;
     p.prefill_capacity = std::min(u.context, u.max_batch ? u.max_batch : def_prefill);
     p.expert_profile = expert_profile(w);
     p.placement_publish = u.placement.value_or(u.reproducible ? Placement::Epoch : Placement::Async);
@@ -369,8 +380,18 @@ void plan_deepseek(PlacementPlan& out, const WeightIndex& w, const HardwareProfi
     auto& b = out.budget;
     b.host_reserve = std::max(32 * GiB, h.total_ram / 6) + (n.mapped ? GiB : 0) + 2 * GiB;
     const auto kv = n.kv_per_token * u.context;
-    const auto scratch = n.fixed_scratch + n.scratch_per_batch_token * p.prefill_capacity;
+    const auto scratch_for = [&](unsigned batch) -> Bytes {
+        return n.fixed_scratch + n.scratch_per_batch_token * batch;
+    };
     for (std::size_t i = 0; i < devices.size(); ++i) add_gpu(b, *devices[i], u, (i ? 3072 : 1536) * MiB);
+    Bytes scratch = scratch_for(p.prefill_capacity);
+    if (!devices.empty() && !u.max_batch) {
+        for (unsigned cand : {2048u, 1024u, 512u}) {
+            if (n.dense + kv + scratch <= b.gpu_available[0] || cand >= p.prefill_capacity) continue;
+            p.prefill_capacity = cand;
+            scratch = scratch_for(p.prefill_capacity);
+        }
+    }
     p.gpu_ids = b.gpu_ids;
     for (auto bytes : b.gpu_reserve) p.reserve_mb.push_back(bytes / MiB);
     Bytes cold = n.experts;
@@ -465,8 +486,14 @@ void plan_qwen4exp(PlacementPlan& out, const WeightIndex& w, const HardwareProfi
     p.gpu = gpu.hip_ordinal;
     p.vram_reserve_bytes = b.gpu_reserve[0];
     p.prefill_chunk = std::max(64u, std::min(u.max_batch ? u.max_batch : 4096u, 4096u) / 64 * 64);
-    // Keys and values in FP16 and the pooled index keys, for every fourth layer and the draft layer.
-    n.kv_per_token = Bytes(n.layers / 4 + (w.model.nextn && u.draft_path.empty() ? 1 : 0)) * (2 * 2 * 256 * 2 + 128);
+    // FP16 up to 256K. At 512K that would take 12 of the 16 GB, Q8_0 takes about half.
+    p.kv_q8 = u.context > base_context;
+    if (const auto* forced = std::getenv("MOFU_QWEN4_KV_Q8"); forced && *forced) p.kv_q8 = std::string_view(forced) != "0";
+    // Keys, values and the pooled index keys, for every fourth layer and the draft layer.
+    n.kv_per_token = Bytes(n.layers / 4 + (w.model.nextn && u.draft_path.empty() ? 1 : 0)) *
+                     (2 * Bytes(kvq8::cache_bytes(p.kv_q8, 2, 256)) + 128);
+    // Pool scores of 256 rows of a prompt. Those of 256K cells are part of the fixed buffers.
+    if (u.context > base_context) n.fixed_scratch += Bytes(256) * (u.context - base_context);
     n.dense -= embedding;
     if (!u.draft_path.empty()) n.dense += u.draft_bytes + 64 * MiB; // The rest are its keys and values.
     b.gpu_kv[0] = n.kv_per_token * u.context;
@@ -490,6 +517,7 @@ void plan_qwen4exp(PlacementPlan& out, const WeightIndex& w, const HardwareProfi
     out.rationale.emplace_back(pinned == experts ? "One GPU runs every step. All experts stay in pinned RAM, and the ones in use also in VRAM."
                                                  : "One GPU runs every step. The experts are spread over VRAM, pinned RAM and ordinary RAM, the most used ones in VRAM.");
     if (absent) out.rationale.emplace_back("About " + std::to_string((absent + GiB / 2) / GiB) + " GiB of experts have no room in memory. Steps that need one read it from the model file.");
+    if (p.kv_q8) out.rationale.emplace_back("Keys and values are stored in Q8_0, which halves the memory of a long context.");
     out.rationale.emplace_back("Prompts run in batches of up to " + std::to_string(p.prefill_chunk) + " tokens in borrowed expert slots.");
     if (out.shortfall) out.rationale.emplace_back("The dense weights, the context and 1 GiB of experts exceed the VRAM of this GPU.");
     // A second GPU is there for the experts the first one would have to read from RAM again and again. Asking it takes about as
@@ -535,7 +563,8 @@ void plan_muse(PlacementPlan& out, const WeightIndex& w, const UserRequest& u,
     MusePlan p;
     p.max_ctx = u.context;
     // Fused gate/up/SwiGLU prefill (~160 KiB/token scratch) lets single-GPU prefill run 512-token chunks.
-    const unsigned requested = std::min(u.max_batch ? u.max_batch : 512u, u.context);
+    // Two GPUs overlap the halves of a batch with their exchange, and halves of 512 tokens hide more of it.
+    const unsigned requested = std::min(u.max_batch ? u.max_batch : devices.size() == 2 ? 1024u : 512u, u.context);
     p.max_batch = requested;
     const unsigned n_layers = w.model.layers ? w.model.layers : 52u;
     const unsigned n_global = n_layers / 4u;
@@ -575,9 +604,30 @@ void plan_muse(PlacementPlan& out, const WeightIndex& w, const UserRequest& u,
         p.vram_reserve_large = out.budget.gpu_reserve[1] + driver_margin;
         const Bytes replicated = std::min(gpu_model_bytes, Bytes(160) * MiB);
         const Bytes sharded = remaining(gpu_model_bytes, replicated);
-        const Bytes small_sh = static_cast<Bytes>(double(sharded) * p.ratio_small);
-        out.budget.gpu_weights[0] = replicated + small_sh;
-        out.budget.gpu_weights[1] = replicated + (sharded - small_sh);
+        const auto share = [&] {
+            const Bytes small_sh = static_cast<Bytes>(double(sharded) * p.ratio_small);
+            out.budget.gpu_weights[0] = replicated + small_sh;
+            out.budget.gpu_weights[1] = replicated + (sharded - small_sh);
+        };
+        // The drafter with its buffers lives on the large GPU. Beside the cache of a long context there is no room for it
+        // there, while the small GPU still has some: hand over more of the model.
+        const Bytes drafter = u.draft_path.empty() ? 0 : u.draft_bytes + 384 * MiB;
+        const auto fits = [&] {
+            const Bytes buffers = kv_for(p.max_batch) + scratch_for(p.max_batch);
+            const Bytes ff_small = static_cast<Bytes>(double(sharded) * p.ratio_small * 0.96); // As the backend cuts the FFN.
+            return replicated + (sharded - ff_small) + drafter + buffers <= out.budget.gpu_available[1] &&
+                   out.budget.gpu_weights[0] + buffers <= out.budget.gpu_available[0];
+        };
+        share();
+        if (drafter && !u.muse_ratio_small && !fits()) {
+            const double usual = p.ratio_small;
+            while (!fits() && p.ratio_small < 0.5) {
+                p.ratio_small = std::min(0.5, p.ratio_small + 0.01);
+                share();
+            }
+            if (fits()) out.rationale.emplace_back("The smaller GPU takes more of the model than usual, to make room for the drafter on the other one.");
+            else p.ratio_small = usual, share();
+        }
     } else {
         p.vram_reserve_large = out.budget.gpu_reserve[0] + driver_margin;
         p.vram_reserve_small = 0;
@@ -596,7 +646,7 @@ void plan_muse(PlacementPlan& out, const WeightIndex& w, const UserRequest& u,
         return deficit;
     };
     out.shortfall = price();
-    for (unsigned batch : {256u, 128u, 64u}) {
+    for (unsigned batch : {512u, 256u, 128u, 64u}) {
         if (!out.shortfall || batch >= p.max_batch) continue;
         p.max_batch = batch;
         out.shortfall = price();
@@ -698,13 +748,13 @@ void plan_generic_dense(PlacementPlan& out, const WeightIndex& w, const UserRequ
     out.backend = std::move(p);
 }
 
-void plan_nemochonk(PlacementPlan& out, const WeightIndex&, const HardwareProfile&,
+void plan_nemochonk(PlacementPlan& out, const WeightIndex&, const HardwareProfile& h,
                     const UserRequest& u, const std::vector<const GpuInfo*>& devices) {
     auto& n = out.needs;
     auto& b = out.budget;
     NemoChonkPlan p;
     p.max_ctx = u.context;
-    const unsigned requested = std::min(u.max_batch ? u.max_batch : 1024u, u.context);
+    const unsigned requested = std::min(u.max_batch ? u.max_batch : 2048u, u.context);
     p.max_batch = requested;
     const Bytes kv = n.kv_per_token * u.context;
     const auto scratch_for = [&](unsigned batch) -> Bytes {
@@ -734,7 +784,7 @@ void plan_nemochonk(PlacementPlan& out, const WeightIndex&, const HardwareProfil
     p.gpu_ids = b.gpu_ids;
 
     // Step prefill batch down automatically if primary VRAM is tight at long context.
-    for (unsigned cand : {512u, 256u}) {
+    for (unsigned cand : {1024u, 512u, 256u}) {
         if (min_required <= b.gpu_available[0] || cand >= p.max_batch) continue;
         p.max_batch = cand;
         scratch = scratch_for(p.max_batch);
@@ -761,6 +811,18 @@ void plan_nemochonk(PlacementPlan& out, const WeightIndex&, const HardwareProfil
         }
     }
     b.host_mapped = n.mapped;
+    // Long inputs stream cold experts, straight from pinned RAM if there is enough. The file cache keeps the rest, so small PCs pin
+    // nothing and others leave a reserve.
+    const auto ram = std::min(h.total_ram, u.host_limit.value_or(h.total_ram));
+    if (!out.shortfall && ram > 36 * GiB) {
+        const auto free = h.commit_limit ? std::min(h.available_ram, h.available_commit) : h.available_ram;
+        b.host_reserve = std::max(8 * GiB, ram / 8);
+        p.expert_pin_bytes = std::min(n.experts, remaining(remaining(free, h.total_ram - ram), b.host_reserve));
+        for (const auto* gpu : devices) p.expert_pin_bytes = std::min(p.expert_pin_bytes, wddm_pin_budget(h, *gpu, ram));
+        b.host_pinned = p.expert_pin_bytes;
+        if (p.expert_pin_bytes)
+            out.rationale.emplace_back("Up to " + std::to_string(p.expert_pin_bytes / MiB) + " MiB of experts are also pinned in RAM for long inputs.");
+    }
     out.gpu_weights = std::accumulate(b.gpu_weights.begin(), b.gpu_weights.end(), Bytes{});
     out.host_weights = cold + (n.mapped > n.experts ? n.mapped - n.experts : 0);
     out.runnable = !out.shortfall;
@@ -829,7 +891,8 @@ PlacementPlan make_plan(const HardwareProfile& h, const CalibrationProfile* c, c
                         const UserRequest& u) {
     if (u.muse_ratio_small && !valid_split_ratio(*u.muse_ratio_small))
         throw std::invalid_argument("dense split ratio must be in [0.20, 0.50]");
-    if (!u.context || u.context > 262144 || u.max_batch > 4096 ||
+    if (u.context > max_context(w)) throw std::invalid_argument(context_too_long(w, u.context));
+    if (!u.context || u.max_batch > 4096 ||
         (u.threads && (!*u.threads || *u.threads > 128)) || u.prompt_tokens > u.context || u.draft_topk < 1 ||
         u.draft_topk > 64 || (u.primary && *u.primary < 0) || (u.secondary && *u.secondary < -1) ||
         (u.primary && u.secondary && *u.primary == *u.secondary))

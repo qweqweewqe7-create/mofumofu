@@ -6,7 +6,7 @@
 
 **Windows에서 AMD Radeon RDNA 4 GPU로 GGUF 모델을 실행하는 네이티브 추론 엔진. 웹 UI와 OpenAI 호환 API를 내장했습니다.**
 
-[![릴리스 v0.2.1](https://img.shields.io/badge/release-v0.2.1-f0604d)](https://github.com/qweqweewqe7-create/mofumofu/releases/tag/v0.2.1)
+[![릴리스 v0.2.2](https://img.shields.io/badge/release-v0.2.2-f0604d)](https://github.com/qweqweewqe7-create/mofumofu/releases/tag/v0.2.2)
 ![Windows x64](https://img.shields.io/badge/Windows-x64-0078d4)
 ![AMD RDNA 4 gfx1200 / gfx1201](https://img.shields.io/badge/AMD_RDNA_4-gfx1200%2F1201-c8102e)
 ![ROCm 10.4 포함](https://img.shields.io/badge/ROCm_10.4-bundled-2d7d46)
@@ -14,7 +14,7 @@
 
 [English](README.md) | **한국어**
 
-**[v0.2.1 다운로드](https://github.com/qweqweewqe7-create/mofumofu/releases/tag/v0.2.1)** · [빠른 시작](#빠른-시작) · [성능](#성능) · [지원 모델](#지원-모델) · [현재 한계](#현재-한계)
+**[v0.2.2 다운로드](https://github.com/qweqweewqe7-create/mofumofu/releases/tag/v0.2.2)** · [빠른 시작](#빠른-시작) · [성능](#성능) · [지원 모델](#지원-모델) · [현재 한계](#현재-한계)
 
 </div>
 
@@ -29,13 +29,13 @@
 - **16GB GPU 한 장으로도 빠릅니다.** RX 9070 XT 한 장에서 MTP를 켠 Gemma 4 26B A4B가 **291 tok/s**를 냅니다. 같은 입력에서 가장 빠른 `llama.cpp` 설정은 222 tok/s입니다.
 - **64GB PC에 맞춘 자체 MoE 엔진.** 내장 `qwen4exp` 엔진이 16GB GPU 한 장에서 드래프트를 켠 **Qwen4-35B-A3B**를 **155 tok/s**, **Qwen3.8-Flash-Next(QFN)** 를 **95 tok/s**로 돌립니다. RDNA 4 GPU를 한 장 더하면 QFN은 **126 tok/s**가 됩니다.
 - **일반 채팅에서도 투기적 디코딩이 동작합니다.** Gemma 4·Qwen4·NemoChonk의 MTP와 Muse-Glimmer·QFN의 DFlash-2 모두 `temperature`, `top_k`, `top_p`, `min_p`, `repeat_penalty` 설정에서 작동하며, 정확한 기각 샘플링으로 원본 모델의 출력 분포를 유지합니다.
-- **도구 호출과 이미지 입력.** OpenAI API가 모든 채팅 모델에서 `tool_calls`로 답하며(스트리밍 포함) Open WebUI 같은 클라이언트와 함께 쓸 수 있습니다. `--mmproj`를 지정하면 **Gemma 4 26B·31B**, **Qwen4-35B-A3B**, **Qwen3.8-Flash-Next**, **Muse-Glimmer**, **NemoChonk**가 이미지도 읽습니다.
-- **긴 문맥을 설정해도 짧은 대화가 느려지지 않습니다.** Gemma 4 26B는 `--ctx 262144`에서도 4K 입력 기준 **174 tok/s**를 유지하며 대화가 길어질 때만 KV 메모리를 늘립니다. RX 9070 XT + RX 9060 XT 혼합 듀얼 GPU도 지원합니다.
+- **도구 호출, JSON 출력, 이미지 입력.** OpenAI API가 `tool_calls`와 문법 제약 `response_format`(`json_object` / `json_schema`)을 스트리밍 포함 지원하며 Open WebUI 같은 클라이언트와 함께 쓸 수 있습니다. `--mmproj`를 지정하면 **Gemma 4 26B·31B**, **Qwen4-35B-A3B**, **Qwen3.8-Flash-Next**, **Muse-Glimmer**, **NemoChonk**가 이미지도 읽습니다.
+- **최대 512K~1M 초장문 고속 처리.** 문맥 상한이 각 모델 GGUF 최대치(최대 1M)까지 열렸습니다. 단일 RX 9070 XT에서 **Qwen4-35B-A3B**가 **500K 입력에서도 4,325 tok/s PP · 138~142 tok/s TG**를 유지하며, **Gemma 4 26B** Elastic KV는 `--ctx 262144`에서도 4K 기준 **174 tok/s**를 유지합니다. RX 9070 XT + RX 9060 XT 혼합 듀얼 GPU도 지원합니다.
 - **약 66MB ZIP 하나면 끝.** 엔진, 웹 UI, API 서버, ROCm 10.4 런타임, Visual C++ 런타임이 모두 들어 있어 별도 툴킷을 설치할 필요가 없습니다.
 
 ## 빠른 시작
 
-1. [v0.2.1 릴리스](https://github.com/qweqweewqe7-create/mofumofu/releases/tag/v0.2.1)에서 **`mofu-0.2.1-win64-rdna4-standalone.zip`** (약 66MB)을 받아 압축을 풉니다. 최신 AMD 그래픽 드라이버만 있으면 바로 실행됩니다. *(코드 서명이 없어 첫 실행 시 Windows SmartScreen 경고가 한 번 뜰 수 있습니다.)*
+1. [v0.2.2 릴리스](https://github.com/qweqweewqe7-create/mofumofu/releases/tag/v0.2.2)에서 **`mofu-0.2.2-win64-rdna4-standalone.zip`** (약 66MB)을 받아 압축을 풉니다. 최신 AMD 그래픽 드라이버만 있으면 바로 실행됩니다. *(코드 서명이 없어 첫 실행 시 Windows SmartScreen 경고가 한 번 뜰 수 있습니다.)*
 2. GGUF 모델을 준비합니다(ZIP에는 모델이 들어 있지 않습니다). 16GB GPU 한 장이라면 [`gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf`](https://huggingface.co/unsloth/gemma-4-26B-A4B-it-qat-GGUF/blob/main/gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf)로 시작하는 것을 권합니다.
 3. 압축을 푼 폴더에서 PowerShell을 엽니다.
 
@@ -104,16 +104,18 @@ MTP와 DFlash-2는 샘플링을 켠 일반 채팅에서도 동작합니다. `tem
 |---|---|---:|---:|---:|
 | **Gemma 4 26B A4B** + MTP | 단일 | 42K | 4,357 | **246~255** |
 | | | 177K | 1,747 | **143~154** |
-| **Qwen4-35B-A3B** + MTP | 단일 | 44K | 4,099 | **122~147** |
-| | | 184K | 1,982 | **101~115** |
+| **Qwen4-35B-A3B** + MTP *(0.2.2)* | 단일 | 44K | 6,069 | **178~179** |
+| | | 184K | 5,443 | **155~156** |
+| | | 500K | 4,325 | **138~142** |
 | **Qwen3.8-Flash-Next** + DFlash-2 | 단일 | 44K | 2,058 | **54~63** |
 | | | 184K | 1,244 | **53~60** |
 | | 듀얼 | 44K | 2,092 | **74~85** |
 | | | 184K | 1,250 | **70~77** |
-| **NemoChonk-Nano-95B** + MTP | 듀얼 | 34K | 1,022 | **64~73** |
-| | | 143K | 1,133 | **70** |
+| **NemoChonk-Nano-95B** + MTP *(0.2.2)* | 단일 | 500K | 1,069 | **64~65** |
+| | 듀얼 | 256K | 1,255 | **73~75** |
+| | | 500K | 1,156 | **66~67** |
 
-`--ctx 262144`에서 쟀고, TG 범위는 긴 입력 직후의 첫 답과 짧은 후속 질문의 답입니다. 0.2.0에서 드래프트 없이 잰 값은 Gemma 4 26B 256K 입력 106, Muse-Glimmer 듀얼 256K 입력 29.9, DeepSeek-V4.1-Flash 듀얼 128K 입력 18.4 tok/s입니다.
+500K 행은 `--ctx 524288`, 나머지 행은 `--ctx 262144`(Qwen4 44K/184K는 200K) 기준이며 TG 범위는 첫 답과 재사용/후속 답입니다. 0.2.0에서 드래프트 없이 잰 값은 Gemma 4 26B 256K 입력 106, Muse-Glimmer 듀얼 256K 입력 29.9, DeepSeek-V4.1-Flash 듀얼 128K 입력 18.4 tok/s입니다.
 
 - **Elastic KV (Gemma 4 26B)**: 비어 있는 KV 메모리를 모델 가중치에 빌려주고 대화가 길어질 때만 돌려받아, `--ctx`를 크게 잡아도 짧은 대화가 느려지지 않습니다.
 - **4비트 압축 KV (DeepSeek-V4.1-Flash)**: 131,072토큰 분량의 KV 캐시와 인덱스 키를 **115MiB**에 저장합니다.
@@ -158,7 +160,11 @@ OpenAI Python SDK에서는 `base_url="http://127.0.0.1:8080/v1"`을 지정합니
 <details>
 <summary>요청 호환 범위와 브라우저 접근</summary>
 
-**요청:** `content`는 문자열, `null`, `text` 배열을 지원하며 `--mmproj` 사용 시 `image_url`도 넣을 수 있습니다. 이미지는 `data:image/...;base64,` 형식이어야 하며 Windows가 읽을 수 있는 형식(JPEG, PNG, WebP, GIF, BMP, TIFF, 코덱이 있으면 HEIC)을 모두 받습니다. 외부 링크를 서버가 내려받지는 않습니다. `developer` 역할은 `system`으로 처리되고, `max_completion_tokens`가 `max_tokens`보다 우선합니다. `tools`와 `tool_choice`(`auto`, `none`, `required`, 특정 함수)는 모델마다 정해진 호출 형식으로 동작하고, 결과는 `tool` 메시지로 돌려줍니다. 답변의 생각 부분은 `reasoning_content`로 나옵니다. 1이 아닌 `n`과 JSON 출력 형식은 이유와 함께 `400`을 반환합니다. 응답의 `timings`에는 속도, TTFT, KV 재사용, 드래프트 통계가 포함됩니다.
+**요청:** `content`는 문자열, `null`, `text` 배열을 지원하며 `--mmproj` 사용 시 `image_url`도 넣을 수 있습니다. 이미지는 `data:image/...;base64,` 형식이어야 하며 Windows가 읽을 수 있는 형식(JPEG, PNG, WebP, GIF, BMP, TIFF, 코덱이 있으면 HEIC)을 모두 받습니다. 외부 링크를 서버가 내려받지는 않습니다. `developer` 역할은 `system`으로 처리되고, `max_completion_tokens`가 `max_tokens`보다 우선합니다. `tools`와 `tool_choice`(`auto`, `none`, `required`, 특정 함수)는 모델마다 정해진 호출 형식으로 동작하고, 결과는 `tool` 메시지로 돌려줍니다. 답변의 생각 부분은 `reasoning_content`로 나옵니다. `n`은 1이어야 합니다. 응답의 `timings`에는 속도, TTFT, KV 재사용, 드래프트 통계가 포함됩니다.
+
+**JSON 출력:** `/v1/chat/completions`의 `response_format`에 `{"type":"json_object"}` 또는 `{"type":"json_schema","json_schema":{"name":"reply","strict":true,"schema":{...}}}`를 지정할 수 있습니다. 웹 UI 설정에서 **Text**와 **JSON object**를 선택할 수 있습니다. JSON Schema v1은 기본 타입과 nullable 타입 배열, 객체 필드와 필수 키, `additionalProperties`, `items`, `minItems`, `maxItems`, `enum`, `const`, 로컬 `$ref`와 `$defs`, `anyOf`, 타입이 겹치지 않거나 필수 구분 필드로 나뉘는 `oneOf`를 지원합니다. 허용된 모든 `strict` 설정에서 스키마를 적용합니다. 잘못되었거나 지원 범위를 벗어난 스키마는 HTTP 400을 반환하며, 오류에 `error.param`과 JSON Pointer를 담습니다.
+
+JSON 출력에서는 `stop`을 비우고 도구를 끕니다. 메시지에 원하는 JSON의 역할과 필드의 의미를 적어 모델에 전달할 수 있습니다. 현재 백엔드는 대상 모델의 로짓으로 제약 샘플링을 수행합니다. 추론 텍스트는 별도 채널로 전달되며, `finish_reason: "stop"`은 완성된 JSON 값을 보장합니다. `"length"`는 생성 도중 토큰 한도에 도달했을 수도 있습니다. 스키마는 256 KiB, 중첩은 64단계, 컨테이너마다 멤버와 항목은 4,096개, 키는 16 KiB, 숫자 표기는 1,024바이트, JSON 본문은 1 MiB까지 허용됩니다.
 
 **브라우저 접근:** `--api-key`가 없으면 자체 웹 UI와 루프백 출처(`localhost`, `127.x`, `[::1]`)의 브라우저 요청만 허용하며, 다른 사이트 요청이나 `localhost`/IP가 아닌 `Host`는 `403`으로 거부합니다. 다른 페이지를 허용하려면 `--allow-origin http://mypc.lan:8080`(`*`는 전체 허용)을 지정하세요. `--api-key`를 켜면 키를 보내는 모든 출처를 허용합니다. `curl`이나 SDK처럼 `Origin` 헤더가 없는 클라이언트에는 `Host` 검사만 적용됩니다.
 
@@ -183,7 +189,7 @@ OpenAI Python SDK에서는 `base_url="http://127.0.0.1:8080/v1"`을 지정합니
 .\mofu.exe serve $model --draft D:\models\mtp-gemma-4-26B-A4B-it.gguf --ctx 262144
 ```
 
-이미 호환 ROCm 런타임(`amdhip64_7.dll`)이 `PATH`에 있고 [Visual C++ 재배포 패키지](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist)가 설치되어 있다면 더 가벼운 **`mofu-0.2.1-win64-rdna4-bin.zip`** (약 15MB)을 받아도 됩니다. 전체 CLI 옵션과 하드웨어 세부 설명은 [영문 README](README.md#reference)를 참고하세요.
+이미 호환 ROCm 런타임(`amdhip64_7.dll`)이 `PATH`에 있고 [Visual C++ 재배포 패키지](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist)가 설치되어 있다면 더 가벼운 **`mofu-0.2.2-win64-rdna4-bin.zip`** (약 15MB)을 받아도 됩니다. 전체 CLI 옵션과 하드웨어 세부 설명은 [영문 README](README.md#reference)를 참고하세요.
 
 ## 현재 한계
 
@@ -191,7 +197,7 @@ OpenAI Python SDK에서는 `base_url="http://127.0.0.1:8080/v1"`을 지정합니
 - **메모리:** Gemma 4 31B는 16GB GPU 한 장에 들어가지 않습니다. 연산용 GPU에 모니터가 연결돼 있으면 가용 VRAM이 줄어듭니다.
 - **투기적 디코딩:** MTP, DFlash-2, Gemma 4 `--draft-lookup`은 샘플링과 함께 작동합니다. 다른 모델의 프롬프트 조회는 `temperature 0`, `repeat_penalty 1`에서만 동작합니다.
 - **이미지:** DeepSeek과 Generic Dense는 미지원입니다. `mofu serve`(웹 UI, API)에서만 쓸 수 있고, 음성과 영상은 받지 않습니다.
-- **API 및 동시 요청:** JSON 출력 형식은 미지원입니다. 요청들이 KV 캐시 하나를 공유해 한 번에 하나씩 처리되며, 아주 긴 문서를 처음 읽을 때는 몇 분 걸릴 수 있습니다.
+- **API 및 동시 요청:** 요청들이 KV 캐시 하나를 공유해 한 번에 하나씩 처리됩니다. 아주 긴 문서를 처음 읽을 때는 몇 분 걸릴 수 있습니다.
 
 ## 소스 빌드
 

@@ -16,6 +16,7 @@ struct Options {
     unsigned context = 8192;
     int batch = 4096;                         // Most tokens of a long input that run together.
     bool draft = true;                        // Load the draft layer if the file has one.
+    bool kv_q8 = false;                       // Keys and values of the attention layers in Q8_0 instead of FP16.
     std::filesystem::path drafter;            // A DFlash-2 drafter (GGUF) to use instead.
     rdna4::Bytes reserve = 1024 * rdna4::MiB; // VRAM to leave free.
     rdna4::Bytes expert_vram = 0;             // Limit for experts in VRAM. 0: what is left.

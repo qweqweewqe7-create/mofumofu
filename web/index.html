@@ -52,6 +52,9 @@
     <aside class="side" id="side">
       <h3>System prompt</h3>
       <textarea id="sys" placeholder="Optional instructions for the assistant"></textarea>
+      <div class="response-format"><label for="responseFormat">Response format</label>
+        <select id="responseFormat"><option value="text">Text</option><option value="json_object">JSON object</option></select>
+      </div>
       <h3>Sampling</h3>
       <div class="presets"><button class="btn sm" data-preset="greedy">Greedy</button><button class="btn sm" data-preset="balanced">Balanced</button><button class="btn sm" data-preset="creative">Creative</button></div>
       <div id="fields"></div>

@@ -17,6 +17,7 @@ struct NemoChonkOptions {
     Bytes vram_reserve_secondary = 3072 * MiB;
     Bytes expert_cache_primary = 0;   // 0 = auto-fill remaining budget
     Bytes expert_cache_secondary = 0; // 0 = auto-fill remaining budget
+    Bytes expert_pin = 0;             // pinned RAM for copies of experts, 0 = none
     runtime::HeterogeneousLayerCost expert_cost; // seed estimates, override from calibration
     uint32_t max_batch = 1024;
     uint32_t cpu_threads = 16;

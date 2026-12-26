@@ -180,7 +180,8 @@ struct ArRing {
 // directions run concurrently (same wire bytes and arithmetic: bitwise identical to duplex = false). Both ranks
 // must use the same setting (the slice count is part of the signal protocol).
 bool launch_tp2_allreduce_q8_wide(
-    hipStream_t stream, const ArRing & ring, int slot, int token, float * data, int64_t n_elems, bool duplex = true);
+    hipStream_t stream, const ArRing & ring, int slot, int token, float * data, int64_t n_elems, bool duplex = true,
+    int max_blocks = kArQ8MaxBlocks);
 
 // Fused TP2 BF16 AllReduce + post_norm(proj) + residual add + next_pre_norm -> Q8_1 / F16, one block per row
 // (M <= kArFusedMaxRows, M * dim <= kArBf16MaxElems, dim % 256 == 0, dim <= 8192). Bitwise identical to

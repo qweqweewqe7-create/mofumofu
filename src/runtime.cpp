@@ -49,6 +49,27 @@ std::string_view identify(const ModelSpec& m) {
     return "unknown";
 }
 
+std::string unsupported_model(const ModelSpec& m) {
+    std::string s="unsupported model: architecture '"+m.architecture+"', "+std::to_string(m.layers)+
+        " layers, hidden size "+std::to_string(m.hidden);
+    if(m.experts) s+=", "+std::to_string(m.experts)+" experts";
+    return s+"\n"
+        "Supported models: Gemma 4 26B A4B, Gemma 4 31B, Qwen4-35B-A3B, Qwen3.8-Flash-Next, Muse-Glimmer-1.5-30B,\n"
+        "NemoChonk-Nano-95B, DeepSeek-V4.1-Flash, and dense models with architecture llama, qwen2, qwen3 or mistral.";
+}
+
+unsigned max_context(const WeightIndex& w) {
+    const auto family=identify(w.model);
+    if(!qwen4exp_family(family) && family!="muse-glimmer-30b" && family!="nemochonk-nano-95b") return base_context;
+    const auto it=w.metadata.find(w.model.architecture+".context_length");
+    if(it==w.metadata.end() || !(it->second>base_context)) return base_context;
+    return it->second<longest_context?unsigned(it->second):longest_context;
+}
+std::string context_too_long(const WeightIndex& w, unsigned context) {
+    return "--ctx "+std::to_string(context)+" is too long: "+std::string(identify(w.model))+" supports up to "+
+        std::to_string(max_context(w))+" tokens";
+}
+
 ExecutionPlan plan(const WeightIndex& w, Budget b) {
     // Capacity lower bound only. Does not imply a valid kernel or physical placement.
     Bytes gpu=std::min(b.gpu,w.bytes);

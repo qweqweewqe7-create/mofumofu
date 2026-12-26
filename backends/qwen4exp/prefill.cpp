@@ -153,7 +153,7 @@ void EngineImpl::batch_attention(const Layer& y, int pos, int M) {
         int chunks = (end + kChunkPools * kPool - 1) / (kChunkPools * kPool);
         const int* list = nullptr;
         if (end / kPool > kPicked) {
-            launch_pools(s, y.attention, step, w.index_q + std::size_t(first) * kIndexHeads * kIndexDim, batch_score_, batch_list_, count, end);
+            launch_pools(s, y.attention, step, w.index_q + std::size_t(first) * kIndexHeads * kIndexDim, batch_score_, batch_list_, count, end, nullptr, [&] { mark("batch attn pool scores"); });
             list = batch_list_;
             chunks = kListed / kChunkPools;
             mark("batch attn pools");

@@ -25,6 +25,7 @@ struct UserRequest {
     std::string model_hash;
     std::span<const ModelSplitRecord> verified_splits;
     bool reproducible = false, fitq = false;
+    bool images = false; // An image encoder is loaded beside the model.
     int gemma_ff0_blocks{-1}, gemma_vocab0{-1}, gemma_swa_kv0{-1}, gemma_glb_kv0{-1};
 };
 
@@ -97,6 +98,7 @@ struct DeepSeekPlan {
 struct Qwen4ExpPlan {
     int gpu{-1};
     unsigned context{}, prefill_chunk{};
+    bool kv_q8{}; // Keys and values in Q8_0 instead of FP16.
     Bytes vram_reserve_bytes{}, expert_cache_bytes{};
     // Host memory for experts, pinned and all of it. Experts without room there and in VRAM stay in the file.
     Bytes host_pinned_bytes{}, host_arena_bytes{};
@@ -117,6 +119,7 @@ struct NemoChonkPlan {
     unsigned max_ctx{}, max_batch{};
     Bytes vram_reserve_primary{}, vram_reserve_secondary{};
     Bytes expert_cache_primary{}, expert_cache_secondary{};
+    Bytes expert_pin_bytes{}; // RAM for pinned copies of experts, which a GPU reads without staging
 };
 
 // Standard dense decoders (backends/generic): single GPU or asymmetric TP2 (rank 0 = small GPU).

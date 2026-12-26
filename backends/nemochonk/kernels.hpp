@@ -5,6 +5,7 @@
 #include "../muse_glimmer/kv_q8.hpp"
 #include <hip/hip_runtime.h>
 #include <cstdint>
+#include <functional>
 
 namespace nc {
 
@@ -270,7 +271,8 @@ void launch_indexer_topk(
     float * score_scratch,    // [M, max_kv]
     int32_t pos, int32_t M, int32_t top_k,
     const DecodeStepArgs* step = nullptr, int32_t context = 0,
-    void * select_scratch = nullptr);
+    void * select_scratch = nullptr,
+    const std::function<void()> & scored = {}); // called between the score and the selection launches
 
 // NoPE MQA attention (D=256, 16 Q heads, 1 KV head, scale=1/16). If sparse_idx != nullptr, attends only to top_k keys.
 // Optional partial_scratch ([32 * min(M,4) * 16 * 258] floats) enables Split-K FlashDecoding for M <= 4.

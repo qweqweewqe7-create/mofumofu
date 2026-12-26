@@ -28,6 +28,7 @@
 #include <charconv>
 #include <exception>
 #include <fstream>
+#include <functional>
 #include <sstream>
 #include <memory>
 #include <limits>
@@ -124,7 +125,13 @@ public:
 
     static double elapsed(hipEvent_t first, hipEvent_t last) {
         float ms = 0;
-        hip_require(hipEventElapsedTime(&ms, first, last), "read profile events");
+        auto status = hipEventElapsedTime(&ms, first, last);
+        if (status == hipErrorNotReady) { // The host can be ahead of the last marker of a stream.
+            hip_require(hipEventSynchronize(first), "wait for profile event");
+            hip_require(hipEventSynchronize(last), "wait for profile event");
+            status = hipEventElapsedTime(&ms, first, last);
+        }
+        hip_require(status, "read profile events");
         return ms;
     }
 
@@ -233,6 +240,13 @@ static size_t configured_pin_limit() {
         return mib ? mib * MiB : 2 * MiB * 1024;
     }();
     return bytes;
+}
+
+// Of the planned pinned memory for experts. MOFU_NEMO_PIN_MIB caps all pins, and the staging buffers go first.
+static size_t pinned_expert_budget(size_t planned, size_t record) {
+    if (env_long("MOFU_NEMO_PIN_ARENA", 1, 0, 1) == 0) return 0;
+    const char* cap = std::getenv("MOFU_NEMO_PIN_MIB");
+    return pin_budget(planned, cap && *cap ? configured_pin_limit() : 0, 2 * MiB * 1024, record);
 }
 
 static hipError_t nemo_host_malloc(void** ptr, size_t bytes, unsigned flags = 0, bool optional = false) {
@@ -595,6 +609,105 @@ struct LayerWeights {
     // Routed MXFP4 experts (mmap host pointers -> zero copy!)
     const block_mxfp4 * host_up_exps = nullptr;   // [512, 4096, 768/32]
     const block_mxfp4 * host_down_exps = nullptr; // [512, 768, 4096/32]
+    // Pinned copies [512] of whole experts, null where there is none: up, then down from pinned_down_at on.
+    const std::atomic<const uint8_t *> * pinned = nullptr;
+    size_t pinned_down_at = 0;
+    const uint8_t * pinned_exp(size_t e) const { return pinned ? pinned[e].load(std::memory_order_acquire) : nullptr; }
+    const block_mxfp4 * up_exp(size_t e, size_t blocks) const {
+        const auto* p = pinned_exp(e);
+        return p ? reinterpret_cast<const block_mxfp4*>(p) : host_up_exps + e * blocks;
+    }
+    const block_mxfp4 * down_exp(size_t e, size_t blocks) const {
+        const auto* p = pinned_exp(e);
+        return p ? reinterpret_cast<const block_mxfp4*>(p + pinned_down_at) : host_down_exps + e * blocks;
+    }
+};
+
+// Pinned copies of experts as they are in the file, so that a GPU reads them without a detour. Windows needs seconds to pin tens of
+// GiB, so threads of its own make them while steps run, and an expert counts once its copy is complete. Copies stay until the end.
+// The pieces are not part of the pin ledger: the planner sets their size.
+class PinnedExperts {
+public:
+    using Copy = std::function<void(int, uint8_t*)>; // Writes the record of an expert.
+
+    explicit PinnedExperts(size_t experts) : at_(experts) {}
+    PinnedExperts(const PinnedExperts&) = delete;
+    PinnedExperts& operator=(const PinnedExperts&) = delete;
+    ~PinnedExperts() {
+        stop_ = true;
+        threads_.clear();
+        for (auto* p : pieces_) (void)hipHostFree(p);
+    }
+    const std::atomic<const uint8_t*>* layer(size_t first) const { return at_.data() + first; }
+
+    // Copies the first of `ids`, as many as fit into `budget` and as Windows allows.
+    void start(int device, std::vector<int> ids, size_t record, size_t budget, Copy copy) {
+        routed_ = ids.size();
+        ids.resize(std::min(ids.size(), budget / record));
+        ids_ = std::move(ids);
+        record_ = record;
+        copy_ = std::move(copy);
+        pieces_.reserve(ids_.size() / ((kPiece - kGap) / record_) + 1);
+        begin_ = ProfileClock::now();
+        working_ = kThreads;
+        for (int i = 0; i < kThreads; ++i) threads_.emplace_back([this, device] { run(device); });
+    }
+
+private:
+    static constexpr int kThreads = 4;
+    // A copy may not cross pieces, so that records of two pieces must never look adjacent.
+    static constexpr size_t kPiece = 256 * MiB, kGap = 4096;
+
+    static bool room(size_t bytes) {
+#ifdef _WIN32
+        MEMORYSTATUSEX status{};
+        status.dwLength = sizeof(status);
+        if (GlobalMemoryStatusEx(&status)) {
+            const size_t reserve = std::max<size_t>(4096 * MiB, status.ullTotalPhys / 8);
+            return std::min(status.ullAvailPhys, status.ullAvailPageFile) >= reserve + bytes;
+        }
+#endif
+        return false;
+    }
+    void run(int device) noexcept {
+        const size_t each = (kPiece - kGap) / record_;
+        if (hipSetDevice(device) != hipSuccess) stop_ = true;
+        while (!stop_) {
+            const size_t first = next_.fetch_add(each), n = first < ids_.size() ? std::min(each, ids_.size() - first) : 0;
+            if (!n) break;
+            void* piece = nullptr;
+            {
+                std::lock_guard lock(mutex_);
+                // The plan is older than what other programs have taken since.
+                if (stop_ || !room(kPiece) || hipHostMalloc(&piece, n * record_ + kGap, hipHostMallocPortable) != hipSuccess) {
+                    stop_ = true;
+                    break;
+                }
+                pieces_.push_back(piece);
+            }
+            for (size_t i = 0; i < n && !stop_; ++i) {
+                auto* to = static_cast<uint8_t*>(piece) + i * record_;
+                copy_(ids_[first + i], to);
+                at_[size_t(ids_[first + i])].store(to, std::memory_order_release);
+                count_.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+        if (working_.fetch_sub(1) == 1)
+            std::fprintf(stderr, "[mofu] nemochonk: %zu of %zu experts in pinned RAM (%.1f GiB, %.1f s in the background)\n", count_.load(),
+                         routed_, double(count_ * record_) / double(1024 * MiB), profile_ms(ProfileClock::now() - begin_) * 1e-3);
+    }
+
+    std::vector<std::atomic<const uint8_t*>> at_; // [layers * experts]
+    std::vector<int> ids_;
+    size_t record_ = 0, routed_ = 0;
+    Copy copy_;
+    ProfileClock::time_point begin_;
+    std::atomic<size_t> next_{0}, count_{0};
+    std::atomic<int> working_{0};
+    std::atomic<bool> stop_{false};
+    std::mutex mutex_;
+    std::vector<void*> pieces_;
+    std::vector<std::jthread> threads_;
 };
 
 struct ExpertSlotLoc {
@@ -652,12 +765,16 @@ struct ModelState {
 
     // Moves whole experts between RAM and the slots of both GPUs. Pruned slots differ in size and use promote_compact().
     // At most this many a step, by GPU: the second one often sits on a narrow link.
-    static constexpr int kMoves[2] = {16, 2}, kMovePlaces = 40;
+    static constexpr int kMoves[2] = {16, 2}, kPromotions = 2, kMovePlaces = 40;
+    static constexpr size_t kMaxFree = 8;
     std::unique_ptr<ExpertUse> use;
     uint8_t* move_staging = nullptr;
     std::vector<uint8_t> moving;
     std::vector<ExpertMove> moves;
-    std::unique_ptr<ExpertMover> mover; // Its thread reads the rest of this.
+    bool promote_hot = true;            // MOFU_NEMO_PROMOTE=0 disables.
+    std::vector<int> free_slots;        // Of GPU 1, left by experts that went to GPU 0.
+    std::unique_ptr<PinnedExperts> pinned; // Its threads read the weights.
+    std::unique_ptr<ExpertMover> mover;    // Its thread reads the rest of this.
 
     void start_mover() {
         if (nemo_host_malloc(reinterpret_cast<void**>(&move_staging), size_t(kMovePlaces) * pair_bytes, hipHostMallocPortable) != hipSuccess) {
@@ -666,31 +783,66 @@ struct ModelState {
             return;
         }
         use = std::make_unique<ExpertUse>(cfg.n_layers, cfg.n_expert);
+        promote_hot = env_long("MOFU_NEMO_PROMOTE", 1, 0, 1) != 0;
         moving.assign(exp_table.size(), 0);
         mover = std::make_unique<ExpertMover>(std::array{dev0, dev1}, move_staging, pair_bytes, kMovePlaces, [this](int id, uint8_t* to) {
             const auto& lw = layers[id / cfg.n_expert];
+            const size_t n_blk = size_t(cfg.n_ff_exp[3]) * (cfg.moe_latent_size / QK_MXFP4), expert = size_t(id % cfg.n_expert);
+            pack_mxfp4_split_plane(to, lw.up_exp(expert, n_blk), n_blk);
+            pack_mxfp4_split_plane(to + up_bytes, lw.down_exp(expert, n_blk), n_blk);
+        });
+    }
+
+    void pin_experts(std::vector<int> ids, size_t budget) {
+        pinned = std::make_unique<PinnedExperts>(exp_table.size());
+        for (int il = 0; il < cfg.n_layers; ++il)
+            if (cfg.is_moe(il)) layers[il].pinned = pinned->layer(size_t(il) * cfg.n_expert), layers[il].pinned_down_at = up_bytes;
+        pinned->start(dev0, std::move(ids), pair_bytes, budget, [this](int id, uint8_t* to) {
+            const auto& lw = layers[id / cfg.n_expert];
             const size_t n_blk = size_t(cfg.n_ff_exp[3]) * (cfg.moe_latent_size / QK_MXFP4), first = size_t(id % cfg.n_expert) * n_blk;
-            pack_mxfp4_split_plane(to, lw.host_up_exps + first, n_blk);
-            pack_mxfp4_split_plane(to + up_bytes, lw.host_down_exps + first, n_blk);
+            std::memcpy(to, lw.host_up_exps + first, cfg.expert_up_bytes(3));
+            std::memcpy(to + up_bytes, lw.host_down_exps + first, cfg.expert_down_bytes(3));
         });
     }
 
     // Between two steps: no kernel reads a slot.
     void move_experts() {
         mover->collect([&](const ExpertMover::Copy& c) {
-            exp_table[c.expert] = {int8_t(c.gpu), c.slot};
+            auto& at = exp_table[c.expert];
+            if (at.gpu == 1) free_slots.push_back(at.slot); // It ran there until now.
+            at = {int8_t(c.gpu), c.slot};
             moving[c.expert] = 0;
         });
-        const int room = mover->room(), second = exp_slots[1] ? std::min(kMoves[1], room) : 0;
-        pick_moves(use->scores(), [&](int id) { return moving[id] ? -2 : int(exp_table[id].gpu); },
-                   {exp_slots[0] ? std::min(kMoves[0], room - second) : 0, second}, moves);
-        for (const auto& m : moves) {
-            const int slot = exp_table[m.out].slot;
-            exp_table[m.out] = {};
-            moving[m.in] = 1;
-            mover->add({m.in, m.gpu, slot, static_cast<uint8_t*>(exp_cache_gpu[m.gpu].ptr) + size_t(slot) * pair_bytes});
+        const auto where = [&](int id) { return moving[id] ? -2 : int(exp_table[id].gpu); };
+        const auto send = [&](int id, int gpu, int slot) {
+            moving[id] = 1;
+            mover->add({id, gpu, slot, static_cast<uint8_t*>(exp_cache_gpu[gpu].ptr) + size_t(slot) * pair_bytes});
+        };
+        const auto replace = [&] {
+            for (const auto& m : moves) {
+                const int slot = exp_table[m.out].slot;
+                exp_table[m.out] = {};
+                send(m.in, m.gpu, slot);
+            }
+        };
+        const int room = mover->room();
+        int second = exp_slots[1] ? std::min(kMoves[1], room) : 0, first = exp_slots[0] ? std::min(kMoves[0], room - second) : 0;
+        // GPU 1 costs a round trip a layer, so decoding is faster if what is used most does not stay there. Prefill loses some
+        // percent, as GPU 1 then takes less of it.
+        if (promote_hot && exp_slots[1] && free_slots.size() < kMaxFree) {
+            pick_promotions(use->scores(), where, std::min(kPromotions, first), moves);
+            replace();
+            first -= int(moves.size());
         }
-        if (!moves.empty()) mover->start();
+        for (; second > 0 && !free_slots.empty(); --second) {
+            const int id = most_used_absent(use->scores(), where);
+            if (id < 0) break;
+            send(id, 1, free_slots.back());
+            free_slots.pop_back();
+        }
+        pick_moves(use->scores(), where, {first, second}, moves);
+        replace();
+        mover->start();
     }
 
     // Optional NextN MTP-1 layer (blk.40), with host backing for every expert.
@@ -2146,7 +2298,7 @@ private:
                 const int32_t j = c / up_per_exp;
                 const int32_t r0 = (c % up_per_exp) * kUpChunk;
                 const auto [eid, first, count] = job(j);
-                const auto* up = lw.host_up_exps + size_t(eid) * up_stride + size_t(r0) * nb_in;
+                const auto* up = lw.up_exp(size_t(eid), up_stride) + size_t(r0) * nb_in;
                 float h_tile[Verify ? 2 * kUpChunk : 1];
                 float* h[2] = {Verify ? h_tile : cpu_h_scratch_.data() + size_t(first) * ff + r0,
                                Verify ? h_tile + kUpChunk : nullptr};
@@ -2178,7 +2330,7 @@ private:
                         did_work = true;
                         const int32_t r0 = dc * kDnChunk;
                         const auto [eid, first, count] = job(static_cast<int>(j));
-                        const auto* down = lw.host_down_exps + size_t(eid) * dn_stride + size_t(r0) * nb_ff;
+                        const auto* down = lw.down_exp(size_t(eid), dn_stride) + size_t(r0) * nb_ff;
                         float* y = cpu_y_partials_.data() + size_t(first) * L + r0;
                         const auto* hq = cpu_hq8_scratch_.data() + size_t(first) * nb_ff;
                         if (Verify && count == 2) {
@@ -2229,9 +2381,9 @@ private:
                 int idx = next.fetch_add(1, std::memory_order_relaxed);
                 if (idx >= int(list.size())) break;
                 int b = list[idx], j = groups_.offsets[b];
-                size_t offset = size_t(groups_.active_experts[b]) * ff * (L/QK_MXFP4);
-                run_expert_mxfp4_batch_cpu(*model_->cpu_ops, lw.host_up_exps + offset,
-                    lw.host_down_exps + offset, cpu_x_q8_, cpu_h_scratch_.data() + tid*4096,
+                const size_t e = size_t(groups_.active_experts[b]), blocks = size_t(ff) * (L/QK_MXFP4);
+                run_expert_mxfp4_batch_cpu(*model_->cpu_ops, lw.up_exp(e, blocks),
+                    lw.down_exp(e, blocks), cpu_x_q8_, cpu_h_scratch_.data() + tid*4096,
                     cpu_hq8_scratch_.data() + size_t(j)*(ff/QK_MXFP4), cpu_y_partials_.data() + size_t(j)*L,
                     groups_.token_indices.data()+j, groups_.weights.data()+j, groups_.offsets[b+1]-j,
                     L, ff, cfg.relu_clamp);
@@ -2413,6 +2565,7 @@ private:
 
             struct Chunk {
                 int experts[kStageBatch]{};
+                int unpinned[kStageBatch]{}, n_unpinned = 0; // Places that need the staging buffer.
                 int n_exp = 0, n_routes = 0, n_tiles = 0, n_wmma = 0;
             };
 
@@ -2430,7 +2583,10 @@ private:
                     if (remaining > capacity && chunk.n_routes) break;
                     const int count = std::min(remaining, capacity);
                     const int slot = staged ? chunk.n_exp : table[expert].slot;
-                    if (staged) chunk.experts[chunk.n_exp++] = expert;
+                    if (staged) {
+                        if (!lw.pinned_exp(expert)) chunk.unpinned[chunk.n_unpinned++] = slot;
+                        chunk.experts[chunk.n_exp++] = expert;
+                    }
                     const int offset = chunk.n_routes;
                     for (int j = first; j < first + count; ++j) {
                         if (ordered_buckets()) compact_routes_[chunk.n_routes] = groups_.route_indices[j];
@@ -2469,10 +2625,19 @@ private:
                 if (stage_meta_live_[mbuf])
                     hip_require(hipStreamWaitEvent(copy_s0_, stage_meta_ev_[mbuf], 0), "wait stage metadata");
                 const auto copy_start = Profile && staged ? events->record(copy_s0_) : nullptr;
-                if (staged)
-                    hip_require(hipMemcpyAsync(gpu0_stage_raw_[buf].ptr, h_stage_raw_[buf],
-                                               size_t(chunk.n_exp) * model_->pair_bytes,
-                                               hipMemcpyHostToDevice, copy_s0_), "stage raw h2d");
+                if (staged) {
+                    const size_t record = model_->pair_bytes;
+                    const auto source = [&](int k) {
+                        const auto* p = lw.pinned_exp(chunk.experts[k]);
+                        return p ? p : h_stage_raw_[buf] + size_t(k) * record;
+                    };
+                    for (int k = 0, end; k < chunk.n_exp; k = end) {
+                        const auto* from = source(k);
+                        for (end = k + 1; end < chunk.n_exp && source(end) == from + size_t(end - k) * record;) ++end;
+                        hip_require(hipMemcpyAsync(static_cast<uint8_t*>(gpu0_stage_raw_[buf].ptr) + size_t(k) * record, from,
+                                                   size_t(end - k) * record, hipMemcpyHostToDevice, copy_s0_), "stage raw h2d");
+                    }
+                }
                 hip_require(hipMemcpyAsync(gpu0_tiles_buf_[mbuf].ptr, h_tiles_[mbuf],
                                            size_t(chunk.n_tiles) * sizeof(ExpertBucketTile),
                                            hipMemcpyHostToDevice, copy_s0_), "stage tiles");
@@ -2537,7 +2702,8 @@ private:
             // stay in the pool after the last CPU GEMM has already finished.
             std::conditional_t<Profile, std::atomic<int>, int> cpu_remaining{n_cpu_bkts};
             std::exception_ptr stream_err;
-            const bool stage2 = model_->stage2 && model_->pool->size() > 1 && !stream_bkts.empty() &&
+            const bool packing = std::ranges::any_of(stream_bkts, [&](int b) { return !lw.pinned_exp(groups_.active_experts[b]); });
+            const bool stage2 = packing && model_->stage2 && model_->pool->size() > 1 &&
                                 model_->cpu_ops->isa == CpuMxfp4Isa::Avx512Vnni;
             const unsigned packers = stage2 ? (model_->pool->size() >= 8 && stage_capacity_ > 1 ? 4 : 2) : 1;
             struct StageWork {
@@ -2546,7 +2712,7 @@ private:
             } work;
             std::atomic<unsigned> request{0}, copied{0};
             constexpr unsigned stop = (std::numeric_limits<unsigned>::max)();
-            auto copy_weights = [&](const Chunk& chunk, uint8_t* dst, unsigned tid) {
+            auto copy_weights = [&](const Chunk& chunk, uint8_t* dst, unsigned tid, unsigned threads) {
                 const auto* up = reinterpret_cast<const uint8_t*>(lw.host_up_exps);
                 const auto* down = reinterpret_cast<const uint8_t*>(lw.host_down_exps);
                 auto side = [&](uint8_t* out, const uint8_t* in, size_t bytes) {
@@ -2554,8 +2720,8 @@ private:
                     else std::memcpy(out, in, bytes);
                 };
                 // Each raw plane in the Nano staging buffer is cache-line aligned.
-                for (unsigned pane = tid; pane < 2u * chunk.n_exp; pane += packers) {
-                    const unsigned k = pane / 2;
+                for (unsigned pane = tid; pane < 2u * chunk.n_unpinned; pane += threads) {
+                    const unsigned k = chunk.unpinned[pane / 2];
                     const size_t e = chunk.experts[k];
                     auto* pair = dst + k * model_->pair_bytes;
                     if (pane & 1) side(pair + model_->up_bytes, down + e * raw_dn, raw_dn);
@@ -2569,7 +2735,7 @@ private:
                         request.wait(seen, std::memory_order_acquire);
                         seen = request.load(std::memory_order_acquire);
                         if (seen == stop) break;
-                        copy_weights(*work.chunk, work.dst, tid);
+                        copy_weights(*work.chunk, work.dst, tid, packers);
                         copied.fetch_add(1, std::memory_order_release);
                         copied.notify_one();
                     }
@@ -2585,14 +2751,15 @@ private:
                             wait_host_slot(buf, true);
                             const auto t_pack = Profile ? Clock::now() : Clock::time_point{};
                             const Chunk chunk = build_chunk(stream_bkts, next_stream, consumed, mbuf, true);
-                            if (stage2) {
+                            const bool help = stage2 && chunk.n_unpinned > 1;
+                            if (help) {
                                 copied.store(0, std::memory_order_relaxed);
                                 work = {&chunk, h_stage_raw_[buf]};
                                 request.store(++sequence, std::memory_order_release);
                                 request.notify_all();
                             }
-                            copy_weights(chunk, h_stage_raw_[buf], 0);
-                            if (stage2) {
+                            copy_weights(chunk, h_stage_raw_[buf], 0, help ? packers : 1);
+                            if (help) {
                                 const unsigned helpers = packers - 1;
                                 unsigned done = copied.load(std::memory_order_acquire);
                                 while (done != helpers) {
@@ -2617,9 +2784,9 @@ private:
                     if (idx >= n_cpu_bkts) break;
                     const int b = cpu_bkts[idx];
                     const int j = groups_.offsets[b];
-                    const size_t offset = size_t(groups_.active_experts[b]) * ff * (L / QK_MXFP4);
-                    run_expert_mxfp4_batch_cpu(*model_->cpu_ops, lw.host_up_exps + offset,
-                        lw.host_down_exps + offset, cpu_x_q8_, cpu_h_scratch_.data() + tid * 4096,
+                    const size_t e = size_t(groups_.active_experts[b]);
+                    run_expert_mxfp4_batch_cpu(*model_->cpu_ops, lw.up_exp(e, n_blk),
+                        lw.down_exp(e, n_blk), cpu_x_q8_, cpu_h_scratch_.data() + tid * 4096,
                         cpu_hq8_scratch_.data() + size_t(j) * (ff / QK_MXFP4), cpu_y_partials_.data() + size_t(j) * L,
                         groups_.token_indices.data() + j, groups_.weights.data() + j, groups_.offsets[b + 1] - j,
                         L, ff, cfg.relu_clamp);
@@ -3534,6 +3701,8 @@ private:
                                           static_cast<float *>(idx_w_buf_.ptr), M, 4, D);
                         for (int32_t off = 0; off < M; off += 256) {
                             const int32_t slice = std::min<int32_t>(256, M - off);
+                            hipEvent_t scored = nullptr;
+                            const auto first = Profile && profile_detail_ ? events->record(s0_) : nullptr;
                             launch_indexer_topk(
                                 s0_,
                                 static_cast<const float *>(idx_q_buf_.ptr) + static_cast<size_t>(off) * 512,
@@ -3542,7 +3711,11 @@ private:
                                 static_cast<int32_t *>(idx_topk_buf_.ptr) + static_cast<size_t>(off) * cfg.indexer_top_k,
                                 static_cast<float *>(idx_scores_buf_.ptr),
                                 pos_ + off, slice, cfg.indexer_top_k, graph_step, static_cast<int32_t>(context_),
-                                idx_select_buf_.ptr);
+                                idx_select_buf_.ptr, first ? std::function<void()>([&] { scored = events->record(s0_); }) : nullptr);
+                            if (first) {
+                                events->sum(first, scored, cp->dense_stages[size_t(DenseStage::IndexerScores)]);
+                                events->sum(scored, events->record(s0_), cp->dense_stages[size_t(DenseStage::IndexerSelect)]);
+                            }
                         }
                         sparse_ptr = static_cast<const int32_t *>(idx_topk_buf_.ptr);
                     }
@@ -4385,6 +4558,8 @@ public:
             cache1 = opts_.expert_cache_secondary ? std::min(opts_.expert_cache_secondary, free1) : free1;
             place_cache(1, st->dev1, cache1, draft_limit(1, cache1));
         }
+        if (const auto budget = pinned_expert_budget(opts_.expert_pin, st->pair_bytes); budget && opts_.max_batch >= 64)
+            st->pin_experts(pin_order(ranking, [&](int id) { return cfg.is_moe(id / cfg.n_expert) ? int(st->exp_table[id].gpu) : -2; }), budget);
         if (opts_.inference.placement != rdna4::Placement::Frozen && st->zero_prune == ExpertSlotKind::Dense &&
             st->exp_slots[0] + st->exp_slots[1] > 0)
             st->start_mover();

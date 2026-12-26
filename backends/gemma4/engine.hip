@@ -362,6 +362,7 @@ bool EngineImpl::load(const g4_load_params_t & p, const g4_tune_params_t * tune,
     f16x = setting(t.f16x, "G4_F16X", 1) != 0;
     fp8x = setting(t.fp8x, "G4_FP8X", 0);
     pp_overlap = setting(t.pp_overlap, "G4_PP_OVERLAP", 1) != 0;
+    chunk_attention = setting(-1, "MOFU_G4_PP_ATTN_CHUNKS", 1) != 0;
     pp_chunks = std::clamp(setting(t.pp_chunks, "G4_PP_CHUNKS", 2), 2, DevRankState::kPipeMaxChunks);
     pp_ar_blocks = std::clamp(setting(t.pp_ar_blocks, "G4_PP_AR_BLOCKS", 8), 1, TP2AllReduceRing::kMaxBlocks);
 
@@ -623,6 +624,12 @@ bool EngineImpl::load(const g4_load_params_t & p, const g4_tune_params_t * tune,
     auto is_k_quant = [](const DevWeight & w) {
         return !w.ptr || ((w.cols & 255) == 0 && (w.type == GGMLType::Q4_K || w.type == GGMLType::Q6_K));
     };
+    // MOFU_G4_Q40_PIPE=0 keeps prefill of Q4_0 / Q8_0 weights out of the AllReduce pipeline. Both give the same bits.
+    q32_pipe = !fit && setting(-1, "MOFU_G4_Q40_PIPE", 1) != 0;
+    for (int r = 0; r < plan.n_ranks; ++r)
+        for (const auto & l : ranks[r].layers)
+            for (const auto * w : {&l.wq, &l.wk, &l.wv, &l.wo, &l.ffn_gate, &l.ffn_up, &l.ffn_down})
+                if (w->ptr && w->type != GGMLType::Q4_0 && w->type != GGMLType::Q8_0) q32_pipe = false;
     has_all_k_quants = true;
     for (int r = 0; r < plan.n_ranks && has_all_k_quants; ++r) {
         const auto & rs = ranks[r];
@@ -917,8 +924,10 @@ int EngineImpl::forward(
         // Overlaps AR1(c) with WO(c+1..)/FFN(0..c-1) and AR2(c) with FFN(c+1..)/QKV(L+1, 0..c-1)!
         // Split only on full 128-token WMMA tiles for FITQ.
         const bool fit_pipe = ranks[0].output.fit.bits && n_tokens % 256 == 0;
+        // Q4_0 and Q8_0 weights take Q8_1 rows, with the kernels of the unpipelined path: bitwise identical.
+        const bool q8_pipe = use_fast_gemv && !use_f16x && q32_pipe;
         const bool use_pp_overlap = (!graph_mode && !do_prof && pp_overlap && plan.n_ranks == 2 &&
-                                     (use_f16x || fit_pipe) && use_fast_ar && n_tokens >= 512 &&
+                                     (use_f16x || fit_pipe || q8_pipe) && use_fast_ar && n_tokens >= 512 &&
                                      ranks[0].ar_stream != nullptr && ranks[1].ar_stream != nullptr);
         if (use_pp_overlap) {
             const int n_chunks = fit_pipe ? 2 : std::min(pp_chunks, n_tokens / 128);
@@ -931,17 +940,82 @@ int EngineImpl::forward(
             };
             int32_t c_off[DevRankState::kPipeMaxChunks];
             int32_t c_len[DevRankState::kPipeMaxChunks];
-            const int32_t base_chunk = (n_tokens / n_chunks) & ~15; // multiple of 16 (128 for 512/4)
+            const int32_t base_chunk = (n_tokens / n_chunks) & (q8_pipe ? ~127 : ~15); // multiple of 16 (128 for 512/4)
             for (int c = 0; c < n_chunks; ++c) {
                 c_off[c] = c * base_chunk;
                 c_len[c] = (c + 1 < n_chunks) ? base_chunk : (n_tokens - c * base_chunk);
             }
+
+            auto pipe_allreduce = [&](int r, int slot, int tok, float * data, int64_t n_elems) {
+                launch_tp2_allreduce_fast(ranks[r].ar_stream, ar_ring, r, slot, tok, data, n_elems, pp_ar_blocks);
+            };
+            // Attention by chunk as well: the first AllReduce of a chunk then overlaps the projections and the attention
+            // of the next one, not just its output projection. A row only looks back, at cells its own or an earlier
+            // chunk has stored, so the bits stay the same. Images look ahead and need all rows of the batch at once.
+            const bool chunk_attn = (q8_pipe || (use_f16x && !use_fp8x)) && use_fast_qkv_norm && !n_images &&
+                                    chunk_attention;
 
             for (int32_t il = 0; il < cfg.n_layer; ++il) {
                 const auto & ls = cfg.layers[(size_t)il];
                 const int32_t kv_src_layer = ls.has_kv ? il : ls.kv_source;
                 const bool single_v = (params.kv_mode == G4_KV_SINGLE_V && !ls.is_swa && cfg.layers[(size_t)kv_src_layer].k_eq_v);
 
+                if (chunk_attn && (ls.head_dim == 256 || ls.head_dim == 512)) {
+                    int slot[DevRankState::kPipeMaxChunks], tok[DevRankState::kPipeMaxChunks];
+                    for (int c = 0; c < n_chunks; ++c) tok[c] = ar_ring.next_token_and_slot(slot[c]);
+                    for (int c = 0; c < n_chunks; ++c) for (int r = 0; r < 2; ++r) {
+                        auto & rs = ranks[r];
+                        const auto & sl = plan.rank[r];
+                        auto & dl = rs.layers[(size_t)il];
+                        auto & dl_kv = rs.layers[(size_t)kv_src_layer];
+                        const int32_t q_heads  = ls.is_swa ? sl.swa_q_count  : sl.glb_q_count;
+                        const int32_t kv_heads = ls.is_swa ? sl.swa_kv_count : sl.glb_kv_count;
+                        const int32_t mo = c_off[c], mc = c_len[c];
+                        float * x    = rs.d_x    + (size_t)mo * cfg.n_embd;
+                        float * proj = rs.d_proj + (size_t)mo * cfg.n_embd;
+                        const int32_t * pos = rs.d_positions + mo;
+                        block_q8_1 * q8  = q8_pipe ? rs.d_q8_act : nullptr;
+                        uint16_t *   f16 = q8_pipe ? nullptr : rs.d_x_f16;
+
+                        G4_HIP_CHECK_RET(hipSetDevice(rs.dev_id), err, -5);
+                        if (il) {
+                            auto & prev = rs.layers[(size_t)(il - 1)];
+                            G4_HIP_CHECK_RET(hipStreamWaitEvent(rs.stream, rs.ev_ar2[c], 0), err, -5);
+                            launch_post_norm_add_pre_norm_q8_1(rs.stream, x, proj, prev.ffn_post_norm, prev.out_scale,
+                                                               dl.attn_norm, q8, nullptr, mc, cfg.n_embd, cfg.rms_eps, f16);
+                        } else if (q8) {
+                            launch_rms_norm_q8_1(rs.stream, x, dl.attn_norm, q8, rs.d_norm, mc, cfg.n_embd, cfg.rms_eps);
+                        } else {
+                            launch_rms_norm_f16(rs.stream, x, dl.attn_norm, f16, nullptr, mc, cfg.n_embd, cfg.rms_eps);
+                        }
+                        linear_dispatch(rs.stream, true, dl.wq, nullptr, q8, rs.d_q, mc, f16);
+                        if (ls.has_kv) {
+                            linear_dispatch(rs.stream, true, dl.wk, nullptr, q8, rs.d_k, mc, f16);
+                            if (!ls.k_eq_v) linear_dispatch(rs.stream, true, dl.wv, nullptr, q8, rs.d_v, mc, f16);
+                        }
+                        launch_qnorm_rope_neox_fast(rs.stream, rs.d_q, dl.attn_q_norm, dl.rope_freqs, pos, mc, q_heads,
+                                                    ls.head_dim, cfg.rms_eps, ls.rope_freq_base);
+                        if (ls.has_kv) {
+                            launch_kv_norm_rope_store_q8_fast(
+                                rs.stream, rs.d_k, ls.k_eq_v ? rs.d_k : rs.d_v, dl.attn_k_norm, dl.rope_freqs, pos,
+                                dl.k_qs, dl.k_d, dl.v_qs, dl.v_d, mc, kv_heads, ls.head_dim,
+                                dl.kv_capacity, ls.is_swa, single_v, cfg.rms_eps, ls.rope_freq_base);
+                        }
+                        launch_flash_prefill_q8_fast(
+                            rs.stream, rs.d_q, dl_kv.k_qs, dl_kv.k_d, dl_kv.v_qs, dl_kv.v_d,
+                            dl_kv.attn_k_norm, dl_kv.rope_freqs, pos, rs.d_attn_out, mc, q_heads, kv_heads, ls.head_dim,
+                            dl_kv.kv_capacity, ls.is_swa ? cfg.n_swa_win : 0, batch_max_pos, ls.rope_freq_base, single_v, nullptr);
+                        const int32_t q_dim = q_heads * ls.head_dim;
+                        if (q8) launch_quantize_q8_1(rs.stream, rs.d_attn_out, q8, mc, q_dim);
+                        else    launch_fp32_to_f16(rs.stream, rs.d_attn_out, f16, (int64_t)mc * q_dim);
+                        linear_dispatch(rs.stream, true, dl.wo, nullptr, q8, proj, mc, f16);
+                        G4_HIP_CHECK_RET(hipEventRecord(rs.ev_wo[c], rs.stream), err, -6);
+                        G4_HIP_CHECK_RET(hipStreamWaitEvent(rs.ar_stream, rs.ev_wo[c], 0), err, -6);
+                        pipe_allreduce(r, slot[c], tok[c], proj, (int64_t)mc * cfg.n_embd);
+                        G4_HIP_CHECK_RET(hipEventRecord(rs.ev_ar1[c], rs.ar_stream), err, -6);
+                    }
+                }
+                else {
                 // 1+2+3. Pre-norm (overlapped with prior layer's AR2 chunks for il > 0!) + QKV + RoPE + KV store + Attn
                 for (int r = 0; r < 2; ++r) {
                     auto & rs = ranks[r];
@@ -971,6 +1045,24 @@ int EngineImpl::forward(
                             fit_linear(rs.stream,dl.wq,rs.d_norm,rs.d_q+mo*q_dim,mc);
                             fit_linear(rs.stream,dl.wk,nullptr,rs.d_k+mo*kv_dim,mc);
                             if (!ls.k_eq_v) fit_linear(rs.stream,dl.wv,nullptr,rs.d_v+mo*kv_dim,mc);
+                        }
+                    } else if (q8_pipe) {
+                        for (int c = 0; c < n_chunks; ++c) {
+                            const int32_t mo = c_off[c], mc = c_len[c];
+                            const size_t off = (size_t)mo * cfg.n_embd;
+                            if (il == 0) {
+                                launch_rms_norm_q8_1(rs.stream, rs.d_x + off, dl.attn_norm, rs.d_q8_act, rs.d_norm, mc, cfg.n_embd, cfg.rms_eps);
+                            } else {
+                                auto & prev = rs.layers[(size_t)(il - 1)];
+                                G4_HIP_CHECK_RET(hipStreamWaitEvent(rs.stream, rs.ev_ar2[c], 0), err, -5);
+                                launch_post_norm_add_pre_norm_q8_1(rs.stream, rs.d_x + off, rs.d_proj + off, prev.ffn_post_norm, prev.out_scale,
+                                                                   dl.attn_norm, rs.d_q8_act, nullptr, mc, cfg.n_embd, cfg.rms_eps);
+                            }
+                            linear_dispatch(rs.stream, true, dl.wq, nullptr, rs.d_q8_act, rs.d_q + (size_t)mo * q_dim, mc);
+                            if (ls.has_kv) {
+                                linear_dispatch(rs.stream, true, dl.wk, nullptr, rs.d_q8_act, rs.d_k + (size_t)mo * kv_dim, mc);
+                                if (!ls.k_eq_v) linear_dispatch(rs.stream, true, dl.wv, nullptr, rs.d_q8_act, rs.d_v + (size_t)mo * kv_dim, mc);
+                            }
                         }
                     } else if (il == 0) {
                         if (l_qkv_fp8) {
@@ -1075,8 +1167,10 @@ int EngineImpl::forward(
                             batch_max_pos, ls.rope_freq_base, single_v);
                     }
                     if (fit_pipe) continue;
-                    // Convert full attn_out -> FP8 or FP16 once before chunked WO
-                    if (wo_use_fp8(il)) {
+                    // Convert full attn_out -> FP8, FP16 or Q8_1 once before chunked WO
+                    if (q8_pipe) {
+                        launch_quantize_q8_1(rs.stream, rs.d_attn_out, rs.d_q8_act, n_tokens, q_dim);
+                    } else if (wo_use_fp8(il)) {
                         launch_fp32_to_fp8_rows(rs.stream, rs.d_attn_out, (uint8_t *)rs.d_x_f16, rs.d_x_fp8_sc, n_tokens, q_dim);
                     } else {
                         launch_fp32_to_f16(rs.stream, rs.d_attn_out, rs.d_x_f16, (int64_t)n_tokens * q_dim);
@@ -1099,6 +1193,8 @@ int EngineImpl::forward(
                         G4_HIP_CHECK_RET(hipSetDevice(rs.dev_id), err, -6);
                         if (fit_pipe) {
                             fit_linear(rs.stream,dl.wo,rs.d_attn_out+mo*q_dim,d_proj_c,mc);
+                        } else if (q8_pipe) {
+                            linear_dispatch(rs.stream, true, dl.wo, nullptr, rs.d_q8_act + (size_t)mo * (q_dim / 32), d_proj_c, mc);
                         } else if (l_wo_fp8) {
                             const uint8_t * x_q8_c = (const uint8_t *)rs.d_x_f16 + (size_t)mo * q_dim;
                             linear_dispatch(rs.stream, true, dl.wo, rs.d_attn_out, nullptr, d_proj_c, mc, nullptr, x_q8_c, rs.d_x_fp8_sc + mo);
@@ -1108,12 +1204,12 @@ int EngineImpl::forward(
                         }
                         G4_HIP_CHECK_RET(hipEventRecord(rs.ev_wo[c], rs.stream), err, -6);
                         G4_HIP_CHECK_RET(hipStreamWaitEvent(rs.ar_stream, rs.ev_wo[c], 0), err, -6);
-                        launch_tp2_allreduce_fast(rs.ar_stream, ar_ring, r, slot_idx, tok,
-                                                  d_proj_c, (int64_t)mc * cfg.n_embd, pp_ar_blocks);
+                        pipe_allreduce(r, slot_idx, tok, d_proj_c, (int64_t)mc * cfg.n_embd);
                         G4_HIP_CHECK_RET(hipEventRecord(rs.ev_ar1[c], rs.ar_stream), err, -6);
                     }
                 }
                 // (the event records above submit both streams)
+                }
 
                 // 6. Chunked PostNorm1 + FFN (compute_stream) + AR2 (ar_stream)
                 const bool l_ff_gu_fp8 = ff_gu_use_fp8(il);
@@ -1138,6 +1234,11 @@ int EngineImpl::forward(
                             post_fit(rs.stream,d_x_c,d_proj_c,dl.attn_post_norm,nullptr,dl.ffn_norm,rs.d_norm,mc);
                             fit_linear(rs.stream,dl.ffn_gate,rs.d_norm,d_ff_gate_c,mc);
                             fit_linear(rs.stream,dl.ffn_up,nullptr,d_ff_up_c,mc);
+                        } else if (q8_pipe) {
+                            launch_post_norm_add_pre_norm_q8_1(rs.stream, d_x_c, d_proj_c, dl.attn_post_norm, nullptr,
+                                                               dl.ffn_norm, rs.d_q8_act, nullptr, mc, cfg.n_embd, cfg.rms_eps);
+                            linear_dispatch(rs.stream, true, dl.ffn_gate, nullptr, rs.d_q8_act, d_ff_gate_c, mc);
+                            linear_dispatch(rs.stream, true, dl.ffn_up, nullptr, rs.d_q8_act, d_ff_up_c, mc);
                         } else if (l_ff_gu_fp8) {
                             launch_post_norm_add_pre_norm_q8_1(
                                 rs.stream, d_x_c, d_proj_c, dl.attn_post_norm, nullptr,
@@ -1154,6 +1255,9 @@ int EngineImpl::forward(
                         if (fit_pipe) {
                             launch_geglu(rs.stream,d_ff_gate_c,d_ff_up_c,d_ff_gate_c,(int64_t)mc*sl.ff_count);
                             fit_linear(rs.stream,dl.ffn_down,d_ff_gate_c,d_proj_c,mc);
+                        } else if (q8_pipe) {
+                            launch_geglu_q8_1(rs.stream, d_ff_gate_c, d_ff_up_c, rs.d_q8_act, mc, sl.ff_count);
+                            linear_dispatch(rs.stream, true, dl.ffn_down, nullptr, rs.d_q8_act, d_proj_c, mc);
                         } else if (l_ff_dn_fp8) {
                             launch_geglu_fp8(rs.stream, d_ff_gate_c, d_ff_up_c, x_fp8_buf, rs.d_x_fp8_sc, mc, sl.ff_count);
                             linear_dispatch(rs.stream, true, dl.ffn_down, d_ff_gate_c, nullptr, d_proj_c, mc, nullptr, x_fp8_buf, rs.d_x_fp8_sc);
@@ -1164,8 +1268,7 @@ int EngineImpl::forward(
                         G4_HIP_CHECK_RET(hipEventRecord(rs.ev_ffn[c], rs.stream), err, -7);
 
                         G4_HIP_CHECK_RET(hipStreamWaitEvent(rs.ar_stream, rs.ev_ffn[c], 0), err, -8);
-                        launch_tp2_allreduce_fast(rs.ar_stream, ar_ring, r, slot_idx, tok,
-                                                  d_proj_c, (int64_t)mc * cfg.n_embd, pp_ar_blocks);
+                        pipe_allreduce(r, slot_idx, tok, d_proj_c, (int64_t)mc * cfg.n_embd);
                         G4_HIP_CHECK_RET(hipEventRecord(rs.ev_ar2[c], rs.ar_stream), err, -8);
                     }
                 }

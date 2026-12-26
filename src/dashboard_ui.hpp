@@ -174,6 +174,8 @@ R"MOFUUI(.code pre{margin:0;padding:8px 14px 13px;overflow:auto;font:13px/1.55 v
 .presets .btn{flex:1;justify-content:center;padding:4px 6px}
 .fld{display:grid;grid-template-columns:1fr 78px;gap:3px 10px;align-items:center;margin:0 0 11px}
 .fld label{font-size:13.5px;color:var(--ink2)}
+.response-format{display:flex;align-items:center;justify-content:space-between;gap:8px;margin:12px 0;font-size:13.5px;color:var(--ink2)}
+.response-format select{max-width:100%;padding:4px 6px;border:1px solid var(--line2);border-radius:9px;background:var(--card);color:var(--ink);font:inherit}
 .fld input[type=number],.fld input[type=text]{width:100%;padding:3px 8px;font-size:13px;text-align:right;font-variant-numeric:tabular-nums}
 .fld input[type=range]{grid-column:1/3;width:100%;accent-color:var(--red);height:16px;margin:0}
 .note{font-size:12.5px;color:var(--ink3);line-height:1.5}
@@ -239,11 +241,11 @@ dialog input{width:100%;padding:8px 11px;margin:12px 0;font-family:var(--mono)}
 .toast{position:fixed;bottom:22px;left:50%;transform:translateX(-50%);background:var(--ink);color:var(--bg);padding:8px 16px;border-radius:10px;font-size:14px;z-index:30;opacity:0;pointer-events:none;transition:opacity .2s}
 .toast.on{opacity:1}
 @media (max-height:720px){#pose{height:130px}.empty{margin-top:2vh}}
-@media (max-width:1180px){.chat{grid-template-columns:minmax(0,1fr) 264px}.now{grid-template-columns:minmax(0,1fr)}.two{grid-template-columns:minmax(0,1fr)}.empty{gap:20px}.empty img{height:min(300px,40vh)}}
+)MOFUUI",
+R"MOFUUI(@media (max-width:1180px){.chat{grid-template-columns:minmax(0,1fr) 264px}.now{grid-template-columns:minmax(0,1fr)}.two{grid-template-columns:minmax(0,1fr)}.empty{gap:20px}.empty img{height:min(300px,40vh)}}
 @media (max-width:860px){
   body{display:flex;flex-direction:column;height:auto;min-height:100vh;overflow:auto}
-)MOFUUI",
-R"MOFUUI(  .rail{display:grid;grid-template-columns:auto 1fr auto;gap:8px 12px;align-items:center;padding:10px 14px;overflow:visible}
+  .rail{display:grid;grid-template-columns:auto 1fr auto;gap:8px 12px;align-items:center;padding:10px 14px;overflow:visible}
   .brand{padding:0}.brand img{width:36px;height:36px}.word{font-size:20px}.ver{display:none}
   .buddy{margin:0;padding:0;grid-column:2/4;justify-self:end;display:flex;align-items:center;gap:8px;grid-row:1}
   .say{padding:5px 12px}.say::after,.strip,#pose{display:none!important}
@@ -308,6 +310,9 @@ R"MOFUUI(  .rail{display:grid;grid-template-columns:auto 1fr auto;gap:8px 12px;a
     <aside class="side" id="side">
       <h3>System prompt</h3>
       <textarea id="sys" placeholder="Optional instructions for the assistant"></textarea>
+      <div class="response-format"><label for="responseFormat">Response format</label>
+        <select id="responseFormat"><option value="text">Text</option><option value="json_object">JSON object</option></select>
+      </div>
       <h3>Sampling</h3>
       <div class="presets"><button class="btn sm" data-preset="greedy">Greedy</button><button class="btn sm" data-preset="balanced">Balanced</button><button class="btn sm" data-preset="creative">Creative</button></div>
       <div id="fields"></div>
@@ -681,7 +686,7 @@ function updateSpecNote(){
   if(!loaded){n.hidden=true;return}
   let cls="warn",txt,pill="Draft model on standby";
   if(t&&t.speculative&&t.draft_steps>0){cls="ok";txt="Draft model ran on the last turn: "+specText(t)+".";pill="Draft model active"}
-  else if(t){txt="Draft model did not run on the last turn. The answer was very short, or this model's draft supports greedy settings only (temperature 0, repeat penalty 1).";pill="Draft model idle"}
+  else if(t){txt="Draft model did not run on the last turn. JSON responses use target-only decoding.";pill="Draft model idle"}
   else{cls="";txt="Draft model ready. It speeds up generation without changing the sampling distribution. Each answer shows its acceptance rate.";pill="Draft model ready"}
   n.className="note "+cls;n.textContent=txt;n.hidden=false;
   p.textContent=pill;
@@ -693,6 +698,9 @@ function sampling(){
   return o;
 }
 const sysEl=$("#sys");sysEl.value=store.get("system","");sysEl.oninput=()=>store.set("system",sysEl.value);
+const formatEl=$("#responseFormat");
+formatEl.value=store.get("responseFormat","text")==="json_object"?"json_object":"text";
+formatEl.onchange=()=>store.set("responseFormat",formatEl.value);
 $("#sideBtn").onclick=()=>{const g=$("#chatGrid"),c=g.classList.toggle("collapsed");$("#sideBtn").textContent=c?"Show settings":"Hide settings";$("#sideBtn").setAttribute("aria-expanded",String(!c));store.set("sideCollapsed",c)};
 if(store.get("sideCollapsed",false))$("#sideBtn").click();
 
@@ -716,10 +724,10 @@ function paintShots(){
   e.innerHTML=shots.map((u,i)=>`<div class="shot"><img src="${esc(u)}" alt="Image ${i+1} to send"><button data-drop="${i}" aria-label="Remove image ${i+1}">×</button></div>`).join("");
 }
 const dataUrl=b=>new Promise((ok,no)=>{const r=new FileReader();r.onload=()=>ok(r.result);r.onerror=()=>no(r.error);r.readAsDataURL(b)});
-async function readShot(file){
-  const bmp=await createImageBitmap(file),k=Math.min(1,SHOT_SIDE/Math.max(bmp.width,bmp.height));
 )MOFUUI",
-R"MOFUUI(  if(k===1&&/^image\/(png|jpeg)$/.test(file.type)&&file.size<6e6){bmp.close();return dataUrl(file)}
+R"MOFUUI(async function readShot(file){
+  const bmp=await createImageBitmap(file),k=Math.min(1,SHOT_SIDE/Math.max(bmp.width,bmp.height));
+  if(k===1&&/^image\/(png|jpeg)$/.test(file.type)&&file.size<6e6){bmp.close();return dataUrl(file)}
   const c=document.createElement("canvas");c.width=Math.max(1,Math.round(bmp.width*k));c.height=Math.max(1,Math.round(bmp.height*k));
   const g=c.getContext("2d");g.fillStyle="#fff";g.fillRect(0,0,c.width,c.height);g.imageSmoothingQuality="high";g.drawImage(bmp,0,0,c.width,c.height);bmp.close();
   return c.toDataURL("image/jpeg",.93);
@@ -805,10 +813,10 @@ function failure(status,message){
 }
 async function httpFail(r){const e=await r.json().catch(()=>null);const x=new Error(e&&e.error&&e.error.message||r.statusText||"");x.http=r.status;return x}
 function send(){
-  const text=input.value.trim();if(!text&&!shots.length||generating)return;
-  input.value="";autosize();
 )MOFUUI",
-R"MOFUUI(  const m={role:"user",content:text};if(shots.length)m.images=shots;
+R"MOFUUI(  const text=input.value.trim();if(!text&&!shots.length||generating)return;
+  input.value="";autosize();
+  const m={role:"user",content:text};if(shots.length)m.images=shots;
   msgs.push(m);shots=[];paintShots();
   const a={role:"assistant",content:"",streaming:true};msgs.push(a);render();run(a);
 }
@@ -820,6 +828,7 @@ function conversation(){
 }
 async function run(a){
   const body=Object.assign({model:status?status.model.name:"model",stream:true,messages:conversation()},sampling());
+  body.response_format={type:formatEl.value};
   controller=new AbortController();setGenerating(true);
   a.specLoaded=!!(status&&status.model.speculative_active);setPhase("loading");
   const tick=setInterval(paintPhase,200);

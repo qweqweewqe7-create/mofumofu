@@ -2,7 +2,9 @@
 
 #include "device.hpp"
 #include "formats.hpp"
+#include "../muse_glimmer/kv_q8.hpp"
 
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -697,6 +699,21 @@ __global__ __launch_bounds__(256) void k_attn_store(Attention a, const Step* __r
         if (query) {
             for (int i = 0; i < 8; ++i) reinterpret_cast<__half*>(q)[(size_t(m) * heads + h) * kHeadDim + i * 32 + lane] = __float2half(x[i]);
         } else {
+            if (a.q8) {
+                const size_t row = size_t(h - heads) * a.cells + cell, first = row - cell % kPool;
+                const size_t scales = rdna4::kvq8::scale_offset(size_t(kKvHeads) * a.cells, kHeadDim) / sizeof(uint16_t);
+                const auto* value = v + (size_t(m) * kKvHeads + h - heads) * kHeadDim + lane;
+                for (int i = 0; i < 8; ++i) {
+                    const uint16_t dk = rdna4::kvq8::encode_scale(wave_max(fabsf(x[i]))), dv = rdna4::kvq8::encode_scale(wave_max(fabsf(value[i * 32])));
+                    reinterpret_cast<int8_t*>(a.k)[row * kHeadDim + i * 32 + lane] = rdna4::kvq8::encode_value(x[i], rdna4::kvq8::inverse_scale(dk));
+                    reinterpret_cast<int8_t*>(a.v)[first * kHeadDim + (i * 32 + lane) * kPool + cell % kPool] =
+                        rdna4::kvq8::encode_value(value[i * 32], rdna4::kvq8::inverse_scale(dv));
+                    if (lane) continue;
+                    a.k[scales + row * 8 + i] = dk;
+                    a.v[scales + first * 8 + i * kPool + cell % kPool] = dv;
+                }
+                return;
+            }
             const size_t at = (size_t(h - heads) * a.cells + cell) * kHeadDim + lane;
             const auto* value = v + (size_t(m) * kKvHeads + h - heads) * kHeadDim + lane;
             auto* pool = reinterpret_cast<__half*>(a.v) + (size_t(h - heads) * a.cells + cell / kPool * kPool) * kHeadDim + cell % kPool;
@@ -754,63 +771,289 @@ __global__ __launch_bounds__(256) void k_pool_score(Attention a, const Step* __r
         if (!(lane & 3) && first + lane / 4 < pools) score[size_t(m) * stride + first + lane / 4] = sum;
     }
 }
-// One workgroup a token lists the kPicked best pools in ascending order, then the unfinished pool, then -1. The limit is
-// found byte by byte: a histogram of the next byte of all scores that still match the bytes before.
-__global__ __launch_bounds__(256) void k_pool_pick(const Step* __restrict__ step, const float* __restrict__ score, int* __restrict__ list,
-                                                 int stride) {
-    __shared__ unsigned bins[256], limit, need;
-    __shared__ unsigned above[8], equal[8];
-    const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5, m = blockIdx.x, last = step->pos + m, pools = (last + 1) / kPool;
-    const auto* key = reinterpret_cast<const unsigned*>(score + size_t(m) * stride); // Scores are not negative.
-    auto* out = list + size_t(m) * kListed;
-    const bool all = pools <= kPicked;
-    if (!threadIdx.x) limit = 0, need = kPicked;
+// The same for many tokens. A workgroup reads its pools once for eight of them, and the workgroups of the other tokens that
+// need the same pools run beside it, so that most reads end in the cache. Products and sums run in the order of k_pool_score,
+// so every score is the same bit by bit.
+constexpr int kScoreRows = 8, kScorePools = 256; // Of a workgroup.
+__global__ __launch_bounds__(256) void k_pool_score_tiled(Attention a, const Step* __restrict__ step, const float* __restrict__ index_q,
+                                                        float* __restrict__ score, int stride, int M) {
+    constexpr int kTile = 32;
+    __shared__ float4 keys[kTile][32];
+    const int lane = threadIdx.x & 31, m = blockIdx.x * kScoreRows + (threadIdx.x >> 5), begin = blockIdx.y * kScorePools;
+    const int most = (step->pos + min(int(blockIdx.x + 1) * kScoreRows, M)) / kPool, end = min(begin + kScorePools, most);
+    if (begin >= most || most <= kPicked) return; // Short rows take every pool.
+    const int pools = m < M ? (step->pos + m + 1) / kPool : 0;
+    float4 q[kIndexHeads];
+    for (int h = 0; h < kIndexHeads; ++h) q[h] = reinterpret_cast<const float4*>(index_q + (size_t(min(m, M - 1)) * kIndexHeads + h) * kIndexDim)[lane];
+    for (int tile = begin; tile < end; tile += kTile) {
+        const auto* from = reinterpret_cast<const float4*>(a.pooled + size_t(tile) * kIndexDim);
+#pragma unroll
+        for (int i = threadIdx.x; i < kTile * 32; i += 256)
+            if (tile + i / 32 < end) keys[i / 32][i % 32] = from[i];
+        __syncthreads();
+        for (int first = 0; first < kTile; first += 8) {
+            float v[32];
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const float4 k = keys[first + i][lane];
+                for (int h = 0; h < kIndexHeads; ++h) v[i * 4 + h] = q[h].x * k.x + q[h].y * k.y + q[h].z * k.z + q[h].w * k.w;
+            }
+            float sum = fmaxf(sum_each(v), 0.0f);
+            for (int o = 1; o < 4; o *= 2) sum += __shfl_xor(sum, o, 32);
+            const int p = tile + first + lane / 4;
+            if (!(lane & 3) && p < pools) score[size_t(m) * stride + p] = sum;
+        }
+        __syncthreads();
+    }
+}
+// Lists the kPicked best of n pools in ascending order, or all if there are no more. The limit is found byte by byte: a histogram
+// of the next byte of all scores that still match the bytes before. key(i): score of the i-th pool as bits, id(i): its number.
+// Returns the length of the list to every thread of the workgroup.
+struct PickSpace {
+    unsigned bins[256], limit, need, above[8], equal[8];
+};
+template <class Key, class Id>
+__device__ __forceinline__ int pick_pools(PickSpace& lds, int n, const Key& key, const Id& id, int* __restrict__ out) {
+    const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
+    const bool all = n <= kPicked;
+    if (!threadIdx.x) lds.limit = 0, lds.need = kPicked;
     if (!all)
         for (int shift = 24; shift >= 0; shift -= 8) {
-            bins[threadIdx.x] = 0;
+            lds.bins[threadIdx.x] = 0;
             __syncthreads();
-            const unsigned high = limit;
-            for (int p = threadIdx.x; p < pools; p += 256)
-                if (shift == 24 || (key[p] ^ high) >> (shift + 8) == 0) atomicAdd(&bins[key[p] >> shift & 255], 1u);
+            const unsigned high = lds.limit;
+            for (int p = threadIdx.x; p < n; p += 256) {
+                const unsigned v = key(p);
+                if (shift == 24 || (v ^ high) >> (shift + 8) == 0) atomicAdd(&lds.bins[v >> shift & 255], 1u);
+            }
             __syncthreads();
             if (!threadIdx.x) {
-                unsigned left = need;
+                unsigned left = lds.need;
                 int b = 255;
-                for (; b > 0 && bins[b] < left; --b) left -= bins[b];
-                limit = high | unsigned(b) << shift;
-                need = left; // Still wanted out of this byte value.
+                for (; b > 0 && lds.bins[b] < left; --b) left -= lds.bins[b];
+                lds.limit = high | unsigned(b) << shift;
+                lds.need = left; // Still wanted out of this byte value.
             }
             __syncthreads();
         }
-    const unsigned at = limit, quota = need;
+    const unsigned at = lds.limit, quota = lds.need;
     int listed = 0, matched = 0;
     if (all) __syncthreads();
-    for (int first = 0; first < pools; first += 256) {
+    for (int first = 0; first < n; first += 256) {
         const int p = first + threadIdx.x;
-        const bool valid = p < pools;
-        const unsigned v = valid && !all ? key[p] : 0;
-        equal[wave] = unsigned(__ballot(valid && !all && v == at));
+        const bool valid = p < n;
+        const unsigned v = valid && !all ? key(p) : 0;
+        lds.equal[wave] = unsigned(__ballot(valid && !all && v == at));
         __syncthreads();
         int before = matched;
         for (int i = 0; i < 8; ++i) {
-            if (i < wave) before += __popc(equal[i]);
-            matched += __popc(equal[i]);
+            if (i < wave) before += __popc(lds.equal[i]);
+            matched += __popc(lds.equal[i]);
         }
-        before += __popc(equal[wave] & ((1u << lane) - 1));
+        before += __popc(lds.equal[wave] & ((1u << lane) - 1));
         const bool take = valid && (all || v > at || (v == at && before < int(quota)));
-        above[wave] = unsigned(__ballot(take));
+        lds.above[wave] = unsigned(__ballot(take));
         __syncthreads();
         int to = listed;
         for (int i = 0; i < 8; ++i) {
-            if (i < wave) to += __popc(above[i]);
-            listed += __popc(above[i]);
+            if (i < wave) to += __popc(lds.above[i]);
+            listed += __popc(lds.above[i]);
         }
-        if (take) out[to + __popc(above[wave] & ((1u << lane) - 1))] = p;
+        if (take) out[to + __popc(lds.above[wave] & ((1u << lane) - 1))] = id(p);
         __syncthreads();
     }
+    return listed;
+}
+// The unfinished pool, then -1.
+__device__ __forceinline__ void end_list(int* __restrict__ out, int listed, int last, int pools) {
     if (threadIdx.x) return;
     if ((last + 1) % kPool) out[listed++] = pools;
     for (; listed < kListed; ++listed) out[listed] = -1;
+}
+// One workgroup a token.
+__global__ __launch_bounds__(256) void k_pool_pick(const Step* __restrict__ step, const float* __restrict__ score, int* __restrict__ list,
+                                                 int stride) {
+    __shared__ PickSpace lds;
+    const int m = blockIdx.x, last = step->pos + m, pools = (last + 1) / kPool;
+    const auto* key = reinterpret_cast<const unsigned*>(score + size_t(m) * stride); // Scores are not negative.
+    auto* out = list + size_t(m) * kListed;
+    end_list(out, pick_pools(lds, pools, [&](int p) { return key[p]; }, [](int p) { return p; }, out), last, pools);
+}
+
+// Long rows: a histogram of the upper bits first. Only pools from the bin with the last wanted one on can be in the list, seldom
+// more than a thousand, so the exact choice among them runs in the LDS. The list is the same as above.
+constexpr int kCoarse = 4096, kCoarseShift = 19, kFew = 2048; // Bins, bits below them, most candidates.
+struct Found {
+    unsigned key;
+    int pool;
+};
+// Counts scores [begin, end), begin a multiple of 1024.
+__device__ __forceinline__ void count_coarse(unsigned* bins, const unsigned* __restrict__ key, int begin, int end) {
+    for (int i = threadIdx.x; i < kCoarse; i += 256) bins[i] = 0;
+    __syncthreads();
+    for (int first = begin; first < end; first += 1024) {
+        const int p = first + threadIdx.x * 4;
+        if (p >= end) continue; // The row has room behind its last score, see launch_pools.
+        const uint4 v = *reinterpret_cast<const uint4*>(key + p);
+        atomicAdd(&bins[v.x >> kCoarseShift & (kCoarse - 1)], 1u);
+        if (p + 1 < end) atomicAdd(&bins[v.y >> kCoarseShift & (kCoarse - 1)], 1u);
+        if (p + 2 < end) atomicAdd(&bins[v.z >> kCoarseShift & (kCoarse - 1)], 1u);
+        if (p + 3 < end) atomicAdd(&bins[v.w >> kCoarseShift & (kCoarse - 1)], 1u);
+    }
+    __syncthreads();
+}
+// The bin with the last wanted score, and how many scores are in it and those above. sums: [257]
+__device__ __forceinline__ int coarse_limit(const unsigned* bins, unsigned* sums, unsigned* found) {
+    constexpr int kEach = kCoarse / 256;
+    const int t = threadIdx.x;
+    unsigned c[kEach], sum = 0;
+#pragma unroll
+    for (int i = 0; i < kEach; ++i) sum += c[i] = bins[t * kEach + i];
+    sums[t] = sum;
+    __syncthreads();
+    for (int o = 1; o < 256; o *= 2) {
+        const unsigned v = t + o < 256 ? sums[t + o] : 0;
+        __syncthreads();
+        sums[t] += v;
+        __syncthreads();
+    }
+    unsigned above = sums[t] - sum;
+    if (above < unsigned(kPicked) && above + sum >= unsigned(kPicked)) { // One thread.
+        int b = kEach - 1;
+        for (bool on = true; on && b >= 0;) {
+            above += c[b];
+            if (above >= unsigned(kPicked)) on = false;
+            else --b;
+        }
+        found[0] = t * kEach + b;
+        found[1] = above;
+    }
+    __syncthreads();
+    return int(found[0]);
+}
+// Appends the scores [begin, end) from a bin on, in order, by put(place, found). Returns their number.
+template <class Put>
+__device__ __forceinline__ int gather(unsigned* masks, const unsigned* __restrict__ key, int begin, int end, unsigned from, const Put& put) {
+    const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
+    int count = 0;
+    for (int first = begin; first < end; first += 1024) {
+        unsigned v[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) v[i] = first + i * 256 + int(threadIdx.x) < end ? key[first + i * 256 + threadIdx.x] : 0;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) masks[i * 8 + wave] = unsigned(__ballot(first + i * 256 + int(threadIdx.x) < end && v[i] >> kCoarseShift >= from));
+        __syncthreads();
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const unsigned mine = masks[i * 8 + wave];
+            int to = count;
+            for (int w = 0; w < 8; ++w) {
+                const int n = __popc(masks[i * 8 + w]);
+                if (w < wave) to += n;
+                count += n;
+            }
+            if (mine >> lane & 1) put(to + __popc(mine & ((1u << lane) - 1)), Found{v[i], first + i * 256 + int(threadIdx.x)});
+        }
+        __syncthreads();
+    }
+    return count;
+}
+// One workgroup a token.
+__global__ __launch_bounds__(256) void k_pool_pick_long(const Step* __restrict__ step, const float* __restrict__ score, int* __restrict__ list,
+                                                      int stride) {
+    __shared__ union {
+        unsigned bins[kCoarse];
+        Found few[kFew];
+    } big;
+    __shared__ PickSpace lds;
+    __shared__ unsigned found[2];
+    const int m = blockIdx.x, last = step->pos + m, pools = (last + 1) / kPool;
+    const auto* key = reinterpret_cast<const unsigned*>(score + size_t(m) * stride);
+    auto* out = list + size_t(m) * kListed;
+    int listed;
+    unsigned count = kFew + 1, from = 0;
+    if (pools > kPicked) {
+        count_coarse(big.bins, key, 0, pools);
+        from = coarse_limit(big.bins, lds.bins, found);
+        count = found[1];
+    }
+    if (count > unsigned(kFew)) listed = pick_pools(lds, pools, [&](int p) { return key[p]; }, [](int p) { return p; }, out);
+    else {
+        gather(lds.bins, key, 0, pools, from, [&](int to, Found f) { big.few[to] = f; });
+        listed = pick_pools(lds, int(count), [&](int i) { return big.few[i].key; }, [&](int i) { return big.few[i].pool; }, out);
+    }
+    end_list(out, listed, last, pools);
+}
+// The same for a few tokens, with many workgroups for each. Space of a token: bins, zero between calls, then the number of
+// candidates of each part, then the candidates, those of a part from the place of its first pool on.
+constexpr int kParts = 64;
+__device__ __forceinline__ int part_pools(int pools) { return max(1024, (pools + kParts * 1024 - 1) / (kParts * 1024) * 1024); }
+struct TokenSpace {
+    unsigned* bins;
+    int* counts;
+    Found* found;
+};
+constexpr size_t token_space(int stride) { return kCoarse * sizeof(unsigned) + kParts * 2 * sizeof(int) + size_t(stride) * sizeof(Found); }
+__device__ __forceinline__ TokenSpace token_at(void* space, int m, int stride) {
+    auto* at = static_cast<unsigned char*>(space) + size_t(m) * token_space(stride);
+    auto* counts = reinterpret_cast<int*>(at + kCoarse * sizeof(unsigned));
+    return {reinterpret_cast<unsigned*>(at), counts, reinterpret_cast<Found*>(counts + kParts * 2)};
+}
+__global__ __launch_bounds__(256) void k_pool_parts_count(const Step* __restrict__ step, const float* __restrict__ score, void* __restrict__ space, int stride) {
+    __shared__ unsigned bins[kCoarse];
+    const int m = blockIdx.y, pools = (step->pos + m + 1) / kPool, each = part_pools(pools), begin = blockIdx.x * each;
+    if (begin >= pools || pools <= kPicked) return;
+    count_coarse(bins, reinterpret_cast<const unsigned*>(score + size_t(m) * stride), begin, min(pools, begin + each));
+    auto* to = token_at(space, m, stride).bins;
+    for (int i = threadIdx.x; i < kCoarse; i += 256)
+        if (bins[i]) atomicAdd(&to[i], bins[i]);
+}
+__global__ __launch_bounds__(256) void k_pool_parts_gather(const Step* __restrict__ step, const float* __restrict__ score, void* __restrict__ space, int stride) {
+    __shared__ unsigned sums[256], found[2];
+    const int m = blockIdx.y, pools = (step->pos + m + 1) / kPool, each = part_pools(pools), begin = blockIdx.x * each;
+    if (begin >= pools || pools <= kPicked) return;
+    const auto at = token_at(space, m, stride);
+    const auto from = unsigned(coarse_limit(at.bins, sums, found));
+    int count = kFew + 1;
+    if (found[1] <= unsigned(kFew))
+        count = gather(sums, reinterpret_cast<const unsigned*>(score + size_t(m) * stride), begin, min(pools, begin + each), from,
+                       [&](int to, Found f) { at.found[begin + to] = f; });
+    if (!threadIdx.x) at.counts[blockIdx.x] = count;
+}
+__global__ __launch_bounds__(256) void k_pool_parts_pick(const Step* __restrict__ step, const float* __restrict__ score, void* __restrict__ space,
+                                                       int* __restrict__ list, int stride) {
+    __shared__ Found few[kFew];
+    __shared__ PickSpace lds;
+    __shared__ int ends[kParts + 1];
+    const int m = blockIdx.x, last = step->pos + m, pools = (last + 1) / kPool, each = part_pools(pools), parts = (pools + each - 1) / each;
+    const auto at = token_at(space, m, stride);
+    const auto* key = reinterpret_cast<const unsigned*>(score + size_t(m) * stride);
+    auto* out = list + size_t(m) * kListed;
+    int count = 0;
+    if (pools > kPicked) {
+        for (int i = threadIdx.x; i < kCoarse; i += 256) at.bins[i] = 0;
+        if (threadIdx.x < kParts) ends[threadIdx.x + 1] = int(threadIdx.x) < parts ? at.counts[threadIdx.x] : 0;
+        __syncthreads();
+        if (!threadIdx.x) {
+            ends[0] = 0;
+            for (int i = 0; i < kParts; ++i) ends[i + 1] += ends[i];
+        }
+        __syncthreads();
+        count = ends[kParts];
+    }
+    int listed;
+    if (count > kFew || pools <= kPicked) listed = pick_pools(lds, pools, [&](int p) { return key[p]; }, [](int p) { return p; }, out);
+    else {
+        for (int i = threadIdx.x; i < count; i += 256) {
+            int part = 0;
+            for (int o = kParts / 2; o; o /= 2)
+                if (ends[part + o] <= i) part += o;
+            few[i] = at.found[part * each + i - ends[part]];
+        }
+        __syncthreads();
+        listed = pick_pools(lds, count, [&](int i) { return few[i].key; }, [&](int i) { return few[i].pool; }, out);
+    }
+    end_list(out, listed, last, pools);
 }
 
 constexpr int kCells = kChunkPools * kPool;
@@ -824,17 +1067,46 @@ __device__ __forceinline__ Half8 cell_at(const uint16_t* cells, size_t cell) {
     __builtin_memcpy(&h, reinterpret_cast<const uint4*>(cells + cell * kHeadDim) + (threadIdx.x & 31), sizeof(h));
     return h;
 }
+// Eight packed FP16 values from Q8_0. Neighbours have the scale scale(i).
+template <class F>
+__device__ __forceinline__ uint4 widen8(uint2 codes, F&& scale) {
+    int8_t q[8];
+    __builtin_memcpy(q, &codes, sizeof(q));
+    uint16_t h[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) h[i] = rdna4::kvq8::decode_value(q[i], scale(i));
+    uint4 out;
+    __builtin_memcpy(&out, h, sizeof(out));
+    return out;
+}
+// Keeps values in registers up to this point. When the compiler writes to source registers of a WMMA right behind it, gfx1201
+// now and then returns wrong products (see the prefill attention of muse_glimmer).
+template <int N>
+__device__ __forceinline__ void hold(const uint4 (&v)[N]) {
+#if defined(__HIP_DEVICE_COMPILE__)
+#pragma unroll
+    for (int i = 0; i < N; ++i) {
+        const Half8v h = __builtin_bit_cast(Half8v, v[i]);
+        __asm__ volatile("" : : "v"(h));
+    }
+#endif
+}
 // One wave goes through `each` chunks of a key/value head for all queries that share it. Scores come out of the WMMA with
 // a query a lane and eight cells in registers, which is how the product with the values takes them. The wave leaves the
 // weighted value sum, the largest score and the sum of weights relative to it: [M][kv][wave][queries][256 + 2].
-template <int Queries>
+template <int Queries, bool Q8>
 __global__ __launch_bounds__(32) void k_attn_read(Attention a, const Step* __restrict__ step, const uint16_t* __restrict__ q,
                                                 const int* __restrict__ list, float* __restrict__ part, int chunks, int each, int parts) {
     __shared__ uint4 shared[16][32]; // Queries, 16 bytes a place. Rows start in different banks.
     const int lane = threadIdx.x, line = lane & 15, half = lane >> 4;
     const int m = blockIdx.z, kv = blockIdx.y, last = step->pos + m;
-    const auto* keys = reinterpret_cast<const uint4*>(a.k + size_t(kv) * a.cells * kHeadDim);
-    const auto* values = reinterpret_cast<const uint4*>(a.v + size_t(kv) * a.cells * kHeadDim);
+    using Load = std::conditional_t<Q8, uint2, uint4>; // Eight values.
+    const size_t base = size_t(kv) * a.cells;
+    const auto* keys = reinterpret_cast<const Load*>(a.k) + base * 32;
+    const auto* values = reinterpret_cast<const Load*>(a.v) + base * 32;
+    const size_t scales = rdna4::kvq8::scale_offset(size_t(kKvHeads) * a.cells, kHeadDim);
+    const auto* key_scales = reinterpret_cast<const uint4*>(reinterpret_cast<const char*>(a.k) + scales) + base;
+    const auto* value_scales = reinterpret_cast<const uint2*>(reinterpret_cast<const char*>(a.v) + scales) + base * 2;
     const auto* own = reinterpret_cast<const uint4*>(q + (size_t(m) * kKvHeads + kv) * Queries * kHeadDim);
 #pragma unroll
     for (int i = 0; i < 16; ++i) shared[line][(i * 2 + half) ^ (line & 7)] = line < Queries ? own[line * 32 + i * 2 + half] : make_uint4(0, 0, 0, 0);
@@ -851,15 +1123,30 @@ __global__ __launch_bounds__(32) void k_attn_read(Attention a, const Step* __res
 #pragma unroll
         for (int t = 0; t < 2; ++t) {
             const int row_pool = pool_at(c * kChunkPools + t * 4 + line / kPool);
-            const auto* k = keys + size_t(max(0, min(row_pool * kPool + line % kPool, last))) * 32 + half;
+            const size_t row = size_t(max(0, min(row_pool * kPool + line % kPool, last)));
+            const auto* k = keys + row * 32 + half;
             uint4 cell[16];
+            if constexpr (Q8) {
+                uint2 codes[16];
 #pragma unroll
-            for (int i = 0; i < 16; ++i) cell[i] = k[i * 2];
+                for (int i = 0; i < 16; ++i) codes[i] = k[i * 2];
+                uint16_t d[8];
+                __builtin_memcpy(d, key_scales + row, sizeof(d));
+#pragma unroll
+                for (int i = 0; i < 16; ++i) {
+                    const float scale = rdna4::kvq8::fp16_decode(d[i / 2]);
+                    cell[i] = widen8(codes[i], [&](int) { return scale; });
+                }
+            } else {
+#pragma unroll
+                for (int i = 0; i < 16; ++i) cell[i] = k[i * 2];
+            }
             Float8v sum(0.0f);
 #pragma unroll
             for (int i = 0; i < 16; ++i)
                 sum = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(__builtin_bit_cast(Half8v, cell[i]),
                                                                       __builtin_bit_cast(Half8v, shared[line][(i * 2 + half) ^ (line & 7)]), sum);
+            if constexpr (Q8) hold(cell);
             for (int i = 0; i < 2; ++i) pool[t][i] = pool_at(c * kChunkPools + t * 4 + half * 2 + i);
 #pragma unroll
             for (int l = 0; l < 8; ++l) {
@@ -893,15 +1180,39 @@ __global__ __launch_bounds__(32) void k_attn_read(Attention a, const Step* __res
             }
             // Values of a pool lie together for each dimension. A load brings two dimensions of four cells.
             uint4 v[8][2];
+            if constexpr (Q8) {
+                uint2 codes[8][2], d[8][2];
 #pragma unroll
-            for (int g = 0; g < 8; ++g)
-                for (int i = 0; i < 2; ++i) v[g][i] = values[size_t(max(pool[t][i], 0)) * (kPool * kHeadDim / 8) + g * 16 + line];
+                for (int g = 0; g < 8; ++g)
+                    for (int i = 0; i < 2; ++i) {
+                        const size_t from = size_t(max(pool[t][i], 0));
+                        codes[g][i] = values[from * (kPool * kHeadDim / 8) + g * 16 + line];
+                        d[g][i] = value_scales[from * 8 + g];
+                    }
+#pragma unroll
+                for (int g = 0; g < 8; ++g)
+#pragma unroll
+                    for (int i = 0; i < 2; ++i) {
+                        uint16_t s[4];
+                        __builtin_memcpy(s, &d[g][i], sizeof(s));
+                        const float scale[4] = {rdna4::kvq8::fp16_decode(s[0]), rdna4::kvq8::fp16_decode(s[1]), rdna4::kvq8::fp16_decode(s[2]), rdna4::kvq8::fp16_decode(s[3])};
+                        v[g][i] = widen8(codes[g][i], [&](int n) { return scale[n % kPool]; });
+                    }
+            } else {
+#pragma unroll
+                for (int g = 0; g < 8; ++g)
+                    for (int i = 0; i < 2; ++i) v[g][i] = values[size_t(max(pool[t][i], 0)) * (kPool * kHeadDim / 8) + g * 16 + line];
+            }
+            uint4 turned[16];
 #pragma unroll
             for (int g = 0; g < 8; ++g) {
-                const uint4 even = make_uint4(v[g][0].x, v[g][0].y, v[g][1].x, v[g][1].y), odd = make_uint4(v[g][0].z, v[g][0].w, v[g][1].z, v[g][1].w);
-                y[g][0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(p, __builtin_bit_cast(Half8v, even), y[g][0]);
-                y[g][1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(p, __builtin_bit_cast(Half8v, odd), y[g][1]);
+                turned[g * 2] = make_uint4(v[g][0].x, v[g][0].y, v[g][1].x, v[g][1].y);
+                turned[g * 2 + 1] = make_uint4(v[g][0].z, v[g][0].w, v[g][1].z, v[g][1].w);
             }
+#pragma unroll
+            for (int g = 0; g < 16; ++g)
+                y[g / 2][g % 2] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(p, __builtin_bit_cast(Half8v, turned[g]), y[g / 2][g % 2]);
+            if constexpr (Q8) hold(turned);
         }
         total += added + __shfl_xor(added, 16, 32);
     }
@@ -1324,10 +1635,25 @@ void launch_attn_store(hipStream_t s, const Attention& a, const Step* step, cons
     ok("attention input");
 }
 std::size_t attn_scratch(int M, int heads, int chunks) { return std::size_t(M) * heads * chunks * (kHeadDim + 2); }
-void launch_pools(hipStream_t s, const Attention& a, const Step* step, const float* index_q, float* score, int* list, int M, int cells) {
-    const int stride = a.cells / kPool + 1;
-    k_pool_score<<<dim3(min(64, groups(cells / kPool, 64)), M), dim3(256), 0, s>>>(a, step, index_q, score, stride);
-    k_pool_pick<<<dim3(M), dim3(256), 0, s>>>(step, score, list, stride);
+int pool_stride(int cells) { return (cells / kPool + 4) / 4 * 4; }
+std::size_t pool_space(int M, int cells) { return M * token_space(pool_stride(cells)); }
+void launch_pools(hipStream_t s, const Attention& a, const Step* step, const float* index_q, float* score, int* list, int M, int cells,
+                  void* space, const std::function<void()>& scored) {
+    // MOFU_QWEN4_POOLS: 0 for the plain kernels, 1 without the parallel choice. The lists are the same.
+    static const int level = [] {
+        const char* v = std::getenv("MOFU_QWEN4_POOLS");
+        return v && *v ? std::atoi(v) : 2;
+    }();
+    const int stride = pool_stride(a.cells), pools = cells / kPool;
+    if (level && M >= kScoreRows) k_pool_score_tiled<<<dim3(groups(M, kScoreRows), groups(pools, kScorePools)), dim3(256), 0, s>>>(a, step, index_q, score, stride, M);
+    else k_pool_score<<<dim3(min(64, groups(pools, 64)), M), dim3(256), 0, s>>>(a, step, index_q, score, stride);
+    if (scored) scored();
+    if (level > 1 && M <= kMaxRows && space && pools > 8192) {
+        k_pool_parts_count<<<dim3(kParts, M), dim3(256), 0, s>>>(step, score, space, stride);
+        k_pool_parts_gather<<<dim3(kParts, M), dim3(256), 0, s>>>(step, score, space, stride);
+        k_pool_parts_pick<<<dim3(M), dim3(256), 0, s>>>(step, score, space, list, stride);
+    } else if (level > 1 && pools > 2048) k_pool_pick_long<<<dim3(M), dim3(256), 0, s>>>(step, score, list, stride);
+    else k_pool_pick<<<dim3(M), dim3(256), 0, s>>>(step, score, list, stride);
     ok("pools");
 }
 void launch_attn(hipStream_t s, const Attention& a, const Step* step, const uint16_t* q, const int* list, const float* qg, float* scratch, Act* out,
@@ -1336,10 +1662,12 @@ void launch_attn(hipStream_t s, const Attention& a, const Step* step, const uint
     const int parts = groups(chunks, each);
     const dim3 grid(parts, kKvHeads, M), join(groups(M * heads, 8));
     if (heads == 16) {
-        k_attn_read<8><<<grid, dim3(32), 0, s>>>(a, step, q, list, scratch, chunks, each, parts);
+        if (a.q8) k_attn_read<8, true><<<grid, dim3(32), 0, s>>>(a, step, q, list, scratch, chunks, each, parts);
+        else k_attn_read<8, false><<<grid, dim3(32), 0, s>>>(a, step, q, list, scratch, chunks, each, parts);
         k_attn_join<8><<<join, dim3(256), 0, s>>>(scratch, qg, out, reinterpret_cast<__half*>(out16), M, parts);
     } else if (heads == 24) {
-        k_attn_read<12><<<grid, dim3(32), 0, s>>>(a, step, q, list, scratch, chunks, each, parts);
+        if (a.q8) k_attn_read<12, true><<<grid, dim3(32), 0, s>>>(a, step, q, list, scratch, chunks, each, parts);
+        else k_attn_read<12, false><<<grid, dim3(32), 0, s>>>(a, step, q, list, scratch, chunks, each, parts);
         k_attn_join<12><<<join, dim3(256), 0, s>>>(scratch, qg, out, reinterpret_cast<__half*>(out16), M, parts);
     } else no_kernel("attention");
     ok("attention");

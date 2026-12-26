@@ -490,7 +490,7 @@ void test_planner_prefill_batch() {
         const auto p = rdna4::make_plan(h, nullptr, w, u);
         CHECK(p.runnable);
         const auto & mp = std::get<rdna4::MusePlan>(p.backend);
-        CHECK(mp.max_batch == 512);
+        CHECK(mp.max_batch == 1024);
     }
 }
 

@@ -10,6 +10,7 @@
 #include <hip/hip_runtime.h>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 
 namespace qx {
 using Act = g4::block_q8_1; // 32 activations: scale, scale * sum, int8
@@ -76,14 +77,21 @@ struct Attention {
     uint16_t *k, *v;            // FP16: [2][cells][256], [2][cells / 4][256][4]
     float *raw, *pooled;        // Index keys: the last ones [kRing][128], means of finished pools [cells / 4][128]
     int cells;
+    bool q8 = false;            // Q8_0 instead of FP16 (kv_q8.hpp): bytes in the same order, then the FP16 scales of 32 values
+                                // each, [2][cells][8] for k and [2][cells / 4][8][4] for v.
 };
 // Norms, rotates and stores. qg: [M][heads][2][256] query and gate. On return q holds the rotated queries in FP16, and
 // index_q [M][4][128], unless null, is normed and rotated in place. rope: positions of the rows, three rows before them
 // included at negative indices. Of the step only pos is used.
 void launch_attn_store(hipStream_t, const Attention&, const Step*, const int (*rope)[3], const float* qg, const float* k, const float* v,
                        const float* index_k, float* index_q, uint16_t* q, int M, int heads, float eps);
-// Lists the pools each token attends to, [M][kListed]. score: [M][cells / 4 + 1]. cells: cells in use after the step.
-void launch_pools(hipStream_t, const Attention&, const Step*, const float* index_q, float* score, int* list, int M, int cells);
+// Lists the pools each token attends to, [M][kListed]. score: [M][pool_stride(all cells)]. cells: cells in use after the step.
+// space: pool_space(M, all cells) bytes that are zero before the first call, or null. With it long rows of up to kMaxRows
+// tokens take less time. scored, unless null, is called between the two halves: the scores, then the choice.
+int pool_stride(int cells);
+std::size_t pool_space(int M, int cells);
+void launch_pools(hipStream_t, const Attention&, const Step*, const float* index_q, float* score, int* list, int M, int cells,
+                  void* space = nullptr, const std::function<void()>& scored = {});
 // Attention over the listed pools, or over every cell up to each row's own if list is null. The result goes to out, or to
 // out16 in FP16 if that is not null. A wave takes `each` chunks. scratch: attn_scratch(M, heads, chunks / each) floats.
 std::size_t attn_scratch(int M, int heads, int chunks);

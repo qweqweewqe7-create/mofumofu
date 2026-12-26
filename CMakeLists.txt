@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(mofu VERSION 0.2.1 LANGUAGES CXX)
+project(mofu VERSION 0.2.2 LANGUAGES CXX)
 set(MOFU_VERSION_SUFFIX "")
 set(MOFU_VERSION_STRING "${PROJECT_VERSION}${MOFU_VERSION_SUFFIX}")
 set(CMAKE_CXX_EXTENSIONS OFF)
@@ -34,7 +34,7 @@ include(CTest)
 add_library(rdna4 STATIC src/gguf.cpp src/runtime.cpp src/calcache.cpp src/calcpu.cpp src/caldot.cpp)
 target_sources(rdna4 PRIVATE src/planner.cpp src/traits_gemma.cpp src/traits_deepseek.cpp src/traits_qwen4exp.cpp src/traits_muse.cpp src/traits_nemochonk.cpp
   src/traits_generic.cpp src/tokenizer.cpp src/tokenizer_bpe.cpp src/tokenizer_spm.cpp
-  src/chat_template.cpp src/sampler.cpp src/generation.cpp src/ngram_drafter.cpp src/json.cpp src/chat_reply.cpp src/openai_api.cpp
+  src/chat_template.cpp src/sampler.cpp src/generation.cpp src/ngram_drafter.cpp src/json.cpp src/json_grammar.cpp src/chat_reply.cpp src/openai_api.cpp
   src/vision/mmproj.cpp src/vision/image.cpp)
 target_compile_definitions(rdna4 PRIVATE MOFU_VERSION_STRING="${MOFU_VERSION_STRING}")
 if(WIN32)
@@ -107,6 +107,12 @@ if(BUILD_TESTING)
   add_executable(speculative_test tests/speculative_test.cpp)
   target_link_libraries(speculative_test PRIVATE rdna4)
   add_test(NAME speculative COMMAND speculative_test)
+  add_executable(json_grammar_test tests/json_grammar_test.cpp)
+  target_link_libraries(json_grammar_test PRIVATE rdna4)
+  if(MSVC)
+    target_compile_options(json_grammar_test PRIVATE /utf-8)
+  endif()
+  add_test(NAME json_grammar COMMAND json_grammar_test)
   add_executable(vision_test tests/vision_test.cpp)
   target_link_libraries(vision_test PRIVATE rdna4)
   add_test(NAME vision COMMAND vision_test)
@@ -135,7 +141,7 @@ if(BUILD_TESTING)
   add_test(NAME reject-missing COMMAND mofu-inspect inspect missing.gguf)
   set_tests_properties(reject-missing PROPERTIES WILL_FAIL TRUE)
   if(RDNA4_HIP AND RDNA4_ROCM_ROOT)
-    set_tests_properties(core planner tokenizer_sampler chat server_api_test speculative vision cpu-only runner-help runner-version serve-help doctor-json calibrate-help reject-missing ${plan_smoke_names} PROPERTIES
+    set_tests_properties(core planner tokenizer_sampler chat server_api_test speculative json_grammar vision cpu-only runner-help runner-version serve-help doctor-json calibrate-help reject-missing ${plan_smoke_names} PROPERTIES
       ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${RDNA4_ROCM_ROOT}/bin")
   endif()
 endif()

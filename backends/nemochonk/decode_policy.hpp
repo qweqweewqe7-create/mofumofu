@@ -160,7 +160,8 @@ constexpr int auto_draft_experts(int capacity, bool secondary) noexcept {
     return secondary ? std::min(256, capacity / 8) : 0;
 }
 
-enum class DenseStage { HcNorm, ProjQkv, SsmConvGdp, MqaAttn, SharedDenseFfn, LatentUp, RouterHandoff, Gpu0Moe, Count };
+enum class DenseStage { HcNorm, ProjQkv, SsmConvGdp, MqaAttn, SharedDenseFfn, LatentUp, RouterHandoff, Gpu0Moe,
+                       IndexerScores, IndexerSelect, Count }; // The last two are parts of MqaAttn.
 
 #if defined(__HIPCC__)
 #define NC_GDP_HD __host__ __device__
@@ -278,7 +279,8 @@ public:
             if (c.detailed) {
                 std::fprintf(f, "[mofu]   %s GPU0 ms/fwd:", names[ci]);
                 constexpr const char* labels[] = {"hc_norm_ms", "proj_qkv_ms", "ssm_conv_gdp_ms", "mqa_attn_ms",
-                    "shared_dense_ffn_ms", "latent_up_ms", "router_handoff_ms", "gpu0_moe_ms"};
+                    "shared_dense_ffn_ms", "latent_up_ms", "router_handoff_ms", "gpu0_moe_ms",
+                    "indexer_scores_ms", "indexer_select_ms"};
                 static_assert(std::size(labels) == size_t(DenseStage::Count));
                 for (size_t i = 0; i < c.dense_stages.size(); ++i)
                     std::fprintf(f, " %s=%.3f", labels[i], c.dense_stages[i] * per);

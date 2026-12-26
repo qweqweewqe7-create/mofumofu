@@ -191,6 +191,7 @@ struct EngineImpl {
     Gemma4DraftConfig draft_cfg;
     bool              has_draft = false;
     bool              has_all_k_quants = false;
+    bool              q32_pipe = false; // every layer weight is Q4_0 or Q8_0
     TPShardPlan       plan;
     DevRankState      ranks[2];
     TP2AllReduceRing  ar_ring;
@@ -199,7 +200,7 @@ struct EngineImpl {
     int32_t           last_n_tokens = 0;
     int32_t           kv_max_pos    = -1;
     int32_t           nextn_h_row   = -1; // <0 means last_n_tokens - n_tokens
-    bool              profile_decode{}, profile_prefill{}, use_graph{}, verify_graph{}, f16x{}, pp_overlap{};
+    bool              profile_decode{}, profile_prefill{}, use_graph{}, verify_graph{}, f16x{}, pp_overlap{}, chunk_attention{};
     int               fp8x{}, pp_chunks{}, pp_ar_blocks{}, prof_calls{}, prof_pp_calls{};
 
     bool load(const g4_load_params_t & p, const g4_tune_params_t * tune, std::string & err);

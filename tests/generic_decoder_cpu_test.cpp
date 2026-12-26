@@ -229,6 +229,11 @@ void test_identify() {
     CHECK(identify({"glm5-next", 46, 4096, 288, 8, 0}) == "glm-5.3-flash");
     CHECK(identify({"qwen4exp", 41, 2048, 256, 8, 1}) == "qwen4-35b-a3b");
     CHECK(identify({"gemma4", 61, 5376, 0, 0, 0}) == "unknown");
+    CHECK(identify({"qwen35", 32, 2560, 0, 0, 0}) == "unknown"); // Linear attention layers: not a standard decoder
+    const auto text = unsupported_model({"qwen35", 32, 2560, 0, 0, 0});
+    CHECK(text.starts_with("unsupported model: architecture 'qwen35', 32 layers, hidden size 2560\n"));
+    for (const auto* a : {"llama", "qwen2", "qwen3", "mistral"}) CHECK(text.find(a, text.find('\n')) != std::string::npos);
+    CHECK(unsupported_model({"llama", 32, 4096, 8, 2, 0}).find("4096, 8 experts\n") != std::string::npos);
 }
 
 // ---------------------------------------------------------------------------------------------------------

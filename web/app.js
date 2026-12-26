@@ -292,7 +292,7 @@ function updateSpecNote(){
   if(!loaded){n.hidden=true;return}
   let cls="warn",txt,pill="Draft model on standby";
   if(t&&t.speculative&&t.draft_steps>0){cls="ok";txt="Draft model ran on the last turn: "+specText(t)+".";pill="Draft model active"}
-  else if(t){txt="Draft model did not run on the last turn. The answer was very short, or this model's draft supports greedy settings only (temperature 0, repeat penalty 1).";pill="Draft model idle"}
+  else if(t){txt="Draft model did not run on the last turn. JSON responses use target-only decoding.";pill="Draft model idle"}
   else{cls="";txt="Draft model ready. It speeds up generation without changing the sampling distribution. Each answer shows its acceptance rate.";pill="Draft model ready"}
   n.className="note "+cls;n.textContent=txt;n.hidden=false;
   p.textContent=pill;
@@ -304,6 +304,9 @@ function sampling(){
   return o;
 }
 const sysEl=$("#sys");sysEl.value=store.get("system","");sysEl.oninput=()=>store.set("system",sysEl.value);
+const formatEl=$("#responseFormat");
+formatEl.value=store.get("responseFormat","text")==="json_object"?"json_object":"text";
+formatEl.onchange=()=>store.set("responseFormat",formatEl.value);
 $("#sideBtn").onclick=()=>{const g=$("#chatGrid"),c=g.classList.toggle("collapsed");$("#sideBtn").textContent=c?"Show settings":"Hide settings";$("#sideBtn").setAttribute("aria-expanded",String(!c));store.set("sideCollapsed",c)};
 if(store.get("sideCollapsed",false))$("#sideBtn").click();
 
@@ -429,6 +432,7 @@ function conversation(){
 }
 async function run(a){
   const body=Object.assign({model:status?status.model.name:"model",stream:true,messages:conversation()},sampling());
+  body.response_format={type:formatEl.value};
   controller=new AbortController();setGenerating(true);
   a.specLoaded=!!(status&&status.model.speculative_active);setPhase("loading");
   const tick=setInterval(paintPhase,200);

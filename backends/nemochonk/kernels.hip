@@ -1888,7 +1888,7 @@ void launch_indexer_topk(
     const float * iq, const float * iw, const uint16_t * idx_k,
     int32_t * out_indices, float * score_scratch,
     int32_t pos, int32_t M, int32_t top_k, const DecodeStepArgs* step, int32_t context,
-    void * select_scratch) {
+    void * select_scratch, const std::function<void()> & scored) {
     const int32_t max_kv = pos + M;
     if (M >= 16) {
         dim3 grid((max_kv + 15) / 16, (M + 15) / 16);
@@ -1898,6 +1898,7 @@ void launch_indexer_topk(
         dim3 grid(tiles, M);
         k_indexer_scores_small<<<grid, 256, 0, stream>>>(iq, iw, idx_k, score_scratch, pos, M, max_kv, step);
     }
+    if (scored) scored();
     // Graph steps replay with a device-side pos, so the path and grid depend only on the static context.
     const int32_t span = step ? context : max_kv;
     const bool multi = select_scratch && top_k > 0 && M <= topk::kMaxRows && (!step || M <= 2) &&

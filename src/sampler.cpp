@@ -282,8 +282,62 @@ std::int32_t Sampler::sample(std::span<const float> logits, std::span<const std:
     return config_.temperature <= 0 ? candidates_.front().id : pick(candidates_, mass);
 }
 
+std::optional<std::int32_t> Sampler::finite_argmax(std::span<const float> logits) {
+    if (logits.empty() || logits.size() > INT32_MAX) return std::nullopt;
+    auto best = -std::numeric_limits<float>::infinity();
+    bool finite = true;
+    scan(logits, best, finite);
+    if (!finite) return std::nullopt;
+    return static_cast<std::int32_t>(std::find(logits.begin(), logits.end(), best) - logits.begin());
+}
+
 SampleDist Sampler::distribution(std::span<const float> logits, std::span<const std::int32_t> history) {
     return normalized(select(logits, history, false));
+}
+
+double Sampler::select_allowed(std::span<const float> logits, std::span<const std::int32_t> allowed,
+                               std::span<const std::int32_t> history, bool ranked) {
+    if (allowed.empty()) throw std::runtime_error("structured JSON has no allowed token");
+    if (logits.size() > INT32_MAX) reject_logits();
+    penalized_.clear();
+    for (const auto id : recent(history)) penalized_.push_back({id, 0});
+    const auto by_id = [](const Candidate& a, const Candidate& b) { return a.id < b.id; };
+    std::ranges::sort(penalized_, by_id);
+    auto repeated = penalized_.begin();
+    candidates_.clear();
+    Candidate best{-1, -std::numeric_limits<double>::infinity()};
+    const double temp = config_.temperature;
+    std::int32_t previous = -1;
+    for (const auto id : allowed) {
+        if (id <= previous || std::size_t(id) >= logits.size()) reject_logits();
+        previous = id;
+        double logit = logits[id];
+        if (!std::isfinite(logit)) reject_logits();
+        while (repeated != penalized_.end() && repeated->id < id) ++repeated;
+        if (repeated != penalized_.end() && repeated->id == id)
+            logit = logit < 0 ? logit * config_.repeat_penalty : logit / config_.repeat_penalty;
+        if (logit > best.weight) best = {id, logit};
+        if (temp > 0) candidates_.push_back({id, logit / temp});
+    }
+    if (temp <= 0) {
+        candidates_.assign(1, {best.id, 1});
+        max_scaled_ = best.weight;
+        return 1;
+    }
+    const auto k = config_.top_k ? std::min<std::size_t>(config_.top_k, allowed.size()) : allowed.size();
+    if (ranked || k < allowed.size() || config_.min_p > 0 || config_.top_p < 1) order(k);
+    return *truncate(weights(best.weight / temp));
+}
+
+std::int32_t Sampler::sample_allowed(std::span<const float> logits, std::span<const std::int32_t> allowed,
+                                     std::span<const std::int32_t> history) {
+    const auto mass = select_allowed(logits, allowed, history, true);
+    return config_.temperature <= 0 ? candidates_.front().id : pick(candidates_, mass);
+}
+
+SampleDist Sampler::distribution_allowed(std::span<const float> logits, std::span<const std::int32_t> allowed,
+                                          std::span<const std::int32_t> history) {
+    return normalized(select_allowed(logits, allowed, history, false));
 }
 
 std::optional<SampleDist> Sampler::compact_distribution(const CompactLogits& logits) {

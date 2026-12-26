@@ -25,8 +25,8 @@
 #include <psapi.h>
 #include <process.h>
 #endif
-// Upper bound accepted by --ctx; the planner decides whether a given context actually fits.
-static constexpr unsigned max_cli_context=262144;
+// Upper bound accepted by --ctx. The model may allow less, and the planner decides whether a context actually fits.
+static constexpr unsigned max_cli_context=rdna4::longest_context;
 
 #ifndef MOFU_VERSION_STRING
 #define MOFU_VERSION_STRING "0.2.0"
@@ -368,7 +368,8 @@ static std::string jplan(const PlacementPlan& p, const HardwareProfile& h, bool 
         j<<"{\"mode\":"<<jstr(q->second_gpu<0?"single":"dual")<<",\"gpu\":"<<q->gpu<<",\"second_gpu\":"<<q->second_gpu
          <<",\"second_expert_bytes\":"<<q->second_expert_bytes<<",\"context\":"<<q->context<<",\"prefill_chunk\":"<<q->prefill_chunk
          <<",\"expert_cache_bytes\":"<<q->expert_cache_bytes<<",\"host_pinned_bytes\":"<<q->host_pinned_bytes
-         <<",\"host_arena_bytes\":"<<q->host_arena_bytes<<",\"vram_reserve_bytes\":"<<q->vram_reserve_bytes<<'}';
+         <<",\"host_arena_bytes\":"<<q->host_arena_bytes<<",\"vram_reserve_bytes\":"<<q->vram_reserve_bytes
+         <<",\"kv_q8\":"<<(q->kv_q8?"true":"false")<<'}';
     } else if (const auto* m=std::get_if<MusePlan>(&p.backend)) {
         j<<"{\"mode\":"<<jstr(m->tp2?"tp2":"single")<<",\"dev_small\":"<<m->dev_small
          <<",\"dev_large\":"<<m->dev_large<<",\"max_ctx\":"<<m->max_ctx<<",\"max_batch\":"<<m->max_batch
@@ -381,6 +382,7 @@ static std::string jplan(const PlacementPlan& p, const HardwareProfile& h, bool 
         j<<",\"max_ctx\":"<<nc->max_ctx<<",\"max_batch\":"<<nc->max_batch
          <<",\"expert_cache_primary\":"<<nc->expert_cache_primary
          <<",\"expert_cache_secondary\":"<<nc->expert_cache_secondary
+         <<",\"expert_pin_bytes\":"<<nc->expert_pin_bytes
          <<",\"vram_reserve_primary\":"<<nc->vram_reserve_primary
          <<",\"vram_reserve_secondary\":"<<nc->vram_reserve_secondary<<'}';
     } else if (const auto* gd=std::get_if<GenericDensePlan>(&p.backend)) {
@@ -449,7 +451,8 @@ static void jprovenance(std::ostream& j, const Provenance& p) {
         j<<"{\"gpu_ids\":";
         jnumeric_array(j,n->gpu_ids);
         j<<",\"expert_cache_primary\":"<<n->expert_cache_primary
-         <<",\"expert_cache_secondary\":"<<n->expert_cache_secondary<<'}';
+         <<",\"expert_cache_secondary\":"<<n->expert_cache_secondary
+         <<",\"expert_pin_bytes\":"<<n->expert_pin_bytes<<'}';
     } else if(const auto* d=std::get_if<DeepSeekPlan>(&p.split.backend)) {
         j<<"{\"dual_mode\":"<<d->dual_mode<<",\"reserve_mb\":";
         jnumeric_array(j,d->reserve_mb);
@@ -695,7 +698,7 @@ static int mofu_main(int argc,wchar_t** argv) try {
                    "     (--tokens ID ... | --tokens-file FILE)\n"
                    "mofu FIRST.gguf --plan-only [--primary ID] [--secondary ID|-1] [--json OUT]\n"
                    "  --plan-only        inspect headers and device budgets, print the plan, and exit\n"
-                   "  --ctx N            session context in tokens, 1..262144 (256K)\n"
+                   "  --ctx N            session context in tokens, 1..1048576 (1M), above 262144 only if the model has it\n"
                    "  --host, --port     serve: listen address; open http://HOST:PORT/ for the web UI\n"
                    "  --api-key KEY      serve: require Authorization: Bearer KEY (also allows any browser origin)\n"
                    "  --allow-origin URL serve without a key: let pages from URL (http(s)://host[:port], or *)\n"
@@ -725,7 +728,7 @@ static int mofu_main(int argc,wchar_t** argv) try {
                    "  --json OUT         per-step latency, page faults and working set as JSON (no logits)\n"
                    "  --reset-mode       kv: clear KV/position; full: also restore placement state\n"
                    "  --placement        expert placement for DeepSeek (async, epoch, frozen) and NemoChonk (async, frozen)\n"
-                   "  --host-limit MIB   plan for this much RAM (DeepSeek, Qwen 3.8 / 4, Gemma 26B A4B)\n"
+                   "  --host-limit MIB   plan for this much RAM (DeepSeek, Qwen 3.8 / 4, Gemma 26B A4B, NemoChonk)\n"
                    "  --vram-limit MIB   cap the planned GPU budget (Gemma 26B A4B hybrid CPU-expert mode)\n"
                    "  --force FILE       teacher forcing: decode step i feeds FILE's token i-1 instead of the greedy\n"
                    "                     prediction (parity against a reference continuation; top1 is still recorded)\n";
@@ -733,6 +736,9 @@ static int mofu_main(int argc,wchar_t** argv) try {
     }
     const auto model_arg=serve?2:1;
     ServerOptions server_options;
+    if (serve) {
+        if (const auto* key = std::getenv("MOFU_API_KEY"); key && *key) server_options.api_key = key;
+    }
     InferenceOptions o;
     o.primary=-1;
     fs::path dump,json_out,tokens_file,draft_path,force_file,mmproj;
@@ -869,6 +875,9 @@ static int mofu_main(int argc,wchar_t** argv) try {
     const bool nemochonk=family=="nemochonk-nano-95b";
     const bool gemma_moe=family=="gemma4-26b-a4b";
     const bool generic=family=="generic-dense";
+    if(!plan_only && !gemma && !deepseek && !qwen4exp && !gemma_moe && !muse && !nemochonk && !generic)
+        throw std::runtime_error(unsupported_model(w.model));
+    if(o.context>max_context(w)) throw std::invalid_argument(context_too_long(w,o.context));
     const auto* draft_env=qwen4exp?L"MOFU_QFN_DFLASH2":gemma_moe?L"MOFU_G4MOE_DRAFT":nemochonk?L"MOFU_NEMO_DRAFT":muse?L"MOFU_MUSE_DRAFT":nullptr;
     if(!draft_path.empty() && !gemma && !draft_env)
         throw std::invalid_argument("--draft requires Gemma 31B, Gemma 26B A4B, Muse, NemoChonk or Qwen3.8 Flash Next");
@@ -898,14 +907,12 @@ static int mofu_main(int argc,wchar_t** argv) try {
     } else if(o.dense_ratio_small) throw std::invalid_argument("--muse-split applies to Muse and generic dense TP2");
     if(o.dense_ratio_small && !valid_split_ratio(*o.dense_ratio_small))
         throw std::invalid_argument("Muse/generic TP2 split expects a ratio in [0.20, 0.50]");
-    if(!plan_only && !gemma && !deepseek && !qwen4exp && !gemma_moe && !muse && !nemochonk && !generic)
-        throw std::runtime_error("no forward backend for "+std::string(family));
     // Token ID runs keep the experts where they are, so that they repeat exactly.
     o.placement=placement.value_or(nemochonk && (serve || text_mode)?Placement::Async:Placement::Frozen);
     if(!deepseek && !nemochonk && o.placement!=Placement::Frozen)
         throw std::invalid_argument("--placement applies to DeepSeek and NemoChonk");
-    if(host_limit && ((!qwen4exp && !gemma_moe && !deepseek) || (!plan_only && !auto_plan)))
-        throw std::invalid_argument("--host-limit requires DeepSeek, Qwen3.8 Flash Next, Qwen4 35B or Gemma 26B A4B planning");
+    if(host_limit && ((!qwen4exp && !gemma_moe && !deepseek && !nemochonk) || (!plan_only && !auto_plan)))
+        throw std::invalid_argument("--host-limit requires DeepSeek, Qwen3.8 Flash Next, Qwen4 35B, Gemma 26B A4B or NemoChonk planning");
     if(vram_limit && (!gemma_moe || (!plan_only && !auto_plan)))
         throw std::invalid_argument("--vram-limit requires Gemma 26B A4B planning");
     const auto batch_env=o.explicit_batch?std::nullopt:gemma?env_number(L"MOFU_G4_UBATCH"):
@@ -969,6 +976,7 @@ static int mofu_main(int argc,wchar_t** argv) try {
         request.placement=placement;
         const auto * fitq=std::getenv("G4_FITQ");
         request.fitq=gemma && fitq && *fitq;
+        request.images=o.images;
         if(gemma) {
             // Use the same legacy FFN/vocabulary values the engine accepts when pricing the ranks.
             const auto override_value=[](const wchar_t* key, unsigned low, unsigned high, unsigned alignment=1) {
@@ -987,7 +995,7 @@ static int mofu_main(int argc,wchar_t** argv) try {
             request.draft_topk=draft_topk.value_or(2);
             request.draft_bytes=fs::file_size(draft_path);
         }
-        if(qwen4exp && !draft_path.empty()) {
+        if((qwen4exp || muse) && !draft_path.empty()) {
             std::error_code none;
             request.draft_path=draft_path;
             request.draft_bytes=fs::is_regular_file(draft_path,none)?fs::file_size(draft_path):0;

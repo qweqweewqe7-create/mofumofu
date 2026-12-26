@@ -758,7 +758,9 @@ __device__ __forceinline__ float halfwarp_sum16(float v) {
 // Grid: (n_kv_heads * n_qh_groups, (M + 15) / 16), Block: 256 (8 warps = up to 8 GQA Q heads sharing 1 KV tile!)
 // Each warp computes a 16-query-token x 128-dim output tile using RDNA4 gfx12 FP16->FP32 WMMA,
 // achieving up to 16 Q-tokens x 8 Q-heads = 128x GDDR6 KV reuse per load!
-template <bool Q8>
+// Fast: the next tile is read while this one is computed, and work that leaves the running sums as they are is skipped.
+// Every value is added up in the same order, so the output is bitwise identical.
+template <bool Q8, bool Fast>
 __global__ __launch_bounds__(256) void k_flash_prefill_d128_wmma_gated_f16(
     const float * __restrict__ Q,
     const float * __restrict__ gate,
@@ -793,8 +795,10 @@ __global__ __launch_bounds__(256) void k_flash_prefill_d128_wmma_gated_f16(
     const bool head_active = (qh_local < qh_end);
 
     __shared__ int32_t s_qpos[16];
-    __shared__ __align__(16) uint16_t sK[16][136];
-    __shared__ __align__(16) uint16_t sV_T[128][24];
+    __shared__ __align__(16) uint16_t sK[Fast ? 2 : 1][16][136];
+    // Fast: value d of the keys is at [d % 8][d / 8 * 24]. A step of 8 values, as the loads write them, would be 96 words,
+    // which sends the 16 lanes of a key to the same LDS bank.
+    __shared__ __align__(16) uint16_t sV_T[Fast ? 2 : 1][Fast ? 8 : 128][Fast ? 392 : 24];
     __shared__ __align__(16) uint16_t sP[8][16][24];
 
     if (tid < 16) {
@@ -876,21 +880,132 @@ __global__ __launch_bounds__(256) void k_flash_prefill_d128_wmma_gated_f16(
     const int ld_t = tid >> 4;        // 0..15
     const int ld_d = (tid & 15) * 8;  // 0, 8, ..., 120
 
-    for (int32_t kp0 = k_start; kp0 <= k_end; kp0 += 16) {
+    if constexpr (Fast) {
+        typename KvReader<Q8>::Raw next_k{}, next_v{};
+        const auto fetch = [&](int32_t kp0) {
+            // Rows past the end read the last one and are cleared in put().
+            const int32_t kp = min(kp0 + ld_t, k_end), slot = ring ? (kp % cache_cap) : kp;
+            next_k = k_head.load(slot, ld_d);
+            next_v = v_head.load(slot, ld_d);
+        };
+        const auto put = [&](int side, int32_t kp0) {
+            uint4 k = KvReader<Q8>::fp16(next_k), v = KvReader<Q8>::fp16(next_v);
+            if (kp0 + ld_t > k_end) k = v = make_uint4(0, 0, 0, 0);
+            *reinterpret_cast<uint4 *>(&sK[side][ld_t][ld_d]) = k;
+            uint16_t vu[8];
+            __builtin_memcpy(vu, &v, 16);
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) sV_T[side][j][ld_d * 3 + ld_t] = vu[j];
+        };
+        // Sums of the 8 rows of a half wave: this lane has the one of row `mine`.
+        const int mine = (lane >> 3 & 1) | (lane >> 1 & 2) | (lane << 1 & 4);
+        float l_mine = 0.0f;
+        int side = 0;
+        fetch(k_start);
+        put(side, k_start);
+        __syncthreads();
+        for (int32_t kp0 = k_start; kp0 <= k_end; kp0 += 16) {
+            const bool more = kp0 + 16 <= k_end;
+            if (more) fetch(kp0 + 16);
+            if (head_active) {
+                floatx8_t s_acc = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+                halfx8_t k_frag[8]; // Kept in registers until all products are issued, see below.
+                #pragma unroll
+                for (int kt = 0; kt < 8; ++kt) __builtin_memcpy(&k_frag[kt], &sK[side][lane_i][kt * 16 + lane_h * 8], 16);
+                #pragma unroll
+                for (int kt = 0; kt < 8; ++kt) s_acc = mg_wmma_f32_16x16x16_f16(q_frag[kt], k_frag[kt], s_acc);
+#if defined(__HIP_DEVICE_COMPILE__)
+                #pragma unroll
+                for (int kt = 0; kt < 8; ++kt) __asm__ volatile("" : : "v"(k_frag[kt]));
+#endif
+                const bool unmasked_tile = (kp0 >= k_full_lo) && (kp0 + 15 <= q_pos_min);
+                const int32_t kp = kp0 + lane_i;
+                float s[8], p[8];
+                bool rises = false;
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    s[i] = s_acc[i];
+                    if (!unmasked_tile) {
+                        const int32_t qp = my_qpos[i];
+                        if (qp < 0 || kp > qp || kp < my_qlo[i] || kp > k_end) s[i] = -1e30f;
+                    }
+                    rises |= s[i] > m_run[i];
+                }
+                // Past the first tiles of a long context hardly any row finds a new maximum. Without one the factor of
+                // the older sums is exactly 1.
+                float alpha_mine = 1.0f;
+                if (__ballot(rises)) {
+                    #pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        const float m_new = fmaxf(m_run[i], halfwarp_max16(s[i]));
+                        const float alpha = __expf(m_run[i] - m_new);
+                        m_run[i] = m_new;
+                        if (i == mine) alpha_mine = alpha;
+                        #pragma unroll
+                        for (int dt = 0; dt < 8; ++dt) o_acc[dt][i] *= alpha;
+                    }
+                }
+                halfx8_t ph;
+                bool any = false;
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    p[i] = (s[i] > -1e29f) ? __expf(s[i] - m_run[i]) : 0.0f;
+                    ph[i] = static_cast<_Float16>(p[i]);
+                    any |= ph[i] != static_cast<_Float16>(0.0f);
+                }
+                // The tree of halfwarp_sum16 (lanes 8, 4, 2, 1 apart) for all rows at once: each step hands half of the
+                // rows to the other lane.
+                #pragma unroll
+                for (int n = 4, bit = 8; n; n >>= 1, bit >>= 1)
+                    #pragma unroll
+                    for (int i = 0; i < n; ++i) {
+                        const float even = p[2 * i], odd = p[2 * i + 1];
+                        const float keep = (lane & bit) ? odd : even, give = (lane & bit) ? even : odd;
+                        p[i] = keep + __shfl_xor(give, bit, 32);
+                    }
+                l_mine = fmaf(l_mine, alpha_mine, p[0] + __shfl_xor(p[0], 1, 32));
+
+                if (__ballot(any)) { // Weights that are all zero in FP16 add nothing.
+                    uint16_t pb[8];
+                    __builtin_memcpy(pb, &ph, 16);
+                    #pragma unroll
+                    for (int i = 0; i < 8; ++i) sP[wid][q_base + i][lane_i] = pb[i];
+                    halfx8_t p_frag, v_frag[8]; // Only this wave uses its part of sP.
+                    __builtin_memcpy(&p_frag, &sP[wid][lane_i][lane_h * 8], 16);
+                    #pragma unroll
+                    for (int dt = 0; dt < 8; ++dt) __builtin_memcpy(&v_frag[dt], &sV_T[side][lane_i & 7][(dt * 2 + (lane_i >> 3)) * 24 + lane_h * 8], 16);
+                    #pragma unroll
+                    for (int dt = 0; dt < 8; ++dt) o_acc[dt] = mg_wmma_f32_16x16x16_f16(p_frag, v_frag[dt], o_acc[dt]);
+#if defined(__HIP_DEVICE_COMPILE__)
+                    __asm__ volatile("" : : "v"(p_frag));
+                    #pragma unroll
+                    for (int dt = 0; dt < 8; ++dt) __asm__ volatile("" : : "v"(v_frag[dt]));
+#endif
+                }
+            }
+            if (more) {
+                side ^= 1; // Every wave is done with this side since the last barrier.
+                put(side, kp0 + 16);
+                __syncthreads();
+            }
+        }
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) l_run[i] = __shfl(l_mine, lane_h * 16 + ((i & 1) << 3 | (i & 2) << 1 | (i & 4) >> 1), 32);
+    } else for (int32_t kp0 = k_start; kp0 <= k_end; kp0 += 16) {
         const int32_t t_cnt = min(16, k_end - kp0 + 1);
         if (ld_t < t_cnt) {
             const int32_t kp = kp0 + ld_t;
             const int32_t slot = ring ? (kp % cache_cap) : kp;
-            *reinterpret_cast<uint4 *>(&sK[ld_t][ld_d]) = KvReader<Q8>::fp16(k_head.load(slot, ld_d));
+            *reinterpret_cast<uint4 *>(&sK[0][ld_t][ld_d]) = KvReader<Q8>::fp16(k_head.load(slot, ld_d));
             const uint4 v8 = KvReader<Q8>::fp16(v_head.load(slot, ld_d));
             uint16_t vu[8];
             __builtin_memcpy(vu, &v8, 16);
             #pragma unroll
-            for (int j = 0; j < 8; ++j) sV_T[ld_d + j][ld_t] = vu[j];
+            for (int j = 0; j < 8; ++j) sV_T[0][ld_d + j][ld_t] = vu[j];
         } else {
-            *reinterpret_cast<uint4 *>(&sK[ld_t][ld_d]) = make_uint4(0, 0, 0, 0);
+            *reinterpret_cast<uint4 *>(&sK[0][ld_t][ld_d]) = make_uint4(0, 0, 0, 0);
             #pragma unroll
-            for (int j = 0; j < 8; ++j) sV_T[ld_d + j][ld_t] = 0;
+            for (int j = 0; j < 8; ++j) sV_T[0][ld_d + j][ld_t] = 0;
         }
         __syncthreads();
 
@@ -902,7 +1017,7 @@ __global__ __launch_bounds__(256) void k_flash_prefill_d128_wmma_gated_f16(
             // about 1 of 2000 launches on gfx1201.
             halfx8_t k_frag[8];
             #pragma unroll
-            for (int kt = 0; kt < 8; ++kt) __builtin_memcpy(&k_frag[kt], &sK[lane_i][kt * 16 + lane_h * 8], 16);
+            for (int kt = 0; kt < 8; ++kt) __builtin_memcpy(&k_frag[kt], &sK[0][lane_i][kt * 16 + lane_h * 8], 16);
             #pragma unroll
             for (int kt = 0; kt < 8; ++kt) s_acc = mg_wmma_f32_16x16x16_f16(q_frag[kt], k_frag[kt], s_acc);
 #if defined(__HIP_DEVICE_COMPILE__)
@@ -949,7 +1064,7 @@ __global__ __launch_bounds__(256) void k_flash_prefill_d128_wmma_gated_f16(
             #pragma unroll
             for (int dt = 0; dt < 8; ++dt) {
                 halfx8_t v_frag;
-                __builtin_memcpy(&v_frag, &sV_T[dt * 16 + lane_i][lane_h * 8], 16);
+                __builtin_memcpy(&v_frag, &sV_T[0][dt * 16 + lane_i][lane_h * 8], 16);
                 o_acc[dt] = mg_wmma_f32_16x16x16_f16(p_frag, v_frag, o_acc[dt]);
             }
         }
@@ -995,9 +1110,18 @@ void launch_flash_prefill_d128_gated_f16(
     const int32_t n_qh_groups = (gqa_ratio + 7) / 8;
     const dim3 grid(n_kv_heads * n_qh_groups, (M + 15) / 16);
     const auto launch = [&](auto fmt) {
-        k_flash_prefill_d128_wmma_gated_f16<decltype(fmt)::value><<<grid, dim3(256), 0, stream>>>(
-            Q, gate, k_cache, v_cache, positions_dev, out_f16,
-            M, q_head_start, q_head_count, gqa_ratio, n_kv_heads, n_qh_groups, cache_cap, swa_window);
+        static const bool plain = [] {
+            const char * v = std::getenv("MOFU_MUSE_PREFILL_FAST"); // 0: the plain tile loop, for comparisons
+            return v && v[0] == '0';
+        }();
+        if (plain)
+            k_flash_prefill_d128_wmma_gated_f16<decltype(fmt)::value, false><<<grid, dim3(256), 0, stream>>>(
+                Q, gate, k_cache, v_cache, positions_dev, out_f16,
+                M, q_head_start, q_head_count, gqa_ratio, n_kv_heads, n_qh_groups, cache_cap, swa_window);
+        else
+            k_flash_prefill_d128_wmma_gated_f16<decltype(fmt)::value, true><<<grid, dim3(256), 0, stream>>>(
+                Q, gate, k_cache, v_cache, positions_dev, out_f16,
+                M, q_head_start, q_head_count, gqa_ratio, n_kv_heads, n_qh_groups, cache_cap, swa_window);
     };
     if (kv_q8) launch(std::true_type{});
     else launch(std::false_type{});
@@ -2043,12 +2167,13 @@ __global__ __launch_bounds__(256) void k_tp2_allreduce_q8_duplex(
 }
 
 bool launch_tp2_allreduce_q8_wide(
-    hipStream_t stream, const ArRing & ring, int slot, int token, float * data, int64_t n_elems, bool duplex) {
+    hipStream_t stream, const ArRing & ring, int slot, int token, float * data, int64_t n_elems, bool duplex,
+    int max_blocks) {
     if (n_elems <= kArBf16MaxElems || (n_elems % kQ8TileFloats) != 0 || !ring.sig) return false;
     const int64_t n_tiles = n_elems / kQ8TileFloats;
     if (static_cast<size_t>(n_tiles) * kQ8TileBytes > ring.slot_elems * sizeof(float)) return false;
     const int64_t want = n_tiles / 16; // >= 16 tiles (2 per wave) per block
-    const int nblk = static_cast<int>(want < 1 ? 1 : (want > kArQ8MaxBlocks ? kArQ8MaxBlocks : want));
+    const int nblk = static_cast<int>(want < 1 ? 1 : (want > max_blocks ? max_blocks : want));
     const int r = ring.rank, peer = 1 - r;
     auto * my_slot = reinterpret_cast<uint8_t *>(ring.buf[r] + static_cast<size_t>(slot) * ring.slot_elems);
     const auto * peer_slot = reinterpret_cast<const uint8_t *>(ring.buf[peer] + static_cast<size_t>(slot) * ring.slot_elems);

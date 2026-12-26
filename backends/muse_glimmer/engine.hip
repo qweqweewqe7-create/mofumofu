@@ -415,6 +415,11 @@ struct RankSession {
     int dev = 0;
     hipStream_t stream = nullptr;
     rdna4::runtime::StreamDone done;   // of stream
+    // Pipelined TP2 prefill: the AllReduce of one part of the batch runs here while `stream` computes the next part.
+    static constexpr int kPipeParts = 4;
+    hipStream_t ar_stream = nullptr;
+    hipEvent_t ev_ready[kPipeParts] = {};   // partial sums of a part are complete (stream)
+    hipEvent_t ev_reduced[kPipeParts] = {}; // its AllReduce is complete (ar_stream)
     DevBuf kv_arena;
     std::vector<void *> k_cache; // per layer, FP16 or Q8_0 (ModelState::kv_q8)
     std::vector<void *> v_cache;
@@ -469,6 +474,16 @@ struct RankSession {
         if (h_out) { (void)hipHostFree(h_out); h_out = nullptr; }
         if (h_logits) { (void)hipHostFree(h_logits); h_logits = nullptr; }
         done.reset();
+        if (ar_stream) {
+            (void)hipSetDevice(dev);
+            (void)hipStreamSynchronize(ar_stream);
+            for (int c = 0; c < kPipeParts; ++c) {
+                if (ev_ready[c]) { (void)hipEventDestroy(ev_ready[c]); ev_ready[c] = nullptr; }
+                if (ev_reduced[c]) { (void)hipEventDestroy(ev_reduced[c]); ev_reduced[c] = nullptr; }
+            }
+            (void)hipStreamDestroy(ar_stream);
+            ar_stream = nullptr;
+        }
         if (stream) { (void)hipSetDevice(dev); (void)hipStreamDestroy(stream); stream = nullptr; }
         kv_arena.release();
         x_buf.release(); proj_buf.release(); x_q8_buf.release(); x_f16_buf.release();
@@ -570,6 +585,12 @@ public:
         ar_fused_ = env_flag("MOFU_MUSE_AR_FUSED", false);
         ar_wide_ = env_flag("MOFU_MUSE_AR_WIDE", true);
         ar_duplex_ = env_flag("MOFU_MUSE_AR_DUPLEX", false);
+        //   MOFU_MUSE_PREFILL_PIPE  prefill in parts of whole 128-row tiles: the AllReduce of a part overlaps the
+        //                        computation of the next one (bitwise = MOFU_MUSE_PREFILL_PIPE=0)
+        //   MOFU_MUSE_PIPE_PARTS / MOFU_MUSE_PIPE_AR_BLOCKS  parts per batch, workgroups of an overlapped AllReduce
+        prefill_pipe_ = n_ranks == 2 && env_flag("MOFU_MUSE_PREFILL_PIPE", true);
+        pipe_parts_ = std::clamp(env_int("MOFU_MUSE_PIPE_PARTS", 2), 2, RankSession::kPipeParts);
+        pipe_ar_blocks_ = std::clamp(env_int("MOFU_MUSE_PIPE_AR_BLOCKS", 3), 1, kArQ8MaxBlocks);
         verify_rows_ = env_flag("MOFU_MUSE_VERIFY_ROWS", true);
         // MOFU_MUSE_DEC_SPLITS_X=2|4 multiplies the FlashDecode split counts (more blocks on 32/64 CUs for the
         // 2-KV-head grid). Changes the split-merge rounding, so it is opt-in (default 1 = bitwise unchanged).
@@ -591,6 +612,15 @@ public:
             rs.graphs.set_destroyer(rdna4::runtime::HipGraphExecDestroy{rs.dev});
             hip_require(hipSetDevice(rs.dev), "set device");
             hip_require(hipStreamCreateWithFlags(&rs.stream, hipStreamNonBlocking), "create stream");
+            if (prefill_pipe_) {
+                int low = 0, high = 0;
+                (void)hipDeviceGetStreamPriorityRange(&low, &high);
+                hip_require(hipStreamCreateWithPriority(&rs.ar_stream, hipStreamNonBlocking, high), "create AllReduce stream");
+                for (int c = 0; c < RankSession::kPipeParts; ++c) {
+                    hip_require(hipEventCreateWithFlags(&rs.ev_ready[c], hipEventDisableTiming), "create pipeline event");
+                    hip_require(hipEventCreateWithFlags(&rs.ev_reduced[c], hipEventDisableTiming), "create pipeline event");
+                }
+            }
 
             // Allocate KV arena
             const size_t kv_bytes = static_cast<size_t>(kv_bytes_for_context(cfg, context_, max_batch_, model_->kv_q8));
@@ -964,8 +994,8 @@ private:
     }
 
     // Prefill AllReduce of proj [M, dim] (M * dim > kArBf16MaxElems -> Q8-32 wire, as in g4).
-    void prefill_allreduce(int r, hipStream_t s, int slot, int token, float * data, int64_t n_elems) {
-        if (ar_wide_ && launch_tp2_allreduce_q8_wide(s, ar_[r], slot, token, data, n_elems, ar_duplex_)) return;
+    void prefill_allreduce(int r, hipStream_t s, int slot, int token, float * data, int64_t n_elems, int max_blocks = kArQ8MaxBlocks) {
+        if (ar_wide_ && launch_tp2_allreduce_q8_wide(s, ar_[r], slot, token, data, n_elems, ar_duplex_, max_blocks)) return;
         g4::launch_tp2_allreduce_fast(s, ar_ring_, r, slot, token, data, n_elems);
     }
 
@@ -1181,7 +1211,7 @@ private:
                 static_cast<g4::block_q8_1 *>(rs.o_q8_buf.ptr),
                 sh.q_head_start, sh.q_head_count, cfg.n_head, cfg.n_head_kv,
                 cap, is_swa ? cfg.swa_window : 0, is_swa ? swa_splits : global_splits);
-            mark(prof::kRopeKvAttn);
+            mark(is_swa ? prof::kSwaAttn : prof::kGlobalAttn);
 
             g4::launch_gemv_q8_1_fast(
                 s, g4::GGMLType::Q4_K, lw.wo,
@@ -1348,11 +1378,18 @@ private:
             positions[m] = static_cast<int32_t>(pos_) + m;
         }
 
-        const int total_ar = (n_ranks == 2) ? (cfg.n_layers * 2) : 0;
+        const bool fused = use_fused_ar(M);
+        // Parts start at whole 128-row GEMM tiles and 16-row attention tiles, and every Q8-32 wire block lies inside a
+        // row: each kernel sees the same tiles as without the pipeline. Stage stamps need one stream.
+        struct Part { int32_t first, count; };
+        std::vector<Part> parts;
+        if (prefill_pipe_ && !fused && !prof_ && verify_argmax.empty() && M >= 256) {
+            const int32_t n = std::min<int32_t>(pipe_parts_, M / 128), each = M / n / 128 * 128;
+            for (int32_t c = 0; c < n; ++c) parts.push_back({c * each, c + 1 < n ? each : M - c * each});
+        }
+        const int total_ar = (n_ranks == 2) ? cfg.n_layers * 2 * std::max<int>(1, static_cast<int>(parts.size())) : 0;
         std::vector<int> ar_tok(total_ar), ar_slot(total_ar);
         for (int i = 0; i < total_ar; ++i) ar_tok[i] = ar_ring_.next_token_and_slot(ar_slot[i]);
-
-        const bool fused = use_fused_ar(M);
 
         auto run_gemm = [&](hipStream_t s, const void * W, const uint16_t * X_f16, float * Y, int32_t m, int32_t N, int32_t K) {
             if (!g4::launch_gemm_wmma_f16x_fast(s, g4::GGMLType::Q4_K, W, X_f16, Y, m, N, K)) {
@@ -1426,10 +1463,14 @@ private:
                                                  q8, f16, M, dim, cfg.post_norm_eps, cfg.rms_eps);
             };
 
-            for (int32_t il = 0; il < cfg.n_layers; ++il) {
+            const bool want_head = !last_logits.empty() || !verify_argmax.empty();
+            // Rows [first, first + count) of layer il, up to this rank's partial sums of the attention output in proj.
+            auto attention = [&](int32_t il, int32_t first, int32_t count) {
                 const auto & lw = rw.layers[il];
                 const bool is_swa = cfg.is_swa_layer(il);
                 const int32_t cap = cfg.kv_cap(il, static_cast<int32_t>(context_), static_cast<int32_t>(max_batch_));
+                const auto * x16 = x_f16 + static_cast<size_t>(first) * dim;
+                const auto * pos = static_cast<const int32_t *>(rs.pos_dev.ptr) + first;
 
                 // Q | K | V | attn-gate in ONE multi-segment WMMA launch (K/V tiles no longer run as tiny
                 // 2-column-tile grids on their own; bitwise identical to four separate GEMMs).
@@ -1439,8 +1480,8 @@ private:
                     {lw.wv, static_cast<float *>(rs.v_buf.ptr), kv_dim},
                     {lw.wgate, static_cast<float *>(rs.gate_buf.ptr), q_dim},
                 };
-                if (!launch_gemm_wmma_q4k_f16x_multi(s, segs, 4, x_f16, M, dim)) {
-                    for (const auto & sg : segs) run_gemm(s, sg.W, x_f16, sg.Y, M, sg.N, dim);
+                if (!launch_gemm_wmma_q4k_f16x_multi(s, segs, 4, x16, count, dim)) {
+                    for (const auto & sg : segs) run_gemm(s, sg.W, x16, sg.Y, count, sg.N, dim);
                 }
                 mark(prof::kAttnNormQkv);
 
@@ -1450,43 +1491,94 @@ private:
                     static_cast<const float *>(rs.v_buf.ptr),
                     static_cast<const float *>(lw.attn_q_norm),
                     static_cast<const float *>(lw.attn_k_norm),
-                    static_cast<const int32_t *>(rs.pos_dev.ptr),
-                    rs.k_cache[il], rs.v_cache[il], model_->kv_q8,
-                    M, sh.q_head_count, cfg.n_head_kv, cfg.head_dim,
+                    pos, rs.k_cache[il], rs.v_cache[il], model_->kv_q8,
+                    count, sh.q_head_count, cfg.n_head_kv, cfg.head_dim,
                     cap, is_swa, cfg.uses_rope(il), cfg.rms_eps, cfg.rope_freq_base);
 
                 launch_flash_prefill_d128_gated_f16(
                     s, static_cast<const float *>(rs.q_buf.ptr),
                     static_cast<const float *>(rs.gate_buf.ptr),
                     rs.k_cache[il], rs.v_cache[il], model_->kv_q8,
-                    static_cast<const int32_t *>(rs.pos_dev.ptr),
-                    static_cast<uint16_t *>(rs.o_f16_buf.ptr),
-                    M, sh.q_head_start, sh.q_head_count, cfg.n_head, cfg.n_head_kv,
+                    pos, static_cast<uint16_t *>(rs.o_f16_buf.ptr),
+                    count, sh.q_head_start, sh.q_head_count, cfg.n_head, cfg.n_head_kv,
                     cap, is_swa ? cfg.swa_window : 0);
-                mark(prof::kRopeKvAttn);
+                mark(is_swa ? prof::kSwaAttn : prof::kGlobalAttn);
 
-                run_gemm(s, lw.wo, static_cast<const uint16_t *>(rs.o_f16_buf.ptr), static_cast<float *>(rs.proj_buf.ptr), M, dim, q_dim);
+                run_gemm(s, lw.wo, static_cast<const uint16_t *>(rs.o_f16_buf.ptr),
+                         static_cast<float *>(rs.proj_buf.ptr) + static_cast<size_t>(first) * dim, count, dim, q_dim);
                 mark(prof::kWo);
+            };
+            auto feed_forward = [&](int32_t il, int32_t first, int32_t count) {
+                const auto & lw = rw.layers[il];
+                const auto * x16 = x_f16 + static_cast<size_t>(first) * dim;
+                auto * ffn_h = static_cast<uint16_t *>(rs.ffn_f16_buf.ptr);
+                if (!fused_ffn_ || !launch_gemm_wmma_q4k_gate_up_swiglu_f16(s, lw.ffn_gate, lw.ffn_up, x16, ffn_h, count, ff_dim, dim)) {
+                    require(rs.ffn_g_buf.ptr && rs.ffn_u_buf.ptr, "unfused FFN scratch not allocated");
+                    run_gemm(s, lw.ffn_gate, x16, static_cast<float *>(rs.ffn_g_buf.ptr), count, ff_dim, dim);
+                    run_gemm(s, lw.ffn_up, x16, static_cast<float *>(rs.ffn_u_buf.ptr), count, ff_dim, dim);
+                    launch_swiglu_f16(s, static_cast<const float *>(rs.ffn_g_buf.ptr),
+                                      static_cast<const float *>(rs.ffn_u_buf.ptr),
+                                      ffn_h, static_cast<int64_t>(count) * ff_dim);
+                }
+                mark(prof::kFfnNormGateUp);
+                run_gemm(s, lw.ffn_down, ffn_h, static_cast<float *>(rs.proj_buf.ptr) + static_cast<size_t>(first) * dim, count, dim, ff_dim);
+                mark(prof::kFfnDown);
+            };
 
+            if (!parts.empty()) {
+                const int n = static_cast<int>(parts.size());
+                auto reduce = [&](int c) {
+                    const auto [first, count] = parts[static_cast<size_t>(c)];
+                    hip_require(hipEventRecord(rs.ev_ready[c], s), "record partial sums");
+                    hip_require(hipStreamWaitEvent(rs.ar_stream, rs.ev_ready[c], 0), "wait partial sums");
+                    prefill_allreduce(r, rs.ar_stream, ar_slot[ar_idx], ar_tok[ar_idx],
+                                      static_cast<float *>(rs.proj_buf.ptr) + static_cast<size_t>(first) * dim,
+                                      static_cast<int64_t>(count) * dim, pipe_ar_blocks_);
+                    ++ar_idx;
+                    hip_require(hipEventRecord(rs.ev_reduced[c], rs.ar_stream), "record AllReduce");
+                };
+                auto post_norm = [&](int c, const float * post_w, const float * next_w, bool head) {
+                    const auto [first, count] = parts[static_cast<size_t>(c)];
+                    const size_t at = static_cast<size_t>(first) * dim;
+                    hip_require(hipStreamWaitEvent(s, rs.ev_reduced[c], 0), "wait AllReduce");
+                    launch_post_norm_add_pre_norm_mg(
+                        s, static_cast<float *>(rs.x_buf.ptr) + at, static_cast<float *>(rs.proj_buf.ptr) + at, post_w, next_w,
+                        head ? static_cast<g4::block_q8_1 *>(rs.x_q8_buf.ptr) + at / 32 : nullptr,
+                        next_w && !head ? static_cast<uint16_t *>(rs.x_f16_buf.ptr) + at : nullptr,
+                        count, dim, cfg.post_norm_eps, cfg.rms_eps);
+                };
+                // The FFN output of layer il joins the residual once its AllReduce is through.
+                auto finish_layer = [&](int32_t il, int c) {
+                    const bool last = il + 1 == cfg.n_layers;
+                    const float * next_w = !last ? static_cast<const float *>(rw.layers[il + 1].attn_norm)
+                                                 : want_head ? static_cast<const float *>(rw.output_norm) : nullptr;
+                    post_norm(c, static_cast<const float *>(rw.layers[il].ffn_post_norm), next_w, last && want_head);
+                    const auto [first, count] = parts[static_cast<size_t>(c)];
+                    if (taps) dfl_tap(s, il, static_cast<const float *>(rs.x_buf.ptr), taps, std::max(tap_m0, first), first + count);
+                };
+                for (int32_t il = 0; il < cfg.n_layers; ++il) {
+                    for (int c = 0; c < n; ++c) {
+                        if (il) finish_layer(il - 1, c);
+                        attention(il, parts[static_cast<size_t>(c)].first, parts[static_cast<size_t>(c)].count);
+                        reduce(c);
+                    }
+                    for (int c = 0; c < n; ++c) {
+                        post_norm(c, static_cast<const float *>(rw.layers[il].attn_post_norm),
+                                  static_cast<const float *>(rw.layers[il].ffn_norm), false);
+                        feed_forward(il, parts[static_cast<size_t>(c)].first, parts[static_cast<size_t>(c)].count);
+                        reduce(c);
+                    }
+                }
+                for (int c = 0; c < n; ++c) finish_layer(cfg.n_layers - 1, c);
+            } else for (int32_t il = 0; il < cfg.n_layers; ++il) {
+                const auto & lw = rw.layers[il];
+                attention(il, 0, M);
                 reduce_post_norm(static_cast<const float *>(lw.attn_post_norm),
                                  static_cast<const float *>(lw.ffn_norm),
                                  nullptr, static_cast<uint16_t *>(rs.x_f16_buf.ptr), prof::kAttnAllReduce);
-
-                auto * ffn_h = static_cast<uint16_t *>(rs.ffn_f16_buf.ptr);
-                if (!fused_ffn_ || !launch_gemm_wmma_q4k_gate_up_swiglu_f16(s, lw.ffn_gate, lw.ffn_up, x_f16, ffn_h, M, ff_dim, dim)) {
-                    require(rs.ffn_g_buf.ptr && rs.ffn_u_buf.ptr, "unfused FFN scratch not allocated");
-                    run_gemm(s, lw.ffn_gate, x_f16, static_cast<float *>(rs.ffn_g_buf.ptr), M, ff_dim, dim);
-                    run_gemm(s, lw.ffn_up, x_f16, static_cast<float *>(rs.ffn_u_buf.ptr), M, ff_dim, dim);
-                    launch_swiglu_f16(s, static_cast<const float *>(rs.ffn_g_buf.ptr),
-                                      static_cast<const float *>(rs.ffn_u_buf.ptr),
-                                      ffn_h, static_cast<int64_t>(M) * ff_dim);
-                }
-                mark(prof::kFfnNormGateUp);
-                run_gemm(s, lw.ffn_down, ffn_h, static_cast<float *>(rs.proj_buf.ptr), M, dim, ff_dim);
-                mark(prof::kFfnDown);
+                feed_forward(il, 0, M);
 
                 const bool is_last_layer = (il + 1 == cfg.n_layers);
-                const bool want_head = !last_logits.empty() || !verify_argmax.empty();
                 const float * next_w = is_last_layer
                     ? (want_head ? static_cast<const float *>(rw.output_norm) : nullptr)
                     : static_cast<const float *>(rw.layers[il + 1].attn_norm);
@@ -1711,7 +1803,7 @@ private:
                     static_cast<float *>(rs.partial_buf.ptr), partial_row_floats(r), o_q8, M, is_swa ? swa : glb,
                     sh.q_head_start, sh.q_head_count, cfg.n_head, cfg.n_head_kv,
                     cap, is_swa ? cfg.swa_window : 0);
-                mark(prof::kRopeKvAttn);
+                mark(is_swa ? prof::kSwaAttn : prof::kGlobalAttn);
 
                 require(gemv(lw.wo, o_q8, proj, dim, q_dim), "verify wo GEMV unavailable");
                 mark(prof::kWo);
@@ -2161,6 +2253,8 @@ private:
     bool ar_fused_ = false;
     bool ar_wide_ = true;
     bool ar_duplex_ = false;
+    bool prefill_pipe_ = false;
+    int pipe_parts_ = 2, pipe_ar_blocks_ = 3;
     bool verify_rows_ = true;
     bool verify_wide_ = env_flag("MOFU_MUSE_VERIFY_WIDE", true);
     bool adaptive_window_ = env_flag("MOFU_MUSE_DFLASH_ADAPTIVE", false) &&

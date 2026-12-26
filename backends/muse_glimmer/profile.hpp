@@ -56,7 +56,8 @@ inline Level level_from_env() {
 enum Stage : std::uint8_t {
     kEmbed = 0,
     kAttnNormQkv,
-    kRopeKvAttn,
+    kSwaAttn,    // with RoPE and the KV store
+    kGlobalAttn, // the same for the layers without a window
     kWo,
     kAttnAllReduce,
     kFfnNormGateUp,
@@ -68,7 +69,7 @@ enum Stage : std::uint8_t {
 };
 
 inline constexpr const char * kStageNames[kStages] = {
-    "embed", "attn_norm_qkv", "rope_kv_attn", "wo", "attn_allreduce",
+    "embed", "attn_norm_qkv", "attn_swa", "attn_global", "wo", "attn_allreduce",
     "ffn_norm_gate_up", "ffn_down", "ffn_allreduce", "lm_head",
 };
 
@@ -394,8 +395,8 @@ private:
 
         const auto & s0 = c.rank[0].stage_ms;
         const auto & s1 = c.rank[1].stage_ms;
-        const double a0 = (s0[kAttnNormQkv] + s0[kRopeKvAttn] + s0[kWo]) * tper;
-        const double a1 = (s1[kAttnNormQkv] + s1[kRopeKvAttn] + s1[kWo]) * tper;
+        const double a0 = (s0[kAttnNormQkv] + s0[kSwaAttn] + s0[kGlobalAttn] + s0[kWo]) * tper;
+        const double a1 = (s1[kAttnNormQkv] + s1[kSwaAttn] + s1[kGlobalAttn] + s1[kWo]) * tper;
         const double f0 = (s0[kFfnNormGateUp] + s0[kFfnDown]) * tper;
         const double f1 = (s1[kFfnNormGateUp] + s1[kFfnDown]) * tper;
         const double l0 = s0[kLmHead] * tper, l1 = s1[kLmHead] * tper;

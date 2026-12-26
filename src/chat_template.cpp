@@ -190,7 +190,7 @@ std::string gemma_properties(const Object& properties) {
 }
 
 std::string gemma_tools_chat(std::span<const ChatMessage> messages, std::span<const Value> tools,
-                             bool add_assistant, bool empty_thought) {
+                             bool add_assistant, bool empty_thought, std::size_t* assistant_begin) {
     const auto [system, turns] = split_system(messages, "\n\n");
     std::string out = "<bos>";
     if (!system.empty() || !tools.empty()) {
@@ -231,6 +231,7 @@ std::string gemma_tools_chat(std::span<const ChatMessage> messages, std::span<co
             open = false;
         } else if (!open) out += "<turn|>\n";
     }
+    if (assistant_begin) *assistant_begin = out.size();
     if (add_assistant && !open) {
         out += "<|turn>model\n";
         if (empty_thought) out += "<|channel>thought\n<channel|>";
@@ -251,7 +252,7 @@ std::string hermes_call(const ToolCall& call) {
 }
 
 std::string chatml_tools_chat(std::span<const ChatMessage> messages, std::span<const Value> tools, std::string_view jinja,
-                              ReplyStyle style, bool add_assistant) {
+                              ReplyStyle style, bool add_assistant, std::size_t* assistant_begin) {
     // Qwen4 has a tool role and declares tools in front of the client's system message; others merge the two.
     const bool tool_role = jinja.find("<|im_start|>tool") != jinja.npos;
     const bool xml = style == ReplyStyle::QwenXml;
@@ -311,6 +312,7 @@ std::string chatml_tools_chat(std::span<const ChatMessage> messages, std::span<c
             turn("assistant", thought + body);
         } else turn(m.role, m.content);
     }
+    if (assistant_begin) *assistant_begin = out.size();
     if (add_assistant) out += "<|im_start|>assistant\n" + thought;
     return out;
 }
@@ -437,7 +439,8 @@ std::string muse_tools_chat(std::span<const ChatMessage> messages, std::span<con
     return out;
 }
 
-std::string deepseek_tools_chat(std::span<const ChatMessage> messages, std::span<const Value> tools, bool add_assistant) {
+std::string deepseek_tools_chat(std::span<const ChatMessage> messages, std::span<const Value> tools, bool add_assistant,
+                               std::size_t* assistant_begin) {
     const auto [system, turns] = split_system(messages, "\n\n");
     std::string out = "<｜begin▁of▁sentence｜>";
     if (!system.empty() || !tools.empty()) out += "<｜System｜>" + system;
@@ -478,6 +481,7 @@ std::string deepseek_tools_chat(std::span<const ChatMessage> messages, std::span
         out += joined ? "\n\n" : m.role == "system" ? "<｜System｜>" : "<｜User｜>";
         out += m.role == "tool" ? "<tool_result>" + m.content + "</tool_result>" : m.content;
     }
+    if (assistant_begin) *assistant_begin = out.size();
     if (add_assistant) out += "<｜Assistant｜></think>";
     return out;
 }
@@ -501,23 +505,24 @@ ReplyStyle reply_style(const Tokenizer& tokenizer) {
 }
 
 std::string format_chat(std::span<const ChatMessage> messages, std::string_view jinja,
-                        std::string_view family, bool add_assistant, std::span<const Value> tools) {
+                        std::string_view family, bool add_assistant, std::span<const Value> tools,
+                        std::size_t* assistant_begin) {
     const auto type = select(jinja, family);
     if (!tools.empty() || std::ranges::any_of(messages, [](const ChatMessage& m) { return m.role == "tool" || !m.calls.empty(); })) {
         switch (const auto style = reply_style(jinja, family)) {
         case ReplyStyle::Gemma:
-            return gemma_tools_chat(messages, tools, add_assistant, jinja.find("<|channel>thought") != jinja.npos);
+            return gemma_tools_chat(messages, tools, add_assistant, jinja.find("<|channel>thought") != jinja.npos, assistant_begin);
         case ReplyStyle::QwenXml:
-        case ReplyStyle::HermesJson: return chatml_tools_chat(messages, tools, jinja, style, add_assistant);
+        case ReplyStyle::HermesJson: return chatml_tools_chat(messages, tools, jinja, style, add_assistant, assistant_begin);
         case ReplyStyle::Mistral: return mistral_tools_chat(messages, tools);
         case ReplyStyle::Muse: return muse_tools_chat(messages, tools, add_assistant);
-        case ReplyStyle::DeepSeek: return deepseek_tools_chat(messages, tools, add_assistant);
+        case ReplyStyle::DeepSeek: return deepseek_tools_chat(messages, tools, add_assistant, assistant_begin);
         case ReplyStyle::Plain: throw std::invalid_argument("this model's chat template has no tool calls");
         }
     }
     // These two always have a system message of their own. An answer of Muse starts behind its private reasoning.
     if (type == Template::ChatML && jinja.find("Reasoning effort is set to ") != jinja.npos)
-        return chatml_tools_chat(messages, tools, jinja, reply_style(jinja, family), add_assistant);
+        return chatml_tools_chat(messages, tools, jinja, reply_style(jinja, family), add_assistant, assistant_begin);
     if (type == Template::Muse) return muse_tools_chat(messages, tools, add_assistant) + (add_assistant ? " to=user<|message|>" : "");
     const bool deepseek_chat = type == Template::DeepSeek && jinja.find("thinking_mode") != jinja.npos;
     std::string out;
@@ -603,6 +608,7 @@ std::string format_chat(std::span<const ChatMessage> messages, std::string_view 
         default: break;
         }
     }
+    if (assistant_begin) *assistant_begin = out.size();
     if (add_assistant) {
         header("assistant");
         if (type == Template::Gemma4 && jinja.find("<|channel>thought") != jinja.npos)
@@ -616,7 +622,7 @@ std::string format_chat(std::span<const ChatMessage> messages, std::string_view 
 }
 
 std::string format_chat(const Tokenizer& tokenizer, std::span<const ChatMessage> messages, bool add_assistant,
-                        std::span<const Value> tools) {
-    return format_chat(messages, tokenizer.chat_template(), tokenizer.architecture(), add_assistant, tools);
+                        std::span<const Value> tools, std::size_t* assistant_begin) {
+    return format_chat(messages, tokenizer.chat_template(), tokenizer.architecture(), add_assistant, tools, assistant_begin);
 }
 } // namespace rdna4
