@@ -763,6 +763,12 @@ void compatibility_tests(const Tokenizer& tokenizer) {
             prompt_of({{"system", "B"}, {"user", "A\nC"}, {"assistant", ""}, {"user", "D"}}));
     parsed = accepted(chat(R"({"messages":[{"role":"user","content":"A"}],"max_tokens":4})"));
     REQUIRE(parsed.generation.max_tokens == 4);
+    // Without a limit a chat reply may use the rest of the context; /v1/completions keeps its short default.
+    REQUIRE(accepted(chat(R"({"messages":[{"role":"user","content":"A"}]})")).generation.max_tokens == parsed.generation.context);
+    REQUIRE(accepted(chat(R"({"messages":[{"role":"user","content":"A"}],"max_tokens":null})")).generation.max_tokens ==
+            parsed.generation.context);
+    REQUIRE(accepted(api.prepare({"POST", "/v1/completions", "Bearer key", R"({"prompt":"A"})"})).generation.max_tokens ==
+            GenerationRequest{}.max_tokens);
     // max_completion_tokens is checked against the context like max_tokens.
     for (const auto* body : {
              R"({"messages":[{"role":"user","content":"A"}],"max_completion_tokens":1024})",

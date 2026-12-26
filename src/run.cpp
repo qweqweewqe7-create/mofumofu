@@ -17,12 +17,14 @@
 #include <fstream>
 #include <iostream>
 #include <iomanip>
+#include <optional>
 #include <algorithm>
 #include <sstream>
 #include <stdexcept>
 #ifdef _WIN32
 #include <windows.h>
 #include <psapi.h>
+#include <io.h>
 #include <process.h>
 #endif
 // Upper bound accepted by --ctx. The model may allow less, and the planner decides whether a context actually fits.
@@ -602,6 +604,34 @@ static int serve_model(ServerOptions options, Session& session, SpeculativeSessi
     return 0;
 }
 
+// The server's status lines go to stdout, those of the backends too: PowerShell ISE and Windows PowerShell with
+// redirected output present every line on stderr as an error. The destructor gives stderr back, so the message of
+// an exception that ends the program still goes there.
+class StatusOnStdout {
+    int saved_=-1;
+public:
+    StatusOnStdout() {
+        const int out=_fileno(stdout),err=_fileno(stderr);
+        if(out<0 || err<0) return;
+        std::cout<<std::flush;
+        std::fflush(stdout);
+        saved_=_dup(err);
+        if(saved_>=0 && _dup2(out,err)!=0) {
+            _close(saved_);
+            saved_=-1;
+        }
+    }
+    ~StatusOnStdout() {
+        if(saved_<0) return;
+        std::cerr<<std::flush;
+        std::fflush(stderr);
+        _dup2(saved_,_fileno(stderr));
+        _close(saved_);
+    }
+    StatusOnStdout(const StatusOnStdout&)=delete;
+    StatusOnStdout& operator=(const StatusOnStdout&)=delete;
+};
+
 static int mofu_main(int argc,wchar_t** argv) try {
     using Clock=std::chrono::steady_clock;
     if(argc>=2 && std::wstring_view(argv[1])==L"doctor") {
@@ -614,6 +644,8 @@ static int mofu_main(int argc,wchar_t** argv) try {
         return 0;
     }
     const bool serve=argc>=2 && std::wstring_view(argv[1])==L"serve";
+    std::optional<StatusOnStdout> status;
+    if(serve) status.emplace();
     if(argc<2 || std::wstring_view(argv[1])==L"--help" ||
        (serve && (argc==2 || (argc==3 && std::wstring_view(argv[2])==L"--help")))) {
         std::cout<<"mofu --version\n"

@@ -261,22 +261,30 @@ function md(src){
 }
 document.addEventListener("click",e=>{const b=e.target.closest("[data-copy]");if(!b)return;const pre=b.closest(".code").querySelector("pre");copyText(pre.textContent)});
 /* ---------- sampling controls ---------- */
-const FIELDS=[["temperature","Temperature",0,2,.05],["top_p","Top P",.01,1,.01],["top_k","Top K",0,200,1],["min_p","Min P",0,1,.01],["repeat_penalty","Repeat penalty",.5,2,.01],["max_tokens","Max tokens",16,8192,16]];
+const FIELDS=[["temperature","Temperature",0,2,.05],["top_p","Top P",.01,1,.01],["top_k","Top K",0,200,1],["min_p","Min P",0,1,.01],["repeat_penalty","Repeat penalty",.5,2,.01],["max_tokens","Max tokens",0,8192,16]];
 const PRESETS={greedy:{temperature:0,top_p:1,top_k:40,min_p:0,repeat_penalty:1},balanced:{temperature:.7,top_p:.9,top_k:40,min_p:.05,repeat_penalty:1},creative:{temperature:1.05,top_p:.95,top_k:100,min_p:.02,repeat_penalty:1}};
-let samp=Object.assign({temperature:0,top_p:.95,top_k:40,min_p:.05,repeat_penalty:1,max_tokens:1024,seed:""},store.get("sampling",{}));
+// max_tokens 0: no limit but the context. A model that thinks first can need thousands of tokens before its answer.
+function savedSampling(){
+  const s=store.get("sampling",{});if(s.v===2)return s;
+  // Up to 0.3.0 every setting was saved together: values that are the old defaults were not chosen.
+  if(s.max_tokens===1024)delete s.max_tokens;
+  if(s.temperature===0&&s.top_p===.95&&s.top_k===40&&s.min_p===.05&&s.repeat_penalty===1)for(const k in PRESETS.balanced)delete s[k];
+  return s;
+}
+let samp=Object.assign({max_tokens:0,seed:""},PRESETS.balanced,savedSampling(),{v:2});
 function buildFields(){
-  $("#fields").innerHTML=FIELDS.map(([k,l,a,b,s])=>`<div class="fld"><label for="n_${k}">${l}</label><input type="number" id="n_${k}" data-k="${k}" min="${a}" max="${b}" step="${s}"><input type="range" id="r_${k}" data-k="${k}" min="${a}" max="${b}" step="${s}" aria-label="${l}"></div>`).join("")+
+  $("#fields").innerHTML=FIELDS.map(([k,l,a,b,s])=>`<div class="fld"><label for="n_${k}">${l}</label><input type="number" id="n_${k}" data-k="${k}" min="${a}" max="${b}" step="${s}"${k==="max_tokens"?' placeholder="auto"':""}><input type="range" id="r_${k}" data-k="${k}" min="${a}" max="${b}" step="${s}" aria-label="${l}"></div>`).join("")+
     `<div class="fld"><label for="n_seed">Seed</label><input type="text" id="n_seed" inputmode="numeric" placeholder="default"></div>`;
   $("#fields").addEventListener("input",e=>{
     const k=e.target.dataset.k;
-    if(k){const v=parseFloat(e.target.value);if(isFinite(v)){samp[k]=v;syncFields(e.target)}}
+    if(k){const v=k==="max_tokens"&&!e.target.value?0:parseFloat(e.target.value);if(isFinite(v)){samp[k]=v;syncFields(e.target)}}
     else if(e.target.id==="n_seed")samp.seed=e.target.value.replace(/[^\d]/g,"");
     store.set("sampling",samp);updateSpecNote();
   });
   syncFields();
 }
 function syncFields(except){
-  for(const [k] of FIELDS)for(const p of ["n_","r_"]){const el=$("#"+p+k);if(el!==except)el.value=samp[k]}
+  for(const [k] of FIELDS)for(const p of ["n_","r_"]){const el=$("#"+p+k);if(el!==except)el.value=p==="n_"&&k==="max_tokens"&&!samp[k]?"":samp[k]}
   $("#n_seed").value=samp.seed;
 }
 document.querySelectorAll("[data-preset]").forEach(b=>b.onclick=()=>{Object.assign(samp,PRESETS[b.dataset.preset]);store.set("sampling",samp);syncFields();updateSpecNote();toast(b.textContent+" preset")});
@@ -373,10 +381,14 @@ function metaHtml(m){
   return p.join("");
 }
 function thinkHtml(m){return `<details class="think"${m.thinkOpen?" open":""}><summary>${m.streaming&&!m.content?"Thinking…":"Thinking"}</summary><div>${esc(m.think)}</div></details>`}
+function emptyHtml(m){
+  if(m.finish!=="length"||!m.think)return '<p class="sub">(no text)</p>';
+  return `<p class="note warn">${m.limit?`The model was still thinking when the reply reached ${fint(m.limit)} tokens. Raise Max tokens or clear it (auto), then regenerate.`:"The model was still thinking when the context filled up. Start a new chat, or restart mofu serve with a larger --ctx."}</p>`;
+}
 function msgHtml(m,i){
   const last=i===msgs.length-1;
   if(m.role==="user")return `<div class="msg user"><div class="bubble">${m.images?`<div class="pics">${m.images.map((u,k)=>`<img src="${esc(u)}" alt="Attached image ${k+1}">`).join("")}</div>`:""}${m.content?`<div class="body">${esc(m.content)}</div>`:""}</div></div>`;
-  const body=m.content?md(m.content):m.streaming?(m.think?"":phaseLine()):m.error||m.stopped?"":'<p class="sub">(no text)</p>';
+  const body=m.content.trim()?md(m.content):m.streaming?(m.think?"":phaseLine()):m.error||m.stopped?"":emptyHtml(m);
   const acts=m.streaming?"":`<span class="acts">${m.content?`<button class="btn sm ghost" data-act="copy" data-i="${i}">Copy</button>`:""}${last?`<button class="btn sm ghost" data-act="regen" data-i="${i}">${m.error||m.stopped?"Retry":"Regenerate"}</button>`:""}</span>`;
   const err=m.error?`<div class="err" role="alert"><b>${esc(m.error.title)}</b>${esc(m.error.message)}${m.error.hint?`<span class="sub">${esc(m.error.hint)}</span>`:""}</div>`:"";
   return `<div class="msg assistant"><img class="av" src="${ART.face}" alt="mofu"><div class="bubble"><div id="t${i}">${m.think?thinkHtml(m):""}</div><div class="body${m.streaming?" cursor":""}" id="b${i}">${body}</div>${err}<div class="meta" id="m${i}">${metaHtml(m)}${acts}</div></div></div>`;
@@ -401,7 +413,8 @@ function render(){
 function nearBottom(){return scroller.scrollHeight-scroller.scrollTop-scroller.clientHeight<120}
 function scrollDown(force){if(force||nearBottom())scroller.scrollTop=scroller.scrollHeight}
 let raf=0;
-function paintLast(){if(raf)return;raf=requestAnimationFrame(()=>{raf=0;const i=msgs.length-1,m=msgs[i],stick=nearBottom();const b=$("#b"+i);if(b&&(m.content||m.think))b.innerHTML=md(m.content);
+function paintLast(){if(raf)return;raf=requestAnimationFrame(()=>{raf=0;const i=msgs.length-1,m=msgs[i],stick=nearBottom();if(!m||!m.streaming)return; // render() drew the final state
+  const b=$("#b"+i);if(b&&(m.content||m.think))b.innerHTML=md(m.content);
   const t=$("#t"+i);if(t&&m.think&&t.dataset.n!==m.think.length+"|"+!!m.content){t.dataset.n=m.think.length+"|"+!!m.content;const d=t.querySelector("details");if(d)m.thinkOpen=d.open;t.innerHTML=thinkHtml(m);const x=t.querySelector("details>div");x.scrollTop=x.scrollHeight}if(stick)scrollDown(true)})}
 thread.addEventListener("click",e=>{
   const s=e.target.closest("[data-start]");
@@ -443,8 +456,9 @@ async function run(a){
     if(r.status===400&&body.max_tokens){
       const x=await httpFail(r);
       if(!/fit within/.test(x.message))throw x;
-      delete body.max_tokens;a.note="max tokens: server default";r=await post();
+      delete body.max_tokens;a.note="max tokens: auto";r=await post();
     }
+    a.limit=body.max_tokens||0;
     if(r.status===401){authOn=true;$("#keyBtn").hidden=false;openKey();const x=new Error("This server requires an API key.");x.http=401;throw x}
     if(!r.ok)throw await httpFail(r);
     setPhase("prefill");

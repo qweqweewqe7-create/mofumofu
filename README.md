@@ -6,7 +6,7 @@
 
 **A native Windows GGUF & FITQ inference engine for AMD Radeon RDNA 4 GPUs, with a built-in web UI and an OpenAI-compatible API.**
 
-[![Release v0.3.0](https://img.shields.io/badge/release-v0.3.0-f0604d)](https://github.com/qweqweewqe7-create/mofumofu/releases/tag/v0.3.0)
+[![Release v0.3.1](https://img.shields.io/badge/release-v0.3.1-f0604d)](https://github.com/qweqweewqe7-create/mofumofu/releases/tag/v0.3.1)
 ![Windows x64](https://img.shields.io/badge/Windows-x64-0078d4)
 ![AMD RDNA 4 gfx1200 / gfx1201](https://img.shields.io/badge/AMD_RDNA_4-gfx1200%2F1201-c8102e)
 ![ROCm 10.4 bundled](https://img.shields.io/badge/ROCm_10.4-bundled-2d7d46)
@@ -14,7 +14,7 @@
 
 **English** | [한국어](README.ko.md)
 
-**[Download v0.3.0](https://github.com/qweqweewqe7-create/mofumofu/releases/tag/v0.3.0)** · [Quick start](#quick-start) · [Performance](#performance) · [Supported models](#supported-models) · [Current limits](#current-limits)
+**[Download v0.3.1](https://github.com/qweqweewqe7-create/mofumofu/releases/tag/v0.3.1)** · [Quick start](#quick-start) · [Performance](#performance) · [Supported models](#supported-models) · [Current limits](#current-limits)
 
 </div>
 
@@ -40,7 +40,7 @@
 
 ## Quick Start
 
-1. Download **`mofu-0.3.0-win64-rdna4-standalone.zip`** (~66 MB) from the [v0.3.0 release](https://github.com/qweqweewqe7-create/mofumofu/releases/tag/v0.3.0) and unzip it. All you need besides is a current AMD graphics driver. *(Binaries are not code-signed, so Windows SmartScreen may show a one-time warning on first run.)*
+1. Download **`mofu-0.3.1-win64-rdna4-standalone.zip`** (~66 MB) from the [v0.3.1 release](https://github.com/qweqweewqe7-create/mofumofu/releases/tag/v0.3.1) and unzip it. All you need besides is a current AMD graphics driver. *(Binaries are not code-signed, so Windows SmartScreen may show a one-time warning on first run.)*
 2. Download a GGUF model (models are not included in the ZIP). On a single 16 GB GPU, [`gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf`](https://huggingface.co/unsloth/gemma-4-26B-A4B-it-qat-GGUF/blob/main/gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf) is a great starting point.
 3. Open PowerShell in the unzipped folder:
 
@@ -163,7 +163,7 @@ MTP and DFlash-2 also work with sampling. At `temp 0.7, top-p 0.9` on one RX 907
 
 `mofu serve` starts both on the same port (`http://127.0.0.1:8080`).
 
-- **Chat**: streams replies (with optional image attachments when `--mmproj` is loaded) and shows per-turn speed, TTFT, reused KV tokens and accepted draft tokens. Starts in greedy mode; click **Balanced** for `temperature 0.7`.
+- **Chat**: streams replies (with optional image attachments when `--mmproj` is loaded) and shows per-turn speed, TTFT, reused KV tokens and accepted draft tokens. Starts with the **Balanced** settings (`temperature 0.7`); click **Greedy** for `temperature 0`.
 - **Dashboard**: live VRAM usage, Windows memory budgets per GPU, and recent request history.
 - **API**: `/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/health` and `/api/status`, with SSE streaming, tool calling (`tool_calls`), and `reasoning_content`.
 
@@ -179,7 +179,7 @@ With the OpenAI Python SDK, set `base_url="http://127.0.0.1:8080/v1"`. Pass your
 <details>
 <summary>Request compatibility and browser access</summary>
 
-**Requests.** `content` accepts a string, `null`, or an array of `text` and (with `--mmproj`) `image_url` parts. Images must be `data:image/...;base64,` URLs in any format Windows can decode (JPEG, PNG, WebP, GIF, BMP, TIFF, and HEIC with its codec); remote URLs are not fetched. The `developer` role maps to `system`, and `max_completion_tokens` overrides `max_tokens`. `tools` and `tool_choice` (`auto`, `none`, `required` or one function) work with each model's own call format, and `tool` messages carry the results back. The thinking part of a reply arrives as `reasoning_content`. Requests require `n = 1`. Responses include a `timings` object with speed, TTFT, KV reuse and draft stats.
+**Requests.** `content` accepts a string, `null`, or an array of `text` and (with `--mmproj`) `image_url` parts. Images must be `data:image/...;base64,` URLs in any format Windows can decode (JPEG, PNG, WebP, GIF, BMP, TIFF, and HEIC with its codec); remote URLs are not fetched. The `developer` role maps to `system`, and `max_completion_tokens` overrides `max_tokens`. Without either, a chat reply may use the rest of the context (`/v1/completions`: 256 tokens). `tools` and `tool_choice` (`auto`, `none`, `required` or one function) work with each model's own call format, and `tool` messages carry the results back. The thinking part of a reply arrives as `reasoning_content`. Requests require `n = 1`. Responses include a `timings` object with speed, TTFT, KV reuse and draft stats.
 
 **JSON output.** On `/v1/chat/completions`, set `response_format` to `{"type":"json_object"}` or `{"type":"json_schema","json_schema":{"name":"reply","strict":true,"schema":{...}}}`. The web UI Settings panel offers **Text** and **JSON object**. JSON Schema v1 supports scalar types and nullable type arrays, object properties and required keys, `additionalProperties`, homogeneous arrays with `items`, `minItems` and `maxItems`, `enum`, `const`, local `$ref` and `$defs`, `anyOf`, and `oneOf` with disjoint types or required discriminator values. Schema validation applies for every accepted `strict` setting. Invalid or unsupported schemas return HTTP 400 with `error.param` and a JSON Pointer in the message.
 
@@ -212,7 +212,7 @@ JSON output requires an empty `stop` and disabled tools. Describe the desired ou
 .\mofu.exe serve $model --draft D:\models\mtp-gemma-4-26B-A4B-it.gguf --ctx 262144
 ```
 
-Already have the matching ROCm runtime (`amdhip64_7.dll`) on `PATH` and the [Visual C++ Redistributable](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist)? Download the smaller **`mofu-0.3.0-win64-rdna4-bin.zip`** (~15 MB) instead.
+Already have the matching ROCm runtime (`amdhip64_7.dll`) on `PATH` and the [Visual C++ Redistributable](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist)? Download the smaller **`mofu-0.3.1-win64-rdna4-bin.zip`** (~15 MB) instead.
 
 ## Current Limits
 
@@ -309,7 +309,7 @@ ctest --test-dir build-hip --output-on-failure
 ```
 
 - Outputs: `bin\mofu.exe`, `bin\mofu-calibrate.exe`, `bin\mofu-inspect.exe` and test executables. Keep `mofu.exe` and `mofu-calibrate.exe` in the same directory.
-- Package a Release build with `python tools/package_windows.py bin --sdk "$env:ROCM_PATH"` from a Visual Studio prompt (Python 3.10+). It verifies the bundled DLLs against the SDK, smoke-tests the extracted standalone binaries with a clean `PATH`, and writes both ZIPs plus `SHA256SUMS.txt` to `out/mofu-0.3.0` (pass `--out` for a custom folder).
+- Package a Release build with `python tools/package_windows.py bin --sdk "$env:ROCM_PATH"` from a Visual Studio prompt (Python 3.10+). It verifies the bundled DLLs against the SDK, smoke-tests the extracted standalone binaries with a clean `PATH`, and writes both ZIPs plus `SHA256SUMS.txt` to `out/mofu-0.3.1` (pass `--out` for a custom folder).
 - `MOFU_BUNDLE_ROCM=ON` (default) copies the minimal ROCm runtime DLLs beside `mofu.exe`; `MOFU_PATH_PREFIX_MAP=ON` (default) strips checkout paths from compiled `__FILE__` strings.
 
 ## Roadmap

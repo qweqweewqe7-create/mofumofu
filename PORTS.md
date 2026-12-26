@@ -1,4 +1,4 @@
-# Native Integration Record · 0.3.0
+# Native Integration Record · 0.3.1
 
 The build consumes in-tree backends under `backends/` without requiring external source trees. Never package local launchers, checkpoints, or private `_local/` artifacts for public distribution.
 

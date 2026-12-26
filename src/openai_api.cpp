@@ -638,6 +638,9 @@ std::variant<HttpResponse, CompletionRequest> OpenAiApi::prepare(const HttpReque
         // max_completion_tokens replaces the deprecated max_tokens in the chat API.
         const char* limit_key = option(object, "max_completion_tokens") ? "max_completion_tokens" : "max_tokens";
         const bool explicit_limit = option(object, limit_key) != nullptr;
+        // Without a limit a chat reply may use the rest of the context: a short default would end many replies
+        // while the model still thinks.
+        if (completion.chat) generation.max_tokens = context_;
         read_number(object, limit_key, generation.max_tokens);
         if (option(object, "n")) {
             unsigned n = 0;

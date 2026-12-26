@@ -6,7 +6,7 @@
 
 **Windows에서 AMD Radeon RDNA 4 GPU로 GGUF·FITQ 모델을 실행하는 네이티브 추론 엔진. 웹 UI와 OpenAI 호환 API를 내장했습니다.**
 
-[![릴리스 v0.3.0](https://img.shields.io/badge/release-v0.3.0-f0604d)](https://github.com/qweqweewqe7-create/mofumofu/releases/tag/v0.3.0)
+[![릴리스 v0.3.1](https://img.shields.io/badge/release-v0.3.1-f0604d)](https://github.com/qweqweewqe7-create/mofumofu/releases/tag/v0.3.1)
 ![Windows x64](https://img.shields.io/badge/Windows-x64-0078d4)
 ![AMD RDNA 4 gfx1200 / gfx1201](https://img.shields.io/badge/AMD_RDNA_4-gfx1200%2F1201-c8102e)
 ![ROCm 10.4 포함](https://img.shields.io/badge/ROCm_10.4-bundled-2d7d46)
@@ -14,7 +14,7 @@
 
 [English](README.md) | **한국어**
 
-**[v0.3.0 다운로드](https://github.com/qweqweewqe7-create/mofumofu/releases/tag/v0.3.0)** · [빠른 시작](#빠른-시작) · [성능](#성능) · [지원 모델](#지원-모델) · [현재 한계](#현재-한계)
+**[v0.3.1 다운로드](https://github.com/qweqweewqe7-create/mofumofu/releases/tag/v0.3.1)** · [빠른 시작](#빠른-시작) · [성능](#성능) · [지원 모델](#지원-모델) · [현재 한계](#현재-한계)
 
 </div>
 
@@ -40,7 +40,7 @@
 
 ## 빠른 시작
 
-1. [v0.3.0 릴리스](https://github.com/qweqweewqe7-create/mofumofu/releases/tag/v0.3.0)에서 **`mofu-0.3.0-win64-rdna4-standalone.zip`** (약 66MB)을 받아 압축을 풉니다. 최신 AMD 그래픽 드라이버만 있으면 바로 실행됩니다. *(코드 서명이 없어 첫 실행 시 Windows SmartScreen 경고가 한 번 뜰 수 있습니다.)*
+1. [v0.3.1 릴리스](https://github.com/qweqweewqe7-create/mofumofu/releases/tag/v0.3.1)에서 **`mofu-0.3.1-win64-rdna4-standalone.zip`** (약 66MB)을 받아 압축을 풉니다. 최신 AMD 그래픽 드라이버만 있으면 바로 실행됩니다. *(코드 서명이 없어 첫 실행 시 Windows SmartScreen 경고가 한 번 뜰 수 있습니다.)*
 2. GGUF 모델을 준비합니다(ZIP에는 모델이 들어 있지 않습니다). 16GB GPU 한 장이라면 [`gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf`](https://huggingface.co/unsloth/gemma-4-26B-A4B-it-qat-GGUF/blob/main/gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf)로 시작하는 것을 권합니다.
 3. 압축을 푼 폴더에서 PowerShell을 엽니다.
 
@@ -163,7 +163,7 @@ MTP와 DFlash-2는 샘플링을 켠 일반 채팅에서도 동작합니다. `tem
 
 `mofu serve`는 두 기능을 같은 포트(`http://127.0.0.1:8080`)에서 제공합니다.
 
-- **채팅:** 답변을 스트리밍하며(`--mmproj` 로드 시 이미지 첨부 가능) 답변마다 생성 속도, TTFT, 재사용 KV 토큰, 수락된 드래프트 토큰을 표시합니다. 기본 설정은 greedy이며 **Balanced** 프리셋으로 `temperature 0.7`로 전환합니다.
+- **채팅:** 답변을 스트리밍하며(`--mmproj` 로드 시 이미지 첨부 가능) 답변마다 생성 속도, TTFT, 재사용 KV 토큰, 수락된 드래프트 토큰을 표시합니다. 기본 설정은 **Balanced**(`temperature 0.7`)이며 **Greedy** 프리셋으로 `temperature 0`으로 전환합니다.
 - **대시보드:** GPU별 실시간 VRAM, Windows 메모리 예산, 최근 요청 이력을 보여 줍니다.
 - **API:** `/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/health`, `/api/status`를 제공하며 SSE 스트리밍, 도구 호출(`tool_calls`), `reasoning_content`를 지원합니다.
 
@@ -179,7 +179,7 @@ OpenAI Python SDK에서는 `base_url="http://127.0.0.1:8080/v1"`을 지정합니
 <details>
 <summary>요청 호환 범위와 브라우저 접근</summary>
 
-**요청:** `content`는 문자열, `null`, `text` 배열을 지원하며 `--mmproj` 사용 시 `image_url`도 넣을 수 있습니다. 이미지는 `data:image/...;base64,` 형식이어야 하며 Windows가 읽을 수 있는 형식(JPEG, PNG, WebP, GIF, BMP, TIFF, 코덱이 있으면 HEIC)을 모두 받습니다. 외부 링크를 서버가 내려받지는 않습니다. `developer` 역할은 `system`으로 처리되고, `max_completion_tokens`가 `max_tokens`보다 우선합니다. `tools`와 `tool_choice`(`auto`, `none`, `required`, 특정 함수)는 모델마다 정해진 호출 형식으로 동작하고, 결과는 `tool` 메시지로 돌려줍니다. 답변의 생각 부분은 `reasoning_content`로 나옵니다. `n`은 1이어야 합니다. 응답의 `timings`에는 속도, TTFT, KV 재사용, 드래프트 통계가 포함됩니다.
+**요청:** `content`는 문자열, `null`, `text` 배열을 지원하며 `--mmproj` 사용 시 `image_url`도 넣을 수 있습니다. 이미지는 `data:image/...;base64,` 형식이어야 하며 Windows가 읽을 수 있는 형식(JPEG, PNG, WebP, GIF, BMP, TIFF, 코덱이 있으면 HEIC)을 모두 받습니다. 외부 링크를 서버가 내려받지는 않습니다. `developer` 역할은 `system`으로 처리되고, `max_completion_tokens`가 `max_tokens`보다 우선합니다. 둘 다 없으면 채팅 답변은 남은 컨텍스트까지 쓸 수 있습니다(`/v1/completions`는 256토큰). `tools`와 `tool_choice`(`auto`, `none`, `required`, 특정 함수)는 모델마다 정해진 호출 형식으로 동작하고, 결과는 `tool` 메시지로 돌려줍니다. 답변의 생각 부분은 `reasoning_content`로 나옵니다. `n`은 1이어야 합니다. 응답의 `timings`에는 속도, TTFT, KV 재사용, 드래프트 통계가 포함됩니다.
 
 **JSON 출력:** `/v1/chat/completions`의 `response_format`에 `{"type":"json_object"}` 또는 `{"type":"json_schema","json_schema":{"name":"reply","strict":true,"schema":{...}}}`를 지정할 수 있습니다. 웹 UI 설정에서 **Text**와 **JSON object**를 선택할 수 있습니다. JSON Schema v1은 기본 타입과 nullable 타입 배열, 객체 필드와 필수 키, `additionalProperties`, `items`, `minItems`, `maxItems`, `enum`, `const`, 로컬 `$ref`와 `$defs`, `anyOf`, 타입이 겹치지 않거나 필수 구분 필드로 나뉘는 `oneOf`를 지원합니다. 허용된 모든 `strict` 설정에서 스키마를 적용합니다. 잘못되었거나 지원 범위를 벗어난 스키마는 HTTP 400을 반환하며, 오류에 `error.param`과 JSON Pointer를 담습니다.
 
@@ -212,7 +212,7 @@ JSON 출력에서는 `stop`을 비우고 도구를 끕니다. 메시지에 원�
 .\mofu.exe serve $model --draft D:\models\mtp-gemma-4-26B-A4B-it.gguf --ctx 262144
 ```
 
-이미 호환 ROCm 런타임(`amdhip64_7.dll`)이 `PATH`에 있고 [Visual C++ 재배포 패키지](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist)가 설치되어 있다면 더 가벼운 **`mofu-0.3.0-win64-rdna4-bin.zip`** (약 15MB)을 받아도 됩니다. 전체 CLI 옵션과 하드웨어 세부 설명은 [영문 README](README.md#reference)를 참고하세요.
+이미 호환 ROCm 런타임(`amdhip64_7.dll`)이 `PATH`에 있고 [Visual C++ 재배포 패키지](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist)가 설치되어 있다면 더 가벼운 **`mofu-0.3.1-win64-rdna4-bin.zip`** (약 15MB)을 받아도 됩니다. 전체 CLI 옵션과 하드웨어 세부 설명은 [영문 README](README.md#reference)를 참고하세요.
 
 ## 현재 한계
 
