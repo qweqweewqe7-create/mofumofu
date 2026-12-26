@@ -328,6 +328,7 @@ private:
     DeviceCompact* d_compact_ = nullptr;
     HostCompact* d_compact_host_ = nullptr;
     HostCompact* h_compact_ = nullptr;
+    std::size_t e_bytes_ = 0;
     int max_tiles_ = 0;
 
     // pinned host
@@ -603,6 +604,7 @@ void EngineImpl::load() {
     if (s.h) {
         h_ = alloc<float>(s.h); a_ = alloc<block_q8_1>(s.a); e_ = alloc<float>(s.e);
         perm_ = alloc<int>(s.perm); tiles_ = alloc<int>(s.tiles); n_tiles_ = alloc<int>(s.counts);
+        e_bytes_ = std::size_t(s.e);
         max_tiles_ = int(max_tiles(c, s.batch));
     }
     logits_ = alloc<float>(s.logits);
@@ -858,7 +860,8 @@ void EngineImpl::enqueue_layers(int M, bool capture, bool step_args, bool verify
             g4::launch_flash_prefill_q8_fast(st, q_, L.k_qs, L.k_d, L.v_qs, L.v_d, L.k_norm, L.rope_freqs, pos, att_,
                                              M, c.n_head, lc.n_head_kv, hd, L.cap, lc.swa ? c.n_swa : 0,
                                              batch_max_pos_, lc.rope_base, lc.k_eq_v,
-                                             lc.swa && !chunk_images_.empty() ? d_reach_ : nullptr);
+                                             lc.swa && !chunk_images_.empty() ? d_reach_ : nullptr,
+                                             e_, e_bytes_);
             g4::launch_quantize_q8_1(st, att_, q8a_, M, Q);
         }
         linear(st, L.wo, q8a_, proj_, M, E, Q);

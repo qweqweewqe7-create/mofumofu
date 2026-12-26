@@ -14,6 +14,7 @@ namespace rdna4 {
 struct CompactLogits;
 struct SamplerConfig;
 class Sampler;
+namespace fitq { class File; }
 
 struct ModelSpec {
     std::string architecture;
@@ -32,13 +33,21 @@ struct WeightIndex {
     Bytes bytes{};
     std::map<std::string, double> metadata; // Scalar numeric GGUF metadata of the first shard.
     Bytes file_bytes{}; // Sum of shard sizes, including GGUF headers and padding.
+    std::map<std::string, std::vector<double>> arrays; // Numeric arrays of the first shard with up to 4096 entries.
+    std::shared_ptr<const fitq::File> fitq; // Set for a FITQ checkpoint: its header and part directory.
 };
+inline constexpr std::uint32_t fitq_tensor_type = UINT32_MAX; // Tensor::type of the FITQ storage kinds.
+// First GGUF shard, *.fitq file or folder with one *.fitq file.
 WeightIndex inspect(const std::filesystem::path& first);
 std::string_view identify(const ModelSpec& model);
 // Error text for a model without a backend: what the file is and what runs instead.
 std::string unsupported_model(const ModelSpec& model);
 // Models of backends/qwen4exp.
 inline bool qwen4exp_family(std::string_view family) { return family == "qwen3.8-flash-next" || family == "qwen4-35b-a3b"; }
+// Models of backends/qwen35: the hybrids of linear and full attention, any size, dense and with routed experts.
+inline bool qwen35_family(std::string_view family) { return family == "qwen35" || family == "qwen35moe"; }
+// Error text where a build without the GPU part of that backend is asked to run one.
+std::string qwen35_unavailable(const ModelSpec& model);
 // Longest session context in tokens. Every backend takes 256K. Beyond that, up to 1M, the backend has to be one whose cell
 // arithmetic is known to hold there, and the context_length in the GGUF has to cover it.
 inline constexpr unsigned base_context = 262144, longest_context = 1048576;

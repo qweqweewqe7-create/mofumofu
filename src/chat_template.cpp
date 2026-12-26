@@ -1,13 +1,16 @@
 #include <rdna4/tokenizer.hpp>
 #include <algorithm>
+#include <charconv>
 #include <stdexcept>
+#include <utility>
 
 namespace rdna4 {
 namespace {
-enum class Template { Gemma, Gemma4, ChatML, Llama3, DeepSeek, Mistral, Mistral15, Muse };
+enum class Template { Gemma, Gemma4, ChatML, Llama3, DeepSeek, Mistral, Mistral15, Muse, Inkling2 };
 
 Template select(std::string_view jinja, std::string_view family) {
     const auto has = [&](std::string_view marker) { return jinja.find(marker) != jinja.npos; };
+    if (has("<|message_model|>") && has("<|content_text|>")) return Template::Inkling2;
     if (has("<|turn>")) return Template::Gemma4;
     if (has("<start_of_turn>")) return Template::Gemma;
     if (has("<|im_start|>")) return Template::ChatML;
@@ -15,6 +18,7 @@ Template select(std::string_view jinja, std::string_view family) {
     if (has("<｜User｜>") || has("<｜Assistant｜>")) return Template::DeepSeek;
     if (has("<|start|>") && has("<|message|>")) return Template::Muse;
     if (has("[INST]")) return has("[MODEL_SETTINGS]") ? Template::Mistral15 : Template::Mistral;
+    if (family.starts_with("inkling")) return Template::Inkling2;
     if (family.starts_with("gemma")) return Template::Gemma;
     if (family.starts_with("deepseek")) return Template::DeepSeek;
     if (family.starts_with("qwen") || family == "qfn") return Template::ChatML;
@@ -246,6 +250,93 @@ std::string xml_call(const ToolCall& call) {
     return out + "</function>\n</tool_call>";
 }
 
+// Declares tools in the system message of the Qwen templates with XML calls. `list` holds a line of JSON for each.
+std::string xml_tools(const std::string& list, const std::string& system) {
+    return "# Tools\n\nYou have access to the following functions:\n\n<tools>\n" + list +
+           "</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n"
+           "<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n"
+           "<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n"
+           "</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified "
+           "format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n"
+           "- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural "
+           "language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question "
+           "like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT>" +
+           (system.empty() ? "" : "\n\n" + system);
+}
+
+// The templates of Qwen3.5 answer with or without thoughts, and differ in what they do unless told.
+constexpr std::string_view qwen35_on = "enable_thinking is defined and enable_thinking is true",
+                           qwen35_off = "enable_thinking is defined and enable_thinking is false";
+bool qwen35_template(std::string_view jinja) {
+    const auto has = [&](std::string_view marker) { return jinja.find(marker) != jinja.npos; };
+    return has("<|im_start|>") && has("<function=") && has("last_query_index") && has("<tool_response>") &&
+           (has(qwen35_on) || has(qwen35_off)) && !has("<|im_start|>tool");
+}
+
+// An argument as Jinja prints it: lists and objects as JSON, other values as Python writes them.
+std::string python_text(const Value& value) {
+    if (const auto* flag = value.get_if<bool>()) return *flag ? "True" : "False";
+    if (value.get_if<std::nullptr_t>()) return "None";
+    return plain(value);
+}
+
+std::string qwen35_chat(std::span<const ChatMessage> messages, std::span<const Value> tools,
+                        bool add_assistant, bool thinking, std::size_t* assistant_begin) {
+    const auto [system, turns] = split_system(messages, "\n");
+    std::string out;
+    if (!tools.empty()) {
+        std::string list;
+        for (const auto& tool : tools) list += json::serialize(tool, true) + "\n";
+        out = "<|im_start|>system\n" + xml_tools(list, system) + "<|im_end|>\n";
+    } else if (turns.size() < messages.size()) out = "<|im_start|>system\n" + system + "<|im_end|>\n";
+    // Thoughts are kept from the last question on, so while the model works on it with tools. Answers of tools that a client
+    // sends as the user are no question.
+    std::size_t question = turns.size();
+    for (std::size_t i = turns.size(); i-- && question == turns.size();) {
+        const auto text = trim(turns[i].content);
+        if (turns[i].role == "user" && !(text.starts_with("<tool_response>") && text.ends_with("</tool_response>"))) question = i;
+    }
+    if (question == turns.size()) throw std::invalid_argument("this model's chat template needs a user message");
+    for (std::size_t i = 0; i < turns.size(); ++i) {
+        const auto& m = turns[i];
+        auto content = trim(m.content);
+        if (m.role == "user") {
+            out.append("<|im_start|>user\n").append(content).append("<|im_end|>\n");
+        } else if (m.role == "tool") {
+            if (i && turns[i - 1].role != "tool") out += "<|im_start|>user";
+            out.append("\n<tool_response>\n").append(content).append("\n</tool_response>");
+            if (i + 1 == turns.size() || turns[i + 1].role != "tool") out += "<|im_end|>\n";
+        } else if (m.role == "assistant") {
+            constexpr std::string_view open = "<think>", close = "</think>";
+            std::string_view reasoning = m.reasoning ? std::string_view(*m.reasoning) : std::string_view{};
+            if (const auto end = content.find(close); !m.reasoning && end != content.npos) {
+                reasoning = content.substr(0, end);
+                if (const auto begin = reasoning.rfind(open); begin != reasoning.npos) reasoning.remove_prefix(begin + open.size());
+                content.remove_prefix(content.rfind(close) + close.size());
+                content.remove_prefix(std::min(content.find_first_not_of('\n'), content.size()));
+            }
+            out += "<|im_start|>assistant\n";
+            if (i > question) out.append("<think>\n").append(trim(reasoning)).append("\n</think>\n\n");
+            out += content;
+            for (const auto& call : m.calls) {
+                if (&call != &m.calls.front()) out += '\n';
+                else if (!content.empty()) out += "\n\n";
+                out += "<tool_call>\n<function=" + call.name + ">\n";
+                const auto arguments = arguments_of(call);
+                for (const auto& [key, value] : object_of(&arguments))
+                    out += "<parameter=" + key + ">\n" + python_text(value) + "\n</parameter>\n";
+                out += "</function>\n</tool_call>";
+            }
+            out += "<|im_end|>\n";
+        } else if (m.role == "system") {
+            throw std::invalid_argument("this model's chat template takes system messages only at the beginning");
+        } else throw std::invalid_argument("chat roles must be system, user, assistant or tool");
+    }
+    if (assistant_begin) *assistant_begin = out.size();
+    if (add_assistant) out += thinking ? "<|im_start|>assistant\n<think>\n" : "<|im_start|>assistant\n<think>\n\n</think>\n\n";
+    return out;
+}
+
 std::string hermes_call(const ToolCall& call) {
     return "<tool_call>\n{\"name\": " + json::serialize(call.name) + ", \"arguments\": " +
            json::serialize(arguments_of(call), true) + "}\n</tool_call>";
@@ -279,16 +370,7 @@ std::string chatml_tools_chat(std::span<const ChatMessage> messages, std::span<c
     } else if (tools.empty()) {
         if (!system.empty()) turn("system", system);
     } else if (xml) {
-        turn("system", "# Tools\n\nYou have access to the following functions:\n\n<tools>\n" + list +
-             "</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n"
-             "<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n"
-             "<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n"
-             "</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified "
-             "format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n"
-             "- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural "
-             "language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question "
-             "like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT>" +
-             (system.empty() ? "" : "\n\n" + system));
+        turn("system", xml_tools(list, system));
     } else {
         turn("system", (system.empty() ? "" : system + "\n\n") +
              "# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function "
@@ -485,7 +567,95 @@ std::string deepseek_tools_chat(std::span<const ChatMessage> messages, std::span
     if (add_assistant) out += "<｜Assistant｜></think>";
     return out;
 }
+// Keeps text from outside from spelling a control token: "<|name|>" becomes "< |name|>". Any other "<|" stays.
+std::string inkling_text(std::string_view text) {
+    std::string out;
+    for (std::size_t at; (at = text.find("<|")) != text.npos;) {
+        const auto name = text.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789_", at + 2);
+        const bool control = name != text.npos && name > at + 2 && text.substr(name).starts_with("|>");
+        out.append(text.substr(0, at)).append(control ? "< |" : "<|");
+        text.remove_prefix(at + 2);
+    }
+    return out.append(text);
+}
+
+// Members in the order of their keys, at every depth or only the first.
+Value sorted(const Value& value, bool deep) {
+    if (const auto* list = value.get_if<json::Array>(); list && deep) {
+        json::Array out;
+        for (const auto& item : *list) out.push_back(sorted(item, true));
+        return out;
+    }
+    const auto* object = value.get_if<Object>();
+    if (!object) return value;
+    std::vector<const json::Member*> members;
+    for (const auto& member : *object) members.push_back(&member);
+    std::ranges::sort(members, {}, [](const json::Member* m) -> const std::string& { return m->first; });
+    Object out;
+    for (const auto* m : members) out.add(m->first, deep ? sorted(m->second, true) : m->second);
+    return out;
+}
+
+// As Python prints the number, which is what the template does.
+std::string effort_text(double effort) {
+    if (effort == 0) return "0";
+    char buffer[400];
+    const auto end = std::to_chars(buffer, buffer + sizeof(buffer), effort,
+                                   effort < 1e-4 ? std::chars_format::scientific : std::chars_format::fixed).ptr;
+    return {buffer, end};
+}
+
+// The prompt ends with the last message: the model writes the header of its reply, with or without a thought.
+std::string inkling_chat(std::span<const ChatMessage> messages, std::span<const Value> tools, std::optional<double> effort,
+                         std::size_t* assistant_begin) {
+    constexpr std::string_view end = "<|end_message|>";
+    const double level = effort.value_or(0.9);
+    if (!(level >= 0 && level <= 0.99)) throw std::invalid_argument("reasoning_effort must be in [0.0, 0.99]");
+    std::string out;
+    if (!tools.empty()) {
+        json::Array specs;
+        for (const auto& tool : tools) {
+            const auto& function = function_of(tool);
+            const auto* parameters = json::member(&function, "parameters");
+            specs.push_back(Object{{"description", description_of(&function)}, {"name", name_of(tool)},
+                                   {"parameters", object_of(parameters).empty() ? Value(Object{}) : *parameters}, {"type", "function"}});
+        }
+        out.append("<|message_system|>tool_declare<|content_xml|>").append(inkling_text(json::serialize(sorted(specs, true)))).append(end);
+    }
+    bool stated = false;
+    const auto state_effort = [&] {
+        if (!std::exchange(stated, true))
+            out.append("<|message_system|><|content_text|>Thinking effort level: ").append(effort_text(level)).append(end);
+    };
+    for (const auto& m : messages) {
+        const bool model = m.role == "assistant";
+        if (!model && m.role != "user" && m.role != "system" && m.role != "tool")
+            throw std::invalid_argument("chat roles must be system, user, assistant or tool");
+        if (m.role != "system") state_effort();
+        const auto header = "<|message_" + (model ? "model" : m.role) + "|>" + (m.role == "tool" ? inkling_text(m.name) : "");
+        const bool has_thought = m.reasoning && !m.reasoning->empty();
+        if (model && has_thought)
+            out.append(header).append("<|content_thinking|>").append(inkling_text(*m.reasoning)).append(end);
+        if (!m.content.empty() || !model || (m.calls.empty() && !has_thought))
+            out.append(header).append("<|content_text|>").append(inkling_text(m.content)).append(end);
+        for (const auto& call : m.calls)
+            out.append(header).append(inkling_text(call.name)).append("<|content_invoke_tool_json|>")
+               .append(inkling_text("{\"name\":" + json::serialize(call.name) + ",\"args\":" +
+                                    json::serialize(sorted(arguments_of(call), false)) + "}")).append(end);
+        if (model) out += "<|content_model_end_sampling|>";
+    }
+    state_effort();
+    if (assistant_begin) *assistant_begin = out.size();
+    return out;
+}
 } // namespace
+
+double thinking_effort(std::string_view level) {
+    constexpr std::pair<std::string_view, double> levels[] = {{"none", 0}, {"minimal", 0.1}, {"low", 0.2}, {"medium", 0.7},
+                                                              {"high", 0.9}, {"xhigh", 0.99}, {"max", 0.99}};
+    for (const auto& [name, effort] : levels) if (trim(level) == name) return effort;
+    throw std::invalid_argument("unknown reasoning_effort: " + std::string(level));
+}
 
 ReplyStyle reply_style(std::string_view jinja, std::string_view family) {
     const auto has = [&](std::string_view marker) { return jinja.find(marker) != jinja.npos; };
@@ -495,6 +665,7 @@ ReplyStyle reply_style(std::string_view jinja, std::string_view family) {
         return has("<function=") ? ReplyStyle::QwenXml : has("<tool_call>") ? ReplyStyle::HermesJson : ReplyStyle::Plain;
     case Template::Mistral15: return ReplyStyle::Mistral;
     case Template::Muse: return ReplyStyle::Muse;
+    case Template::Inkling2: return ReplyStyle::Inkling2;
     case Template::DeepSeek: return has("DSML") ? ReplyStyle::DeepSeek : ReplyStyle::Plain;
     default: return ReplyStyle::Plain;
     }
@@ -506,8 +677,14 @@ ReplyStyle reply_style(const Tokenizer& tokenizer) {
 
 std::string format_chat(std::span<const ChatMessage> messages, std::string_view jinja,
                         std::string_view family, bool add_assistant, std::span<const Value> tools,
-                        std::size_t* assistant_begin) {
+                        std::size_t* assistant_begin, std::optional<double> effort, std::optional<bool> thinking) {
+    if (qwen35_template(jinja))
+        return qwen35_chat(messages, tools, add_assistant, thinking.value_or(jinja.find(qwen35_off) != jinja.npos), assistant_begin);
+    // Another template with this architecture would lose its rules for thoughts without a word.
+    if (family == "qwen35" || family == "qwen35moe")
+        throw std::invalid_argument("unsupported Qwen3.5 chat template; use --no-chat-template for raw text");
     const auto type = select(jinja, family);
+    if (type == Template::Inkling2) return inkling_chat(messages, tools, effort, assistant_begin);
     if (!tools.empty() || std::ranges::any_of(messages, [](const ChatMessage& m) { return m.role == "tool" || !m.calls.empty(); })) {
         switch (const auto style = reply_style(jinja, family)) {
         case ReplyStyle::Gemma:
@@ -517,6 +694,7 @@ std::string format_chat(std::span<const ChatMessage> messages, std::string_view 
         case ReplyStyle::Mistral: return mistral_tools_chat(messages, tools);
         case ReplyStyle::Muse: return muse_tools_chat(messages, tools, add_assistant);
         case ReplyStyle::DeepSeek: return deepseek_tools_chat(messages, tools, add_assistant, assistant_begin);
+        case ReplyStyle::Inkling2: break; // Returned above.
         case ReplyStyle::Plain: throw std::invalid_argument("this model's chat template has no tool calls");
         }
     }
@@ -622,7 +800,8 @@ std::string format_chat(std::span<const ChatMessage> messages, std::string_view 
 }
 
 std::string format_chat(const Tokenizer& tokenizer, std::span<const ChatMessage> messages, bool add_assistant,
-                        std::span<const Value> tools, std::size_t* assistant_begin) {
-    return format_chat(messages, tokenizer.chat_template(), tokenizer.architecture(), add_assistant, tools, assistant_begin);
+                        std::span<const Value> tools, std::size_t* assistant_begin, std::optional<double> effort,
+                        std::optional<bool> thinking) {
+    return format_chat(messages, tokenizer.chat_template(), tokenizer.architecture(), add_assistant, tools, assistant_begin, effort, thinking);
 }
 } // namespace rdna4

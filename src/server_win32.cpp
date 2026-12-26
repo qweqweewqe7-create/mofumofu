@@ -90,7 +90,7 @@ void send_response(SOCKET socket, const HttpResponse& response, std::string_view
     if (response.status != 204) {
         headers += "Content-Type: ";
         headers += response.content_type.empty() ? json_content_type : std::string_view(response.content_type);
-        if (response.content_type.starts_with("text/html")) headers += "\r\nCache-Control: no-cache";
+        if (response.content_type.starts_with("text/")) headers += "\r\nCache-Control: no-cache";
         headers += "\r\nContent-Length: ";
         headers += std::to_string(response.body.size()) + "\r\n";
     }

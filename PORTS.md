@@ -1,4 +1,4 @@
-# Native Integration Record · 0.2.2
+# Native Integration Record · 0.3.0
 
 The build consumes in-tree backends under `backends/` without requiring external source trees. Never package local launchers, checkpoints, or private `_local/` artifacts for public distribution.
 
@@ -8,9 +8,11 @@ The build consumes in-tree backends under `backends/` without requiring external
 | Tokenizer / Sampler / HTTP Server | `src/tokenizer*.cpp`, `src/sampler.cpp`, `src/generation.cpp`, `src/openai_api.cpp`, `src/server_win32.cpp` | Production (CTest + live HTTP/SSE + universal KV prefix caching verified) | Zero external dependencies beyond WinSock2 (`ws2_32`) on Windows |
 | Gemma 4 31B (+ MTP) | `backends/gemma4/` | Production (Dual TP2 + MTP verify graph `84.5 tok/s`) | MIT (`backends/gemma4/LICENSE`) |
 | Gemma 4 26B A4B | `backends/gemma4moe/` | Production (Single 16 GB full-VRAM `291 tok/s` w/ MTP, 100% exact) | Reuses `g4` fast GEMV & flash prefill; M=2..4 multi-token verify |
-| Muse-Glimmer-1.5-30B | `backends/muse_glimmer/` | Production (Dual TP2 `1,548 PP` / `111 tok/s` w/ DFlash-2, 100% exact) | 52-layer TP2 HIP Graph, fused QKVG & SwiGLU, 5-layer DFlash-2 drafter graph |
+| Muse-Glimmer-1.5-30B | `backends/muse_glimmer/` + `backends/fitq/` | Production (GGUF Dual TP2 `1,548 PP` / `111 tok/s` w/ DFlash-2; **FITQ `t4`** Single 16 GB `1,450 PP` / `35.6 TG`, **`52.5–100.5 tok/s`** w/ `5l-kor` +718 MiB, 100% exact) | 52-layer GGUF TP2 HIP Graph + standalone RDNA 4 FITQ 1.0 (`t2`/`t4`/`t5`/`t6`/`plain8`) single-GPU runner w/ `5l-kor`/`3l-kor`/GGUF DFlash-2 |
 | Generic Dense | `backends/generic/` | Beta (1,471 CPU checks + the `g4` GPU kernels, own GEMV in `gemv.hip` for Q5_K and IQ4_XS) | Supports `llama`, `qwen2`, `qwen3`, `mistral` (incl. Mistral SWA + linear RoPE scaling) |
 | QFN (+ DFlash-2), Qwen4-35B-A3B (+ MTP) | `backends/qwen4exp/` | One GPU: QFN `2,288 PP` / `95 tok/s` w/ DFlash-2 (`126 tok/s` with a second GPU), Qwen4 `4,369 PP` / `155 tok/s` w/ MTP | Reads the published GGUF files, see below |
+| Qwen3.5 hybrids (`qwen35`, `qwen35moe`) | `backends/qwen35/` | Production (Single 16 GB: 9B `4,016 PP` / `92.7 TG`, 128K `2,915 PP` / `69.4 TG`; 35B-A3B `7,360 PP` / `130.8 TG`, 32K `6,579 PP` / `117.4 TG`) | Unified RDNA 4 GDN + full-attention hybrid backend for Dense (4B/9B/27B) and MoE (35B-A3B/122B-A10B), Q8_0 KV, host-layer & file-expert tiers |
+| Inkling-2-Mini (`inkling2_loop`) | `backends/inkling2/` | Production (Single 16 GB 4K `3,667 PP` / `106.2 TG`, 32K `3,517 PP` / `86.7 TG`; Dual 4K `3,998 PP` / `83.0 TG` 100% VRAM) | Native RDNA 4 `NVFP4`/Q8_0 loop-transformer (12-layer × 3 passes) + WMMA router + Q8_0 KV |
 | NemoChonk-Nano-95B | `backends/nemochonk/` | Production (one GPU `951 PP` / `80 tok/s`, two `1,066 PP` / `73 tok/s`, w/ MTP-1 BF16+Q8_0) | Q8 split-plane dense, GPU0 dense HIP Graphs, 4-token AVX-512/AVX2 MXFP4 + Q8-parity GPU1 peer |
 | DeepSeek-V4.1-Flash | `backends/deepseek41/` | Production (one GPU `320 PP` / `24 tok/s`, two `428 PP` / `26 tok/s`) | MIT, author-owned (`dsv41_engine`, root [LICENSE](LICENSE)); ggml / Unicode notices in `backends/deepseek41/THIRD_PARTY_NOTICES.md` |
 
@@ -120,12 +122,24 @@ puts experts of QFN on a second GPU, see [docs/second-gpu-experts.md](docs/secon
 
 Encoded images are kept in RAM (up to 256 MiB), so later turns of a chat do not encode them again. KV reuse stops at the first image that differs. Tests: `vision` and `server_api_test`.
 
+### Qwen3.5 hybrids (`qwen35`, `qwen35moe`)
+
+`backends/qwen35` runs both the dense (`qwen35`: 4B, 9B, 27B) and routed MoE (`qwen35moe`: 35B-A3B, 122B-A10B) hybrid GDN + full-attention models natively on RDNA 4 (`MOFU_QWEN35_HIP`, built by default with `-DRDNA4_HIP=ON`). Supports single and dual GPUs, Q8_0 KV cache, host-layer streaming, file-backed expert tiers, and recurrent prefix checkpoints (`rewind_prefix`).
+
+- `MOFU_QWEN35_KV_Q8=0` uses FP16 keys and values instead of Q8_0. `MOFU_QWEN35_PREFILL=N` caps the prompt batch.
+- Tests: `qwen35_cpu` (no model needed) and `qwen35_gpu` (`MOFU_QWEN35_TEST_FULL=1` enables extended multi-tier parity checks).
+- `tests/qwen35_chat_goldens.py` rewrites the expected prompts from the template in a GGUF.
+
 ### Tool calls and thinking
 
 `src/chat_template.cpp` writes the tools and earlier calls of a request in the format the model was trained on, and
 `src/chat_reply.cpp` reads calls back out of the reply while it streams. `tool_choice` `required` or a named function starts
 the reply with the opening of a call. The thinking part goes to `reasoning_content`. Tags that belong to neither do not reach
 the client. The prompts match the templates in the GGUF files, checked against jinja. Tests: `chat` and `server_api_test`.
+
+Qwen3.5 answers with or without thoughts. The small models do not think unless told to, the large ones do unless told not to.
+Requests choose with `"chat_template_kwargs": {"enable_thinking": true}` or `false`. Other templates ignore that. Clients that
+send `reasoning_content` back with the assistant messages let the model go on from its thoughts between tool calls.
 
 ### Prefix reuse with a drafter (QFN and Qwen4)
 

@@ -12,7 +12,7 @@ namespace rdna4::kernels {
 // GGML type ids (ggml.h). Only the formats the shared kernels understand are listed.
 enum class QType : std::uint32_t {
     F32 = 0, F16 = 1, Q4_0 = 2, Q8_0 = 8,
-    Q4_K = 12, Q5_K = 13, Q6_K = 14, IQ4_XS = 23,
+    Q4_K = 12, Q5_K = 13, Q6_K = 14, IQ4_XS = 23, BF16 = 30,
 };
 
 inline constexpr int kQK8 = 32;    // Q4_0 / Q8_0 block
@@ -35,7 +35,7 @@ static_assert(sizeof(BlockIQ4_XS) == 136 && offsetof(BlockIQ4_XS, scales_l) == 4
 
 constexpr int block_elems(QType t) noexcept {
     switch (t) {
-    case QType::F32: case QType::F16: return 1;
+    case QType::F32: case QType::F16: case QType::BF16: return 1;
     case QType::Q4_0: case QType::Q8_0: return kQK8;
     case QType::Q4_K: case QType::Q5_K: case QType::Q6_K: case QType::IQ4_XS: return kQKK;
     }
@@ -44,7 +44,7 @@ constexpr int block_elems(QType t) noexcept {
 constexpr std::size_t block_bytes(QType t) noexcept {
     switch (t) {
     case QType::F32: return 4;
-    case QType::F16: return 2;
+    case QType::F16: case QType::BF16: return 2;
     case QType::Q4_0: return sizeof(BlockQ4_0);
     case QType::Q8_0: return sizeof(BlockQ8_0);
     case QType::Q4_K: return sizeof(BlockQ4_K);
@@ -70,6 +70,7 @@ constexpr const char* qtype_name(QType t) noexcept {
     case QType::Q5_K: return "Q5_K";
     case QType::Q6_K: return "Q6_K";
     case QType::IQ4_XS: return "IQ4_XS";
+    case QType::BF16: return "BF16";
     }
     return "?";
 }
@@ -134,6 +135,16 @@ inline bool dequantize_row(QType t, const void* src, double* y, std::int64_t k) 
     if (row_bytes(t, k) == 0) return false;
     const auto* p = static_cast<const std::uint8_t*>(src);
     switch (t) {
+    case QType::F32:
+        for (std::int64_t i = 0; i < k; ++i) {
+            float f;
+            std::memcpy(&f, p + 4 * i, sizeof f);
+            y[i] = f;
+        }
+        return true;
+    case QType::F16:
+        for (std::int64_t i = 0; i < k; ++i) y[i] = fp16_to_fp32(std::uint16_t(p[2 * i] | p[2 * i + 1] << 8));
+        return true;
     case QType::Q4_0:
         for (std::int64_t b = 0; b < k / 32; ++b) {
             const auto& blk = reinterpret_cast<const BlockQ4_0*>(p)[b];
@@ -218,6 +229,14 @@ inline bool dequantize_row(QType t, const void* src, double* y, std::int64_t k) 
                 yb += 32;
                 qs += 16;
             }
+        }
+        return true;
+    case QType::BF16:
+        for (std::int64_t i = 0; i < k; ++i) {
+            const std::uint32_t bits = std::uint32_t(p[2 * i] | p[2 * i + 1] << 8) << 16;
+            float f;
+            std::memcpy(&f, &bits, sizeof f);
+            y[i] = f;
         }
         return true;
     default:

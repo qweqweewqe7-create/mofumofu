@@ -116,6 +116,13 @@ void packing_tests() {
     for (int i = 0; i < 128; ++i) bx.qs[i] = static_cast<std::uint8_t>((i % 16) | ((15 - i % 16) << 4));
     CHECK(dequantize_row(QType::IQ4_XS, &bx, y, 256), "iq4_xs dequant");
     CHECK(y[0] == 2.0 * -31 * kIq4nlValues[0] && y[16] == 2.0 * -31 * kIq4nlValues[15], "iq4_xs values");
+    // Plain numbers
+    const float plain[3] = {0.15625f, -3.0f, 65504.0f};
+    CHECK(dequantize_row(QType::F32, plain, y, 3) && y[0] == 0.15625 && y[1] == -3 && y[2] == 65504, "f32 row");
+    const std::uint16_t halves[3] = {fp32_to_fp16(0.15625f), fp32_to_fp16(-3.0f), 0x7bff}, brains[3] = {0x3e20, 0xc040, 0x0000};
+    CHECK(dequantize_row(QType::F16, halves, y, 3) && y[0] == 0.15625 && y[1] == -3 && y[2] == 65504, "f16 row");
+    CHECK(dequantize_row(QType::BF16, brains, y, 3) && y[0] == 0.15625 && y[1] == -3 && y[2] == 0, "bf16 row");
+    CHECK(row_bytes(QType::BF16, 100) == 200, "row bytes bf16");
     CHECK(!dequantize_row(QType::Q4_K, &bk, y, 100), "reject non-multiple k");
     CHECK(row_bytes(QType::Q6_K, 2560) == 10 * 210 && row_bytes(QType::Q8_0, 2816) == 88 * 34, "row bytes");
     CHECK(row_bytes(QType::Q4_K, 2560) == 10 * 144 && row_bytes(QType::Q5_K, 2560) == 10 * 176, "row bytes K");

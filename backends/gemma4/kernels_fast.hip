@@ -1,6 +1,7 @@
 #include "kernels_fast.hpp"
 
 #include <hip/hip_runtime.h>
+#include <algorithm>
 #include <cmath>
 #include <cstdlib>
 #include <cstdint>
@@ -2927,6 +2928,425 @@ void k_flash_prefill_wmma(
 }
 
 // ============================================================================
+// Global D512 prefill over a packed key panel (K = V, Q8_0, no window)
+//   k_flash_prefill_wmma unpacks, transposes and rotates every key tile again in each block and moves partial scores
+//   and weights between its eight waves through LDS. Here k_d512_panel_pack does the key work once per launch, into
+//   a scratch panel of up to 16K keys that the kernel reads as ready WMMA fragments, and
+//     - each wave scores its own 16 keys over all 512 dims, so S never leaves registers;
+//     - both products are transposed (S^T = K Q^T, O^T = V^T P^T): a lane holds one query row, so the softmax
+//       reductions and the rescale of O stay inside a lane pair and P is already a WMMA fragment;
+//     - 128 keys share two barriers.
+//   Between panels O holds the unnormalised sums and state the softmax maximum and sum of each row. Every FP32 / FP16
+//   operation keeps the rounding order of k_flash_prefill_wmma<512, true, 2, true>, so the output is bit-identical.
+// ============================================================================
+constexpr int kPanelRot  = 0;       // [2 halves of 64 rotated dims][4 fragments][32 lanes][8] FP16
+constexpr int kPanelK    = 4096;    // [6 groups of 64 dims][2 Q8 blocks][32 lanes][16] int8
+constexpr int kPanelV    = 10240;   // [8 groups of 64 dims][4 fragments][32 lanes][8] FP16
+constexpr int kPanelSc   = 26624;   // [16 Q8 blocks][16 keys] FP16, scale * kFdPvScale
+constexpr int kPanelTile = 27136;   // bytes per 16 keys of one KV head
+constexpr int kPanelMaxKeys = 16384;
+constexpr int kPanelMinKeys = 2048;
+
+// Keeps the rounding order under -ffast-math (same order as k_flash_prefill_wmma).
+__device__ __forceinline__ float fixed_mul(float a, float b) {
+    #pragma clang fp reassociate(off) contract(off)
+    return a * b;
+}
+__device__ __forceinline__ float fixed_add(float a, float b) {
+    #pragma clang fp reassociate(off) contract(off)
+    return a + b;
+}
+
+// __syncthreads() also waits for global loads in flight; the panel is read-only, so ordering LDS is enough.
+__device__ __forceinline__ void lds_barrier() {
+#if defined(__HIP_DEVICE_COMPILE__)
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+    __builtin_amdgcn_s_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+#endif
+}
+
+struct PanelPackShMem {
+    alignas(16) int8_t v_tok[16][512 + 16];
+    float v_sc[16][17];
+    alignas(16) _Float16 krot[16][136];
+};
+
+// One block packs 512 keys: the span over which k_flash_prefill_wmma steps its RoPE recurrence before it reseeds.
+__global__ __launch_bounds__(256) void k_d512_panel_pack(
+    const int8_t * __restrict__ V_qs, const uint16_t * __restrict__ V_d, const float * __restrict__ k_norm_w,
+    const float * __restrict__ rope_freqs, uint8_t * __restrict__ panel,
+    int32_t cache_capacity, int32_t key0, int32_t n_keys, int32_t panel_tiles, float freq_base) {
+    __shared__ PanelPackShMem sh;
+    const int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31, lane_i = lane & 15, lane_h = lane >> 4;
+    const int rj = tid & 63, rtg = tid >> 6;
+    const float theta_scale = powf(freq_base, -2.0f / 512.0f);
+    const float ff = rope_freqs ? rope_freqs[rj] : 1.0f;
+    const float r_freq = (ff > 0.0f && ff < 1e20f) ? (powf(theta_scale, (float)rj) / ff) : 0.0f;
+    float r_ds, r_dc, r_ds16, r_dc16;
+    sincosf(r_freq, &r_ds, &r_dc);
+    sincosf(16.0f * r_freq, &r_ds16, &r_dc16);
+    const float r_kwl = k_norm_w[rj], r_kwh = k_norm_w[256 + rj];
+    const size_t head0 = (size_t)blockIdx.y * cache_capacity;
+    const int blk0 = key0 + (int)blockIdx.x * 512;
+    float r_c = 1.0f, r_s = 0.0f;
+    for (int tile = 0; tile < 32; ++tile) {
+        const int kp0 = blk0 + tile * 16;
+        if (kp0 >= key0 + n_keys) break;
+        const int cnt = min(16, key0 + n_keys - kp0);
+        for (int i = 0; i < 2; ++i) {
+            const int t = (tid >> 5) + i * 8;
+            *(uint4 *)&sh.v_tok[t][lane * 16] = t < cnt ? ((const uint4 *)(V_qs + (head0 + kp0 + t) * 512))[lane]
+                                                       : make_uint4(0, 0, 0, 0);
+        }
+        {
+            const int t = tid >> 4, b = tid & 15;
+            sh.v_sc[t][b] = t < cnt ? fp16_to_fp32(V_d[(head0 + kp0 + t) * 16 + b]) : 0.0f;
+        }
+        __syncthreads();
+        if (tile == 0) sincosf((float)(kp0 + rtg * 4) * r_freq, &r_s, &r_c);
+        float c = r_c, s = r_s;
+        const int b_lo = rj >> 5;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int t = rtg * 4 + i;
+            const float v_lo = (float)sh.v_tok[t][rj]       * sh.v_sc[t][b_lo]     * r_kwl;
+            const float v_hi = (float)sh.v_tok[t][256 + rj] * sh.v_sc[t][8 + b_lo] * r_kwh;
+            sh.krot[t][rj]      = (_Float16)(v_lo * c - v_hi * s);
+            sh.krot[t][64 + rj] = (_Float16)(v_lo * s + v_hi * c);
+            if (i < 3) {
+                const float nc = c * r_dc - s * r_ds;
+                const float ns = s * r_dc + c * r_ds;
+                c = nc; s = ns;
+            }
+        }
+        const float nrc = r_c * r_dc16 - r_s * r_ds16;
+        const float nrs = r_s * r_dc16 + r_c * r_ds16;
+        r_c = nrc; r_s = nrs;
+        __syncthreads();
+        uint8_t * out = panel + ((size_t)blockIdx.y * panel_tiles + (kp0 - key0) / 16) * kPanelTile;
+        uint4 rot;   // FP16 fragments of the rotated dims
+        __builtin_memcpy(&rot, &sh.krot[lane_i][wid * 16 + lane_h * 8], 16);
+        *(uint4 *)(out + kPanelRot + wid * 512 + lane * 16) = rot;
+        #pragma unroll
+        for (int r = 0; r < 2; ++r) {   // int8 K fragments of the other 384 dims
+            const int blk = wid + r * 8;
+            if (blk >= 12) break;
+            const int dq = (blk < 6 ? 2 + blk : 4 + blk) * 32;
+            uint2 a, b;
+            __builtin_memcpy(&a, &sh.v_tok[lane_i][dq + lane_h * 8], 8);
+            __builtin_memcpy(&b, &sh.v_tok[lane_i][dq + 16 + lane_h * 8], 8);
+            *(uint4 *)(out + kPanelK + blk * 512 + lane * 16) = make_uint4(a.x, a.y, b.x, b.y);
+        }
+        #pragma unroll
+        for (int r = 0; r < 2; ++r) {   // V by dim: lane_i is the dim, eight keys per FP16 fragment
+            #pragma unroll
+            for (int f = 0; f < 2; ++f) {
+                const int d = wid * 64 + r * 32 + f * 16 + lane_i;
+                halfx8_t h;
+                #pragma unroll
+                for (int k = 0; k < 8; ++k) h[k] = (_Float16)(float)sh.v_tok[lane_h * 8 + k][d];
+                *(uint4 *)(out + kPanelV + (wid * 4 + r * 2 + f) * 512 + lane * 16) = __builtin_bit_cast(uint4, h);
+            }
+        }
+        ((_Float16 *)(out + kPanelSc))[(tid & 15) * 16 + (tid >> 4)] =
+            (_Float16)(sh.v_sc[tid >> 4][tid & 15] * kFdPvScale);
+        __syncthreads();
+    }
+}
+
+struct PanelShMem {   // [2]: the two heads of the block
+    alignas(16) uint8_t  q_rot[2][8][32][16];
+    alignas(16) uint8_t  q_i8[2][12][32][16];
+    alignas(16) _Float16 p[2][8][32][8];
+    float q_sc[2][12][16];
+    alignas(16) float tmax[2][16][8];
+    alignas(16) float tsum[2][16][8];
+};
+static_assert(sizeof(PanelShMem) <= 32 * 1024, "four blocks per WGP fit only with at most 32 KiB of LDS each");
+
+// One block: two heads of one KV head x 16 positions. The VGPR budget of eight waves per SIMD keeps four blocks per WGP.
+__global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(8))) void k_flash_prefill_d512_panel(
+    const float * __restrict__ Q, const uint8_t * __restrict__ panel, const float * __restrict__ k_norm_w,
+    const int32_t * __restrict__ positions, float * __restrict__ O, float * __restrict__ state,
+    int32_t M, int32_t n_head_q, int32_t n_head_kv, int32_t kv_max_pos,
+    int32_t key0, int32_t key1, int32_t panel_tiles) {
+    __shared__ PanelShMem sh;
+    const int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31, lane_i = lane & 15, lane_h = lane >> 4;
+    const int hq0 = blockIdx.x * 2, q0 = blockIdx.y * 16;
+    const int hkv = hq0 / (n_head_q / n_head_kv);
+    const bool first = key0 == 0;
+
+    int32_t q_pos_min = 0x7fffffff, q_pos_max = -1;
+    bool all_q_valid = true;
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        const int32_t qp = q0 + i < M ? positions[q0 + i] : -1;
+        if (qp >= 0) { q_pos_min = min(q_pos_min, qp); q_pos_max = max(q_pos_max, qp); } else all_q_valid = false;
+    }
+    int32_t k_end = min(q_pos_max, key1 - 1);
+    if (kv_max_pos >= 0) k_end = min(k_end, kv_max_pos);
+    if (q_pos_max < 0 || k_end < key0) return;
+
+    const int gm = q0 + lane_i;
+    const bool row_ok = gm < M;
+    const int32_t qp = row_ok ? positions[gm] : -1;
+    const int d0 = wid * 64;
+    float   m_row[2], s_row[2];
+    floatx8_t o_acc[2][4];
+    #pragma unroll
+    for (int c = 0; c < 2; ++c) {
+        const size_t row = (size_t)gm * n_head_q + hq0 + c;
+        const float * qrow = Q + row * 512;
+        const bool rot = wid == 0 || wid == 4;
+        #pragma unroll
+        for (int qbl = 0; qbl < 2; ++qbl) {
+            float qv[2][8];
+            #pragma unroll
+            for (int sbb = 0; sbb < 2; ++sbb)
+                #pragma unroll
+                for (int k = 0; k < 8; ++k) {
+                    const int d = d0 + qbl * 32 + sbb * 16 + lane_h * 8 + k;
+                    float v = row_ok ? qrow[d] : 0.0f;
+                    if (!rot) v *= k_norm_w[d];
+                    qv[sbb][k] = v;
+                }
+            if (rot) {
+                #pragma unroll
+                for (int sbb = 0; sbb < 2; ++sbb) {
+                    halfx8_t h;
+                    #pragma unroll
+                    for (int k = 0; k < 8; ++k) h[k] = (_Float16)(qv[sbb][k] * kLog2E);
+                    __builtin_memcpy(sh.q_rot[c][wid + qbl * 2 + sbb][lane], &h, 16);
+                }
+            } else {
+                const int blk = (wid < 4 ? wid - 1 : wid - 2) * 2 + qbl;
+                float amax = 0.0f;
+                #pragma unroll
+                for (int sbb = 0; sbb < 2; ++sbb)
+                    #pragma unroll
+                    for (int k = 0; k < 8; ++k) amax = fmaxf(amax, fabsf(qv[sbb][k]));
+                amax = fmaxf(amax, shfl_xor_f32_16(amax));
+                const float sc  = amax * (1.0f / 127.0f);
+                const float isc = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
+                uint32_t w[4];
+                #pragma unroll
+                for (int sbb = 0; sbb < 2; ++sbb) {
+                    int qi[8];
+                    #pragma unroll
+                    for (int k = 0; k < 8; ++k) qi[k] = max(-127, min(127, __float2int_rn(qv[sbb][k] * isc)));
+                    w[sbb * 2]     = pack_i8x4(qi[0], qi[1], qi[2], qi[3]);
+                    w[sbb * 2 + 1] = pack_i8x4(qi[4], qi[5], qi[6], qi[7]);
+                }
+                *(uint4 *)sh.q_i8[c][blk][lane] = make_uint4(w[0], w[1], w[2], w[3]);
+                if (lane_h == 0) sh.q_sc[c][blk][lane_i] = sc * kLog2E * kFdPvScaleInv;
+            }
+        }
+        const bool resume = !first && row_ok;
+        m_row[c] = resume ? state[row * 2] : -1e30f;
+        s_row[c] = resume ? state[row * 2 + 1] : 0.0f;
+        #pragma unroll
+        for (int ti = 0; ti < 4; ++ti) {
+            if (resume) __builtin_memcpy(&o_acc[c][ti], O + row * 512 + d0 + ti * 16 + lane_h * 8, 32);
+            else o_acc[c][ti] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        }
+    }
+
+    const uint8_t * base = panel + (size_t)hkv * panel_tiles * kPanelTile;
+    // Group w of 64 dims: FP16 fragments (w = 0, 4) or two int8 blocks and their scales. Four uint4 either way.
+    uint4 kg[8][4];
+    auto load_k = [&](const uint8_t * t, int w) __attribute__((always_inline)) {
+        if (w == 0 || w == 4) {
+            #pragma unroll
+            for (int f = 0; f < 4; ++f) kg[w][f] = *(const uint4 *)(t + kPanelRot + (w + f) * 512 + lane * 16);
+        } else {
+            const int g = (w < 4 ? w - 1 : w - 2) * 2;
+            #pragma unroll
+            for (int f = 0; f < 2; ++f) {
+                kg[w][f]     = *(const uint4 *)(t + kPanelK + (g + f) * 512 + lane * 16);
+                kg[w][2 + f] = *(const uint4 *)(t + kPanelSc + (w * 2 + f) * 32 + lane_h * 16);
+            }
+        }
+    };
+    uint4 vg[8][4], vsc[8][2];
+    auto load_v = [&](const uint8_t * t, int i) __attribute__((always_inline)) {
+        #pragma unroll
+        for (int f = 0; f < 4; ++f) vg[i][f] = *(const uint4 *)(t + i * kPanelTile + kPanelV + (wid * 4 + f) * 512 + lane * 16);
+        #pragma unroll
+        for (int f = 0; f < 2; ++f) {
+            vsc[i][f] = *(const uint4 *)(t + i * kPanelTile + kPanelSc + (wid * 2 + f) * 32 + lane_h * 16);
+        }
+    };
+    load_k(base + (size_t)wid * kPanelTile, 0);
+    lds_barrier();
+
+    for (int32_t kb = key0; kb <= k_end; kb += 128) {
+        const uint8_t * tb = base + (size_t)((kb - key0) / 16) * kPanelTile;
+        const uint8_t * tk = tb + wid * kPanelTile;
+        const int32_t kt = kb + wid * 16;
+        // 1. S = Q K^T for the wave's own 16 keys. lane_i is the query row, element l is key lane_h * 8 + l.
+        floatx8_t S[2];
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            if (w < 7) load_k(tk, w + 1);
+            #pragma unroll
+            for (int c = 0; c < 2; ++c) {
+                floatx8_t part = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+                if (w == 0 || w == 4) {
+                    #pragma unroll
+                    for (int f = 0; f < 4; ++f) {
+                        halfx8_t q;
+                        __builtin_memcpy(&q, sh.q_rot[c][w + f][lane], 16);
+                        part = wmma_f32_16x16x16_f16(__builtin_bit_cast(halfx8_t, kg[w][f]), q, part);
+                    }
+                } else {
+                    const int g = (w < 4 ? w - 1 : w - 2) * 2;
+                    #pragma unroll
+                    for (int f = 0; f < 2; ++f) {
+                        const uint4 q = *(const uint4 *)sh.q_i8[c][g + f][lane];
+                        const float qs = sh.q_sc[c][g + f][lane_i];
+                        const uint4 k = kg[w][f];
+                        const halfx8_t ks = __builtin_bit_cast(halfx8_t, kg[w][2 + f]);
+                        int32x8_t idot = {0, 0, 0, 0, 0, 0, 0, 0};
+                        idot = wmma_i32_16x16x16_iu8<true, true>(int32x2_t{(int)k.x, (int)k.y}, int32x2_t{(int)q.x, (int)q.y}, idot);
+                        idot = wmma_i32_16x16x16_iu8<true, true>(int32x2_t{(int)k.z, (int)k.w}, int32x2_t{(int)q.z, (int)q.w}, idot);
+                        #pragma unroll
+                        for (int l = 0; l < 8; ++l) {
+                            const float t = fixed_mul((float)idot[l], qs);
+                            part[l] = f == 0 ? fixed_mul(t, (float)ks[l]) : __builtin_fmaf(t, (float)ks[l], part[l]);
+                        }
+                    }
+                }
+                if (w == 0) S[c] = part;
+                else {
+                    #pragma unroll
+                    for (int l = 0; l < 8; ++l) S[c][l] = fixed_add(S[c][l], part[l]);
+                }
+            }
+        }
+        const bool full = all_q_valid && kt + 15 <= q_pos_min && kt + 15 <= k_end;
+        #pragma unroll
+        for (int c = 0; c < 2; ++c) {
+            if (!full) {
+                #pragma unroll
+                for (int l = 0; l < 8; ++l) {
+                    const int32_t kp = kt + lane_h * 8 + l;
+                    S[c][l] = (kp <= qp && kp <= k_end) ? S[c][l] : -1e30f;
+                }
+            }
+            float mx = S[c][0];
+            #pragma unroll
+            for (int l = 1; l < 8; ++l) mx = fmaxf(mx, S[c][l]);
+            mx = fmaxf(mx, shfl_xor_f32_16(mx));
+            if (lane_h == 0) sh.tmax[c][lane_i][wid] = mx;
+        }
+        const int n_t = min(8, (k_end - kb) / 16 + 1);
+        load_v(tb, 0);
+        lds_barrier();
+
+        // 2. Online softmax. al[c][t] rescales what precedes tile t; it is 1 unless tile t raises a row's maximum.
+        float al[2][8];
+        uint32_t rescale = 0;
+        #pragma unroll
+        for (int c = 0; c < 2; ++c) {
+            float tm[8];
+            __builtin_memcpy(tm, sh.tmax[c][lane_i], 32);
+            float top = tm[0];
+            #pragma unroll
+            for (int t = 1; t < 8; ++t) top = fmaxf(top, tm[t]);
+            float m = m_row[c];
+            if (__any(top > m || m <= -1e29f)) {
+                rescale |= 1u << c;
+                float own = m;
+                #pragma unroll
+                for (int t = 0; t < 8; ++t) {
+                    const float mn = fmaxf(m, tm[t]);
+                    const float e = fast_exp2f(m - mn);
+                    al[c][t] = m > -1e29f ? e : 0.0f;
+                    m = mn;
+                    if (t == wid) own = mn;
+                }
+                m_row[c] = m;
+                m = own;
+            }
+            halfx8_t p;
+            float pv[8];
+            #pragma unroll
+            for (int l = 0; l < 8; ++l) {
+                const float x = S[c][l] - m;
+                const float e = fast_exp2f(x);
+                pv[l] = x > -32.0f ? e : 0.0f;
+                p[l] = (_Float16)pv[l];
+            }
+            __builtin_memcpy(sh.p[c][wid][lane], &p, 16);
+            float sum = fixed_add(fixed_add(fixed_add(pv[0], pv[1]), fixed_add(pv[2], pv[3])),
+                                  fixed_add(fixed_add(pv[4], pv[5]), fixed_add(pv[6], pv[7])));
+            sum = fixed_add(sum, shfl_xor_f32_16(sum));
+            if (lane_h == 0) sh.tsum[c][lane_i][wid] = sum;
+        }
+        lds_barrier();
+        // Loads are unconditional (the panel is padded to 128 keys): a skipped load would keep old fragments live.
+        const uint8_t * tn = kb + 128 <= k_end ? tk + 8 * kPanelTile : tk;
+        #pragma unroll
+        for (int c = 0; c < 2; ++c) {
+            float ts[8];
+            __builtin_memcpy(ts, sh.tsum[c][lane_i], 32);
+            #pragma unroll
+            for (int t = 0; t < 8; ++t) {
+                if ((rescale >> c) & 1) s_row[c] = __builtin_fmaf(s_row[c], al[c][t], ts[t]);
+                else s_row[c] = fixed_add(s_row[c], ts[t]);
+            }
+        }
+
+        // 3. O^T += V^T P^T, 64 dims per wave. lane_i is the query row, element l is dim lane_h * 8 + l.
+        #pragma unroll
+        for (int t = 0; t < 8; ++t) {
+            if (t < 7) load_v(tb, t + 1);
+            else load_k(tn, 0);
+            if (t >= n_t) continue;
+            #pragma unroll
+            for (int c = 0; c < 2; ++c) {
+                if (((rescale >> c) & 1) && __any(al[c][t] != 1.0f)) {
+                    #pragma unroll
+                    for (int ti = 0; ti < 4; ++ti)
+                        #pragma unroll
+                        for (int l = 0; l < 8; ++l) o_acc[c][ti][l] *= al[c][t];
+                }
+            }
+            #pragma unroll
+            for (int f = 0; f < 2; ++f) {
+                const halfx8_t v0 = __builtin_bit_cast(halfx8_t, vg[t][f * 2]), v1 = __builtin_bit_cast(halfx8_t, vg[t][f * 2 + 1]);
+                const halfx8_t vs = __builtin_bit_cast(halfx8_t, vsc[t][f]);
+                #pragma unroll
+                for (int c = 0; c < 2; ++c) {
+                    halfx8_t p;
+                    __builtin_memcpy(&p, sh.p[c][t][lane], 16);
+                    const halfx8_t pq = p * vs;
+                    o_acc[c][f * 2]     = wmma_f32_16x16x16_f16(v0, pq, o_acc[c][f * 2]);
+                    o_acc[c][f * 2 + 1] = wmma_f32_16x16x16_f16(v1, pq, o_acc[c][f * 2 + 1]);
+                }
+            }
+        }
+    }
+
+    if (!row_ok) return;
+    const bool done = q_pos_max < key1 || (kv_max_pos >= 0 && kv_max_pos < key1);
+    #pragma unroll
+    for (int c = 0; c < 2; ++c) {
+        const size_t row = (size_t)gm * n_head_q + hq0 + c;
+        const float inv = done ? (s_row[c] > 0.0f ? kFdPvScaleInv / s_row[c] : 0.0f) : 1.0f;
+        #pragma unroll
+        for (int ti = 0; ti < 4; ++ti) {
+            floatx8_t o = o_acc[c][ti];
+            #pragma unroll
+            for (int l = 0; l < 8; ++l) o[l] *= inv;
+            __builtin_memcpy(O + row * 512 + d0 + ti * 16 + lane_h * 8, &o, 32);
+        }
+        if (!done && tid < 16) { state[row * 2] = m_row[c]; state[row * 2 + 1] = s_row[c]; }
+    }
+}
+
+// ============================================================================
 // Wire-Compressed TP2 Spin AllReduce (BF16 for decode, vectorized Q8-32 for prefill)
 // ============================================================================
 
@@ -5277,6 +5697,36 @@ static bool prefill_d512_h4_enabled() {
 // keep two heads per block.
 constexpr int kPrefillH4MinBlocks = 64;
 
+// MOFU_G4_D512_FAST=0 keeps global D512 prefill on k_flash_prefill_wmma. Both give the same bits.
+static bool prefill_d512_panel_enabled() {
+    static const bool enabled = [] {
+        const char * v = std::getenv("MOFU_G4_D512_FAST");
+        return !v || v[0] != '0';
+    }();
+    return enabled;
+}
+
+static bool launch_flash_prefill_d512_panel(
+    hipStream_t stream, const float * Q, const int8_t * V_qs, const uint16_t * V_d, const float * k_norm_w,
+    const float * rope_freqs, const int32_t * positions_dev, float * O, int32_t M, int32_t n_head_q,
+    int32_t n_head_kv, int32_t cache_capacity, int32_t kv_max_pos, float freq_base, void * scratch, size_t bytes) {
+    const size_t state_bytes = (size_t)M * n_head_q * 2 * sizeof(float);
+    int32_t keys = kPanelMaxKeys;
+    while (keys >= kPanelMinKeys && (size_t)keys / 16 * n_head_kv * kPanelTile + state_bytes > bytes) keys /= 2;
+    if (keys < kPanelMinKeys) return false;
+    uint8_t * panel = (uint8_t *)scratch;
+    const int32_t tiles = keys / 16;
+    float * state = (float *)(panel + (size_t)tiles * n_head_kv * kPanelTile);
+    for (int32_t key0 = 0; key0 <= kv_max_pos; key0 += keys) {
+        const int32_t n = std::min(keys, kv_max_pos + 1 - key0);
+        k_d512_panel_pack<<<dim3((n + 511) / 512, n_head_kv), dim3(256), 0, stream>>>(
+            V_qs, V_d, k_norm_w, rope_freqs, panel, cache_capacity, key0, n, tiles, freq_base);
+        k_flash_prefill_d512_panel<<<dim3(n_head_q / 2, (M + 15) / 16), dim3(256), 0, stream>>>(
+            Q, panel, k_norm_w, positions_dev, O, state, M, n_head_q, n_head_kv, kv_max_pos, key0, key0 + keys, tiles);
+    }
+    return true;
+}
+
 void launch_flash_prefill_q8_fast(
     hipStream_t stream, const float * Q,
     const int8_t * K_qs, const uint16_t * K_d,
@@ -5285,12 +5735,17 @@ void launch_flash_prefill_q8_fast(
     const int32_t * positions_dev, float * O,
     int32_t M, int32_t n_head_q, int32_t n_head_kv, int32_t head_dim,
     int32_t cache_capacity, int32_t swa_window, int32_t kv_max_pos,
-    float freq_base, bool single_v_k_eq_v, const int32_t * reach_dev) {
+    float freq_base, bool single_v_k_eq_v, const int32_t * reach_dev, void * panel_scratch, size_t panel_bytes) {
     if (M <= 0 || n_head_q <= 0 || n_head_kv <= 0) return;
     const int gqa = n_head_q / n_head_kv;
     const int n_qblk = (M + 15) / 16;
     if (head_dim == 512) {
         if (single_v_k_eq_v) {
+            if (panel_scratch && swa_window == 0 && gqa == 8 && kv_max_pos >= 0 && prefill_d512_panel_enabled() &&
+                !prefill_d512_h4_enabled() &&
+                launch_flash_prefill_d512_panel(stream, Q, V_qs, V_d, k_norm_w, rope_freqs, positions_dev, O, M,
+                                                n_head_q, n_head_kv, cache_capacity, kv_max_pos, freq_base,
+                                                panel_scratch, panel_bytes)) return;
             // The gqa == 8 check keeps all four heads of a block on one KV head.
             if (swa_window == 0 && gqa == 8 && prefill_d512_h4_enabled() &&
                 n_qblk * (n_head_q / 4) >= kPrefillH4MinBlocks) {

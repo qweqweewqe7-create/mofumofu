@@ -7,12 +7,17 @@
 #include "../backends/muse_glimmer/backend.hpp"
 #include "../backends/nemochonk/backend.hpp"
 #include "../backends/generic/backend.hpp"
+#include "../backends/inkling2/backend.hpp"
 #include <cstdlib>
 #include <stdexcept>
 
 namespace rdna4 {
 // backend_gemma_moe.cpp
 std::unique_ptr<ModelBackend> gemma_moe_backend(const InferenceOptions&, const GemmaMoePlan*);
+#ifdef MOFU_QWEN35_HIP
+// backends/qwen35
+std::unique_ptr<ModelBackend> qwen35_backend(const InferenceOptions&, const Qwen35Plan&);
+#endif
 
 namespace {
 using backend::Context;
@@ -146,6 +151,29 @@ public:
             resolved.backend=plan;
             return;
         }
+        else if(qwen35_family(family)) {
+#ifdef MOFU_QWEN35_HIP
+            Qwen35Plan plan;
+            if(placement) plan=std::get<Qwen35Plan>(placement->backend);
+            else {
+                UserRequest request;
+                request.primary=opt.primary;
+                request.secondary=opt.secondary;
+                request.context=opt.context;
+                request.max_batch=opt.batch;
+                request.threads=opt.threads;
+                auto planned=make_plan(hardware(),nullptr,w,request);
+                if(!planned.runnable) throw std::runtime_error(planned.rationale.empty()?"the model does not fit":planned.rationale.back());
+                plan=std::get<Qwen35Plan>(std::move(planned.backend));
+            }
+            delegated=qwen35_backend(opt,plan);
+            delegated->load(w,p);
+            resolved.backend=std::move(plan);
+            return;
+#else
+            throw std::runtime_error(qwen35_unavailable(w.model));
+#endif
+        }
         else if(family=="muse-glimmer-30b") {
             MuseGlimmerOptions mo;
             mo.inference=opt;
@@ -167,9 +195,10 @@ public:
                 mo.max_batch=opt.batch;
                 mo.ratio_small=opt.dense_ratio_small.value_or(mo.ratio_small);
             }
-            auto mg=muse_glimmer_backend(std::move(mo));
+            auto mg=w.fitq?muse_fitq_backend(std::move(mo)):muse_glimmer_backend(std::move(mo));
             mg->load(w,p);
             MusePlan actual;
+            actual.fitq=w.fitq!=nullptr;
             actual.tp2=mo.tp2;
             actual.ratio_small=mo.tp2?mo.ratio_small:1.0;
             resolved.backend=actual;
@@ -240,6 +269,27 @@ public:
             actual.host_embd=go.tp2 || (go.host_embd && !dense_desc(w).tied_output);
             resolved.backend=actual;
             delegated=std::move(gd);
+            return;
+        }
+        else if(family=="inkling-2-mini") {
+            PlacementPlan manual;
+            if(!placement) {
+                UserRequest request;
+                request.primary=opt.primary;
+                request.secondary=opt.secondary;
+                request.context=opt.context;
+                request.max_batch=opt.batch;
+                request.threads=opt.threads;
+                manual=make_plan(hardware(),nullptr,w,request);
+                if(!manual.runnable) throw std::runtime_error(manual.rationale.empty()?"the model does not fit":manual.rationale.front());
+            }
+            auto options=inkling2_options(opt,placement?*placement:manual);
+            opt.primary=options.inference.primary;
+            opt.secondary=options.inference.secondary;
+            resolved.backend=options.plan;
+            auto ik=inkling2_backend(std::move(options));
+            ik->load(w,p);
+            delegated=std::move(ik);
             return;
         }
         else throw std::invalid_argument(unsupported_model(w.model));

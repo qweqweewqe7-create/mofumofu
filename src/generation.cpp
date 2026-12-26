@@ -16,8 +16,9 @@ bool Session::decode_compact(std::int32_t, const SamplerConfig&, CompactLogits&)
 }
 
 std::size_t reply_header_tokens(const Tokenizer& tokenizer, std::span<const ChatMessage> messages, std::string_view text,
-                                std::span<const std::int32_t> prompt, std::span<const json::Value> tools) {
-    const auto turns = format_chat(tokenizer, messages, false, tools);
+                                std::span<const std::int32_t> prompt, std::span<const json::Value> tools,
+                                std::optional<double> effort) {
+    const auto turns = format_chat(tokenizer, messages, false, tools, nullptr, effort);
     if (!text.starts_with(turns)) return 0;
     if (text.size() == turns.size()) return 1; // No header: only the token that yields the first logits stays behind.
     const auto header = tokenizer.encode(text.substr(turns.size()), false);
@@ -130,7 +131,7 @@ static GenerationResult generate_reply(Session& session, const Tokenizer& tokeni
     std::optional<ConstrainedDecode> constrained;
     if constexpr (Structured) {
         const auto& index = tokenizer.json_token_index();
-        kinds = index.classify(request.visible_tokens, request.stop_tokens);
+        kinds = index.classify(request.visible_tokens, request.stop_tokens, request.json_closing_tokens);
         constrained.emplace(ConstrainedDecode{index, kinds, JsonDecodeState(request.json_grammar, request.json_reply)});
     }
     const auto emit = [&](std::string_view text) {

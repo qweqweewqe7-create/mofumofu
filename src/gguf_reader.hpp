@@ -10,6 +10,7 @@ using U = std::uint32_t;
 using Path = std::filesystem::path;
 
 static_assert(std::endian::native == std::endian::little);
+inline constexpr Bytes max_metadata_array = 4096; // Entries of an array that inspect() keeps.
 
 inline void check(bool ok, const std::string& message) {
     if (!ok) throw std::runtime_error(message);
@@ -55,6 +56,9 @@ public:
     void discard(U type) {
         Bytes n=1;
         if (type==9) { type=get<U>(); n=get<Bytes>(); }
+        discard(type,n);
+    }
+    void discard(U type, Bytes n) {
         check(type<13 && type!=9,"invalid GGUF value");
         if (type==8) {
             check(n<=4000000,"too many strings");

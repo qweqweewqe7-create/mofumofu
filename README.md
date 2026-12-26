@@ -4,9 +4,9 @@
 
 # mofumofu
 
-**A native Windows GGUF inference engine for AMD Radeon RDNA 4 GPUs, with a built-in web UI and an OpenAI-compatible API.**
+**A native Windows GGUF & FITQ inference engine for AMD Radeon RDNA 4 GPUs, with a built-in web UI and an OpenAI-compatible API.**
 
-[![Release v0.2.2](https://img.shields.io/badge/release-v0.2.2-f0604d)](https://github.com/qweqweewqe7-create/mofumofu/releases/tag/v0.2.2)
+[![Release v0.3.0](https://img.shields.io/badge/release-v0.3.0-f0604d)](https://github.com/qweqweewqe7-create/mofumofu/releases/tag/v0.3.0)
 ![Windows x64](https://img.shields.io/badge/Windows-x64-0078d4)
 ![AMD RDNA 4 gfx1200 / gfx1201](https://img.shields.io/badge/AMD_RDNA_4-gfx1200%2F1201-c8102e)
 ![ROCm 10.4 bundled](https://img.shields.io/badge/ROCm_10.4-bundled-2d7d46)
@@ -14,7 +14,7 @@
 
 **English** | [한국어](README.ko.md)
 
-**[Download v0.2.2](https://github.com/qweqweewqe7-create/mofumofu/releases/tag/v0.2.2)** · [Quick start](#quick-start) · [Performance](#performance) · [Supported models](#supported-models) · [Current limits](#current-limits)
+**[Download v0.3.0](https://github.com/qweqweewqe7-create/mofumofu/releases/tag/v0.3.0)** · [Quick start](#quick-start) · [Performance](#performance) · [Supported models](#supported-models) · [Current limits](#current-limits)
 
 </div>
 
@@ -27,15 +27,20 @@
 ## Highlights
 
 - **Fast on a single 16 GB card.** On one RX 9070 XT, Gemma 4 26B A4B writes **291 tok/s** with its MTP draft, against 222 tok/s for the best `llama.cpp` setup on the same inputs.
+- **New in v0.3.0 — Qwen3.5 (Dense & MoE), Inkling-2-Mini, and Muse FITQ-Lightning.**
+  - **`qwen35` & `qwen35moe`** (Dense 4B/9B/27B and MoE 35B-A3B/122B-A10B): on one RX 9070 XT, **Qwen3.5-9B** runs at **4,016 PP / 92.7 TG** (128K: **2,915 PP / 69.4 TG**), and **Qwen3.5-35B-A3B** reaches **7,360 PP / 130.8 TG** at 4K (32K: **6,579 PP / 117.4 TG**).
+  - **`Inkling-2-Mini`** (`inkling2_loop` NVFP4/Q8_0): native RDNA 4 loop-transformer backend reaching **3,667 PP / 106.2 TG** at 4K on a single RX 9070 XT (**3,998 PP / 83.0 TG** dual 100% VRAM).
+  - **`Muse-Glimmer-1.5-30B-FITQ-Lightning` (`t4`, 12.65 GiB) + FITQ `5l-kor` / `3l-kor` DFlash-2**: runs the 30B dense model **with DFlash-2 drafting on a single 16 GB GPU** (`t4` target-only **35.7 tok/s** up to 282K ctx; `+5l-kor` +718 MiB reaches **52.5 tok/s** Korean / **100.5 tok/s** Python code / **89.4 tok/s** sampled chat, bit-identical greedy output).
+  - **2.3× faster Gemma 4 D512 long-context attention**: rotated-K panel optimization with zero extra VRAM boosts Gemma 4 26B single-GPU prefill by **+20% at 42K (5,134 tok/s)**, **+54% at 177K (3,239 tok/s)**, and **+63% at 256K (2,575 tok/s)**, bit-identical.
 - **Native MoE engine for 64 GB PCs.** The built-in `qwen4exp` engine runs **Qwen4-35B-A3B** at **155 tok/s** and **Qwen3.8-Flash-Next (QFN)** at **95 tok/s** on one 16 GB GPU, both with drafts. A second RDNA 4 GPU takes QFN to **126 tok/s**.
-- **Speculative decoding in normal chat.** Gemma 4 / Qwen4 / NemoChonk MTP drafts and Muse-Glimmer / QFN DFlash-2 drafts all work with `temperature`, `top_k`, `top_p`, `min_p` and `repeat_penalty`. Exact rejection sampling preserves the target model's output distribution.
+- **Speculative decoding in normal chat.** Gemma 4 / Qwen4 / NemoChonk MTP drafts and Muse-Glimmer (GGUF & FITQ) / QFN DFlash-2 drafts all work with `temperature`, `top_k`, `top_p`, `min_p` and `repeat_penalty`. Exact rejection sampling preserves the target model's output distribution.
 - **Tool calling, JSON output, and image input.** The OpenAI API supports `tool_calls` and grammar-constrained `response_format` (`json_object` / `json_schema`), streamed or not, and works with clients such as Open WebUI. With `--mmproj`, **Gemma 4 26B/31B**, **Qwen4-35B-A3B**, **Qwen3.8-Flash-Next**, **Muse-Glimmer** and **NemoChonk** also read images.
-- **Fast long context up to 512K–1M.** Context limits now follow each model's GGUF ceiling (up to 1M). On a single RX 9070 XT, **Qwen4-35B-A3B** sustains **4,325 tok/s PP** and **138–142 tok/s TG** at **500K** tokens; **Gemma 4 26B** Elastic KV keeps **174 tok/s** at 4K even with `--ctx 262144`. Mixed dual-GPU setups (RX 9070 XT + RX 9060 XT) are also supported.
+- **Fast long context up to 512K–1M.** Context limits follow each model's GGUF ceiling (up to 1M). On a single RX 9070 XT, **Qwen4-35B-A3B** sustains **4,325 tok/s PP** and **138–142 tok/s TG** at **500K** tokens; **Gemma 4 26B** Elastic KV keeps **174 tok/s** at 4K even with `--ctx 262144`. Mixed dual-GPU setups (RX 9070 XT + RX 9060 XT) are also supported.
 - **One ~66 MB download.** Engine, web UI, API server, ROCm 10.4 runtime and Visual C++ runtime ship in a single standalone ZIP — no toolkit installation required.
 
 ## Quick Start
 
-1. Download **`mofu-0.2.2-win64-rdna4-standalone.zip`** (~66 MB) from the [v0.2.2 release](https://github.com/qweqweewqe7-create/mofumofu/releases/tag/v0.2.2) and unzip it. All you need besides is a current AMD graphics driver. *(Binaries are not code-signed, so Windows SmartScreen may show a one-time warning on first run.)*
+1. Download **`mofu-0.3.0-win64-rdna4-standalone.zip`** (~66 MB) from the [v0.3.0 release](https://github.com/qweqweewqe7-create/mofumofu/releases/tag/v0.3.0) and unzip it. All you need besides is a current AMD graphics driver. *(Binaries are not code-signed, so Windows SmartScreen may show a one-time warning on first run.)*
 2. Download a GGUF model (models are not included in the ZIP). On a single 16 GB GPU, [`gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf`](https://huggingface.co/unsloth/gemma-4-26B-A4B-it-qat-GGUF/blob/main/gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf) is a great starting point.
 3. Open PowerShell in the unzipped folder:
 
@@ -98,12 +103,24 @@ Speeds are in `tok/s`: **TG** is generation, **PP** is prompt processing. All nu
 
 MTP and DFlash-2 also work with sampling. At `temp 0.7, top-p 0.9` on one RX 9070 XT: Gemma 4 26B 181 → **247**, Qwen4-35B-A3B 133 → **158**, Qwen3.8-Flash-Next 70 → **89**; on both cards: Gemma 4 31B 42.5 → **84**, Muse-Glimmer 47.5 → **66** tok/s. Short chat prompts, up to 256 tokens each. A sampled reply can differ from the one without a draft at the same seed, but it follows the same probability distribution.
 
+### New in v0.3.0 (One RX 9070 XT 16 GB, Q8_0 KV, Greedy)
+
+| Model | Prompt / Workload | Draft | PP | TG | VRAM |
+|---|---|---|---:|---:|---:|
+| **Qwen3.5-9B** (`UD-Q4_K_XL`) | 4K / 32K / 128K | — | **4,016** / 3,689 / 2,915 | **92.7** / 86.1 / 69.4 | 6.2–8.2 GiB |
+| **Qwen3.5-35B-A3B** (`UD-Q4_K_XL`) | 4K / 32K | — | **7,360** / 6,579 | **130.8** / 117.4 | 14.5 GiB |
+| **Inkling-2-Mini** (`UD-Q4_K_XL`) | 4K / 32K (single) | — | **3,667** / 3,517 | **106.2** / 86.7 | 14.6 GiB |
+| **Muse-Glimmer-30B FITQ** (`t4`) | 4K / 32K / 110K | — | **1,450** / 1,297 / 1,009 | **34.8** / 33.1 / 29.3 | 13.1–13.8 GiB |
+| **Muse-Glimmer-30B FITQ** (`t4`) | Korean / Python code (128 tok) | **FITQ `5l-kor`** (+718 MiB) | 1,156 / 1,068 | **52.5** / **100.5** | 13.9 GiB |
+| **Muse-Glimmer-30B FITQ** (`t4`) | Korean / Python code (128 tok) | **FITQ `3l-kor`** (+310 MiB) | 1,169 / 1,056 | **48.0** / **81.7** | 13.5 GiB |
+
 ### Long context
 
 | Model | GPUs | Prompt | PP | TG |
 |---|---|---:|---:|---:|
-| **Gemma 4 26B A4B** + MTP | Single | 42K | 4,357 | **246–255** |
-| | | 177K | 1,747 | **143–154** |
+| **Gemma 4 26B A4B** + MTP *(0.3.0 D512)* | Single | 42K | **5,134** *(+20%)* | **246–255** |
+| | | 177K | **3,239** *(+54%)* | **143–154** |
+| | | 256K | **2,575** *(+63%)* | — |
 | **Qwen4-35B-A3B** + MTP *(0.2.2)* | Single | 44K | 6,069 | **178–179** |
 | | | 184K | 5,443 | **155–156** |
 | | | 500K | 4,325 | **138–142** |
@@ -130,7 +147,9 @@ MTP and DFlash-2 also work with sampling. At `temp 0.7, top-p 0.9` on one RX 907
 | **Gemma 4 31B** | `gemma4` dense | No (20 GB+ needed) | Yes | **Yes** | MTP / Lookup | MTP / Lookup |
 | **Qwen4-35B-A3B** | `qwen4exp` | [Yes](PORTS.md#qfn-and-qwen4-35b-a3b) (64 GB RAM best; 32 GB slower) | — | **Yes** | Built-in MTP | Built-in MTP |
 | **Qwen3.8-Flash-Next (QFN)** | `qwen4exp` | [Yes](PORTS.md#qfn-and-qwen4-35b-a3b) (64 GB RAM mostly free best; 32 GB+ slower) | [With `--secondary ID`](docs/second-gpu-experts.md) | **Yes** | DFlash-2 | DFlash-2 |
-| **Muse-Glimmer-1.5-30B** | `muse` dense | Yes | Yes | **Yes** | DFlash-2 | DFlash-2 / Lookup |
+| **Qwen3.5** (4B / 9B / 27B) & **Qwen3.5-MoE** (35B-A3B / 122B-A10B) | `qwen35`, `qwen35moe` | Yes | Yes | No | — | — |
+| **Inkling-2-Mini** | `inkling2_loop` (`NVFP4`) | Yes | Yes (100% VRAM) | No | — | — |
+| **Muse-Glimmer-1.5-30B** (GGUF & **FITQ `t4`**) | `muse` dense | Yes (**FITQ + `5l-kor`/`3l-kor`**) | Yes (GGUF TP2) | **Yes** (GGUF) | DFlash-2 (GGUF & FITQ) | DFlash-2 / Lookup |
 | **NemoChonk-Nano-95B** | `nemochonk` MoE | Yes | Yes | **Yes** | MTP-1 | MTP-1 |
 | **DeepSeek-V4.1-Flash** | `deepseek41` MoE | Yes (RAM + SSD) | Yes | No | — | Lookup |
 | **Generic Dense** | `llama`, `qwen2`, `qwen3`, `mistral` | Yes (`Q4_0`–`Q8_0`) | Yes | No | — | — |
@@ -185,11 +204,15 @@ JSON output requires an empty `stop` and disabled tools. Describe the desired ou
 # Qwen3.8-Flash-Next with a second RDNA 4 GPU for experts (IDs from `mofu doctor`)
 .\mofu.exe serve $model --draft D:\models\qwen3.8-flash-next-dflash2.gguf --secondary 0
 
+# Muse-Glimmer-1.5-30B FITQ-Lightning (t4) with FITQ 5L DFlash-2 on a single 16 GB GPU
+.\mofu.exe serve D:\models\Muse-Glimmer-1.5-30B-FITQ-Lightning\t4 `
+  --draft D:\models\Muse-Glimmer-1.5-30B-FITQ-Lightning\drafters\5l-kor\drafter.fitq
+
 # Serve with a draft model and full 256K context
 .\mofu.exe serve $model --draft D:\models\mtp-gemma-4-26B-A4B-it.gguf --ctx 262144
 ```
 
-Already have the matching ROCm runtime (`amdhip64_7.dll`) on `PATH` and the [Visual C++ Redistributable](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist)? Download the smaller **`mofu-0.2.2-win64-rdna4-bin.zip`** (~15 MB) instead.
+Already have the matching ROCm runtime (`amdhip64_7.dll`) on `PATH` and the [Visual C++ Redistributable](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist)? Download the smaller **`mofu-0.3.0-win64-rdna4-bin.zip`** (~15 MB) instead.
 
 ## Current Limits
 
@@ -250,7 +273,7 @@ Already have the matching ROCm runtime (`amdhip64_7.dll`) on `PATH` and the [Vis
 - **Shared RDNA 4 Kernels** (`backends/gemma4/kernels_fast.hip`): wave32 GEMV for Q4_K, Q6_K, Q4_0 and Q8_0, FP16 WMMA prefill and attention kernels, used across dense runners.
 - **Shared Runtime** (`include/rdna4/runtime/`): `tp2_graph.hpp` (persistent TP2 workers + HIP Graph bucket cache), `expert_scheduler.hpp` (zero-alloc batch grouper + frequency tracker), `contracts.hpp` (5-tier memory contracts), DXGI WDDM budgeter (`src/hardware_win32.cpp`).
 - **Shared Frontend** (`src/`): on-demand GGUF v3 BPE/SentencePiece tokenizer, chat templates, CPU sampler + greedy fast path, shared `rdna4::generate()` loop + universal KV/recurrent prefix cache ([prefix_cache.hpp](include/rdna4/prefix_cache.hpp), `MOFU_KV_PREFIX_CACHE=1|0`, `MOFU_KV_PREFIX_CHECKPOINTS=N`), WinSock2 OpenAI HTTP/SSE server, embedded mascot web UI (`web/`).
-- **Compiled Runners** (`backends/`): `gemma4`, `gemma4moe`, `muse_glimmer`, `generic`, `qwen4exp`, `nemochonk`, `deepseek41`, `vision`.
+- **Compiled Runners** (`backends/`): `gemma4`, `gemma4moe`, `muse_glimmer`, `fitq`, `qwen35`, `inkling2`, `generic`, `qwen4exp`, `nemochonk`, `deepseek41`, `vision`.
 
 </details>
 
@@ -286,13 +309,12 @@ ctest --test-dir build-hip --output-on-failure
 ```
 
 - Outputs: `bin\mofu.exe`, `bin\mofu-calibrate.exe`, `bin\mofu-inspect.exe` and test executables. Keep `mofu.exe` and `mofu-calibrate.exe` in the same directory.
-- Package a Release build with `python tools/package_windows.py bin --sdk "$env:ROCM_PATH"` from a Visual Studio prompt (Python 3.10+). It verifies the bundled DLLs against the SDK, smoke-tests the extracted standalone binaries with a clean `PATH`, and writes both ZIPs plus `SHA256SUMS.txt` to `out/mofu-0.2.2` (pass `--out` for a custom folder).
+- Package a Release build with `python tools/package_windows.py bin --sdk "$env:ROCM_PATH"` from a Visual Studio prompt (Python 3.10+). It verifies the bundled DLLs against the SDK, smoke-tests the extracted standalone binaries with a clean `PATH`, and writes both ZIPs plus `SHA256SUMS.txt` to `out/mofu-0.3.0` (pass `--out` for a custom folder).
 - `MOFU_BUNDLE_ROCM=ON` (default) copies the minimal ROCm runtime DLLs beside `mofu.exe`; `MOFU_PATH_PREFIX_MAP=ON` (default) strips checkout paths from compiled `__FILE__` strings.
 
 ## Roadmap
 
 - `GLM-5.3-Flash`
-- `Inkling-2-Mini` with an RDNA 4 `NVFP4` kernel
 - Continuous batching and separate KV caches per conversation in `mofu serve`
 
 ## Acknowledgements and License

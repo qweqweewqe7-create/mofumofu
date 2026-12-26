@@ -23,7 +23,7 @@ Copyright (c) 2023-2026 The ggml authors
 
 ## 2. Gemma 4 Engine Backend & FITQ Reference (MIT / Apache-2.0)
 
-`backends/gemma4/` is integrated from `gemma4_engine` (MIT License, see `backends/gemma4/LICENSE`). Optional FITQ format support follows the FITQ 1.0 specification (Copyright 2026 Morrowmake, Apache-2.0; see `backends/gemma4/THIRD_PARTY_NOTICES.md` and `licenses/apache-2.0.txt`).
+`backends/gemma4/` is integrated from `gemma4_engine` (MIT License, see `backends/gemma4/LICENSE`). Optional FITQ format support follows the FITQ 1.0 specification (Copyright 2026 Morrowmake, Apache-2.0; see `backends/gemma4/THIRD_PARTY_NOTICES.md` and `licenses/apache-2.0.txt`). The FITQ reader in `src/fitq_format.cpp` follows the same specification and its Apache-2.0 reference decoder. The stream test vectors in `tests/muse_fitq_cpu_test.cpp` are from its FORMAT.md (Copyright 2026 Morrowmake, CC BY 4.0).
 
 ---
 

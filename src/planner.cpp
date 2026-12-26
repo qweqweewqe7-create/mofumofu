@@ -1,7 +1,10 @@
 #include <rdna4/plan.hpp>
 
 #include "../backends/gemma4moe/budget.hpp"
+#include "../backends/inkling2/config.hpp"
+#include "../backends/muse_glimmer/fitq_model.hpp"
 #include "../backends/muse_glimmer/kv_q8.hpp"
+#include "../backends/qwen35/config.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -558,10 +561,328 @@ double dense_split_ratio(const UserRequest& u, const CalibrationProfile* c,
     return a > 0 && b > 0 ? std::clamp(a / (a + b), 0.2, 0.5) : 0.5;
 }
 
+// Qwen3.5 hybrids (backends/qwen35). One GPU if it holds everything, else contiguous layers on two. Where that is still too
+// little, a dense model leaves its first layers in RAM, and a routed one its less used experts. The GPU reads them there.
+void plan_qwen35(PlacementPlan& out, const WeightIndex& w, const HardwareProfile& h, const UserRequest& u,
+                 const CalibrationProfile* cal, std::vector<const GpuInfo*> devices) {
+    const auto refuse = [&](std::string why) {
+        out.rationale.push_back(std::move(why));
+        out.shortfall = std::max<Bytes>(out.shortfall, 1);
+        out.runnable = false;
+    };
+    if (!u.draft_path.empty()) throw std::invalid_argument("Qwen3.5 takes no --draft file");
+    q35::Manifest m;
+    try {
+        m = q35::read_manifest(w);
+    } catch (const std::runtime_error& e) {
+        return refuse(e.what());
+    }
+    const auto& c = m.config;
+    const auto& n = out.needs;
+    const auto layers = std::size_t(c.layers);
+    Qwen35Plan p;
+    p.moe = c.moe;
+    p.context = u.context;
+    p.layers = unsigned(c.layers);
+    p.full_layers = unsigned(c.full_layers());
+    p.kv_q8 = kvq8::enabled("MOFU_QWEN35_KV_Q8");
+    p.expert_bytes = n.experts;
+    p.state_bytes = Bytes(c.recurrent_layers()) * c.state_bytes_per_layer();
+    if (devices.empty()) {
+        out.backend = std::move(p);
+        return refuse("An RDNA 4 GPU is needed.");
+    }
+
+    // What the RAM offers. With a limit, plans for a PC that has this much RAM and as much of it in use as here.
+    const auto ram = std::min(h.total_ram, u.host_limit.value_or(h.total_ram));
+    const auto free = h.commit_limit ? std::min(h.available_ram, h.available_commit) : h.available_ram;
+    const Bytes reserve = std::max(4 * GiB, ram / 16);
+    const auto host = remaining(remaining(free, h.total_ram - ram), reserve);
+
+    // Buffers stay below 512 MiB a GPU; a wide model gets smaller prompt batches instead.
+    const auto scratch_for = [&](unsigned batch, Bytes stage = 0) { return q35::scratch_bytes(m, int(batch), stage); };
+    const Bytes largest_stage = c.moe ? q35::kExpertStage : 0;
+    std::vector<unsigned> batches{std::min(u.max_batch ? u.max_batch : c.moe ? 4096u : 1024u, u.context)};
+    while (batches.back() > 64 && scratch_for(batches.back(), largest_stage) > 512 * MiB) batches.back() /= 2;
+    for (const unsigned smaller : {2048u, 1024u, 512u, 256u, 128u})
+        if (smaller < batches.back()) batches.push_back(smaller);
+
+    // Sums over the layers before each one.
+    const auto kv_layer = c.kv_bytes_per_token(p.kv_q8) * u.context, state_layer = c.state_bytes_per_layer();
+    std::vector<Bytes> dense(layers + 1), kv(layers + 1), state(layers + 1), experts(layers + 1);
+    for (std::size_t i = 0; i < layers; ++i) {
+        const auto& block = m.blocks[i];
+        dense[i + 1] = dense[i] + block.bytes - block.expert_bytes;
+        experts[i + 1] = experts[i] + block.expert_bytes;
+        kv[i + 1] = kv[i] + (block.recurrent ? 0 : kv_layer);
+        state[i + 1] = state[i] + (block.recurrent ? state_layer : 0);
+    }
+    const Bytes embedding = m.embed.tensor->bytes, head = m.head.tensor->bytes + m.norm.tensor->bytes;
+
+    PlacementBudget all;
+    for (const auto* gpu : devices) add_gpu(all, *gpu, u, 512 * MiB);
+    struct Layout {
+        std::vector<Qwen35Plan::Rank> ranks;
+        std::size_t host_layers{};
+        bool host_embedding{};
+        unsigned batch{};
+        Bytes shortfall{}, resident{}; // Missing for what has to be in VRAM; experts there.
+    };
+    // Layers [host_layers, cut) on the first GPU and the rest on the second, or all of them on the only one.
+    const auto lay_out = [&](std::size_t gpus, std::size_t host_layers, std::size_t cut, bool host_embedding, unsigned batch) {
+        Layout l{{}, host_layers, host_embedding, batch, 0, 0};
+        for (std::size_t g = 0; g < gpus; ++g) {
+            const auto from = g ? cut : host_layers, to = g + 1 < gpus ? cut : layers;
+            Qwen35Plan::Rank r;
+            r.gpu = all.gpu_ids[g];
+            r.first_layer = unsigned(from);
+            r.layers = unsigned(to - from);
+            r.dense_bytes = dense[to] - dense[from];
+            if (g + 1 == gpus) r.dense_bytes += head;
+            // A tied table on the GPU with the head serves both.
+            if (!g && !host_embedding && !(c.tied && gpus == 1)) r.dense_bytes += embedding;
+            r.kv_bytes = kv[to] - kv[from];
+            r.state_bytes = state[to] - (g ? state[from] : 0); // Small, and written in every step: in VRAM for all layers.
+            // In a prompt, layers in RAM take turns in one buffer.
+            Bytes stage = 0;
+            if (!g) for (std::size_t i = 0; i < host_layers; ++i) stage = std::max(stage, dense[i + 1] - dense[i] + 64 * 1024);
+            r.scratch_bytes = scratch_for(batch, stage);
+            r.vram_reserve_bytes = all.gpu_reserve[g];
+            const auto bank = experts[to] - experts[from];
+            auto required = r.dense_bytes + r.kv_bytes + r.state_bytes + r.scratch_bytes;
+            if (bank > remaining(all.gpu_available[g], required)) { // Experts from RAM go through a buffer as well.
+                required -= r.scratch_bytes;
+                r.scratch_bytes = scratch_for(batch, q35::kExpertStage);
+                required += r.scratch_bytes;
+            }
+            r.expert_bytes = std::min(bank, remaining(all.gpu_available[g], required));
+            // Slots all have the size of the largest expert.
+            if (r.expert_bytes < bank) r.expert_bytes = r.expert_bytes / n.max_expert * n.max_expert;
+            l.shortfall += remaining(required + std::min(bank, GiB), all.gpu_available[g]);
+            l.resident += r.expert_bytes;
+            l.ranks.push_back(r);
+        }
+        return l;
+    };
+    const auto complete = [&](const Layout& l) { return !l.shortfall && l.resident == n.experts; };
+    // Token embeddings are read one row a token, so RAM does as well for them. A tied table is needed by the head anyway.
+    const auto best = [&](std::size_t gpus) {
+        std::optional<Layout> chosen;
+        std::size_t target = layers;
+        if (gpus == 2) target = std::size_t(std::lround(double(layers) * (1 - dense_split_ratio(u, cal, *devices[1], *devices[0]))));
+        const auto distance = [&](const Layout& l) { return std::abs(std::ptrdiff_t(l.ranks.front().layers) - std::ptrdiff_t(target)); };
+        const auto better = [&](const Layout& a, const Layout& b) {
+            if (a.shortfall != b.shortfall) return a.shortfall < b.shortfall;
+            if (a.resident != b.resident) return a.resident > b.resident;
+            return distance(a) < distance(b);
+        };
+        for (const unsigned batch : batches)
+            for (const bool host_embedding : {false, true}) {
+                if (host_embedding && c.tied && gpus == 1) continue;
+                std::optional<Layout> round;
+                for (std::size_t cut = gpus == 2 ? 1 : layers; cut < layers + (gpus == 1); ++cut)
+                    if (auto l = lay_out(gpus, 0, cut, host_embedding, batch); !round || better(l, *round)) round = std::move(l);
+                if (round && complete(*round)) return *round;
+                // Smaller batches are worth it to hold everything, not for a few more experts.
+                if (round && (!chosen || (chosen->shortfall ? better(*round, *chosen) : batch == batches.front() && better(*round, *chosen))))
+                    chosen = std::move(round);
+            }
+        return *chosen;
+    };
+
+    auto layout = best(1);
+    const bool alone = complete(layout);
+    if (devices.size() == 2 && layers > 1 && (u.secondary || !alone)) layout = best(2);
+    const bool dual = layout.ranks.size() == 2;
+    if (!dual && layout.shortfall && !c.moe) {
+        // As few of them as possible: each token reads them over PCIe.
+        const unsigned batch = std::min(batches.front(), 256u);
+        for (std::size_t first = 1; layout.shortfall && first < layers; ++first)
+            if (auto l = lay_out(1, first, layers, true, batch); !l.shortfall) layout = std::move(l);
+    }
+
+    p.host_layers = unsigned(layout.host_layers);
+    p.host_embedding = layout.host_embedding;
+    p.prefill_chunk = layout.batch;
+    p.ranks = layout.ranks;
+    out.shortfall = layout.shortfall;
+    auto& b = out.budget;
+    b = all;
+    for (std::size_t g = devices.size(); g > p.ranks.size(); --g)
+        for (auto* list : {&b.gpu_available, &b.gpu_weights, &b.gpu_kv, &b.gpu_scratch, &b.gpu_reserve}) list->pop_back();
+    b.gpu_ids.resize(p.ranks.size());
+    for (std::size_t g = 0; g < p.ranks.size(); ++g) {
+        const auto& r = p.ranks[g];
+        b.gpu_weights[g] = r.dense_bytes + r.expert_bytes;
+        b.gpu_kv[g] = r.kv_bytes + r.state_bytes;
+        b.gpu_scratch[g] = r.scratch_bytes;
+        out.gpu_weights += b.gpu_weights[g];
+    }
+
+    // Host side: staging buffers, the embeddings, layers without room in VRAM with their caches.
+    b.host_reserve = reserve;
+    const Bytes staging = 128 * MiB, offloaded = (p.host_embedding ? embedding : 0) + dense[layout.host_layers];
+    const Bytes fixed = staging + offloaded + kv[layout.host_layers];
+    b.host_pinned = staging + dense[layout.host_layers] + kv[layout.host_layers];
+    if (fixed > host) {
+        out.shortfall += fixed - host;
+        out.rationale.emplace_back("The part of the model outside of VRAM needs " + std::to_string((fixed - host + MiB - 1) / MiB) + " MiB more free RAM.");
+    }
+    if (const auto cold = remaining(n.experts, layout.resident)) {
+        // Windows limits what a GPU may map: about 80% of the RAM on current versions, half of it on others.
+        Bytes shared = ram / 2;
+        for (std::size_t g = 0; g < p.ranks.size(); ++g)
+            if (const auto& gpu = *devices[g]; gpu.wddm_shared_known && h.total_ram) {
+                const auto mappable = Bytes(double(remaining(gpu.wddm_shared_budget, gpu.wddm_shared_usage)) * double(ram) / double(h.total_ram));
+                shared = g ? std::min(shared, mappable) : mappable;
+            }
+        const auto room = remaining(host, fixed);
+        p.host_pinned_bytes = p.host_arena_bytes = std::min({n.experts, room, remaining(shared, 1536 * MiB + staging)});
+        // Otherwise each expert is in one place. Some GiB more spare the GPU from copying them there and back.
+        if (p.host_pinned_bytes < n.experts)
+            p.host_arena_bytes = std::min({room, n.experts, p.host_pinned_bytes +
+                remaining(n.experts + 5 * GiB, p.host_pinned_bytes + layout.resident)});
+        p.file_expert_bytes = remaining(cold, p.host_arena_bytes);
+        if (p.host_pinned_bytes < std::min(cold, 2 * GiB)) refuse("At least 2 GiB of RAM have to be free for experts.");
+        b.host_pinned += p.host_pinned_bytes;
+    }
+    // Snapshots of the recurrent state, which cannot be rolled back: one every 4096 tokens, the oldest replaced first.
+    p.checkpoint_interval = 4096;
+    const auto snapshots = ram <= 36 * GiB ? (p.state_bytes > 100 * MiB ? 2 : 1) * GiB : ram <= 72 * GiB ? 4 * GiB : 16 * GiB;
+    if (p.state_bytes)
+        p.checkpoint_slots = unsigned(std::min({Bytes(u.context + p.checkpoint_interval - 1) / p.checkpoint_interval,
+            snapshots / p.state_bytes, remaining(host, fixed + p.host_arena_bytes) / p.state_bytes}));
+    p.checkpoint_bytes = p.checkpoint_slots * p.state_bytes;
+    b.host_weights = offloaded + p.host_arena_bytes;
+    b.host_mapped = p.file_expert_bytes;
+    out.host_weights = b.host_weights + b.host_mapped;
+    out.runnable = !out.shortfall;
+
+    const auto count = [](std::size_t i) { return std::to_string(i); };
+    const auto gib = [](Bytes bytes) { return std::to_string((bytes + GiB / 2) / GiB) + " GiB"; };
+    if (dual)
+        out.rationale.emplace_back("Two GPUs share the layers: " + count(p.ranks[0].layers) + " run on GPU " + count(std::size_t(p.ranks[0].gpu)) +
+            ", then " + count(p.ranks[1].layers) + " and the output head on GPU " + count(std::size_t(p.ranks[1].gpu)) + ".");
+    else out.rationale.emplace_back("One GPU runs every layer.");
+    if (!dual && devices.size() == 2 && alone) out.rationale.emplace_back("The second GPU stays unused: the model fits the first one, which is faster alone.");
+    if (p.host_layers) out.rationale.emplace_back("The first " + count(p.host_layers) + " layers have no room in VRAM. The GPU reads them and their caches from RAM, which is much slower.");
+    if (p.host_embedding) out.rationale.emplace_back("Token embeddings stay in RAM.");
+    if (n.experts && layout.resident == n.experts) out.rationale.emplace_back("All experts are in VRAM.");
+    else if (n.experts) out.rationale.emplace_back("About " + gib(layout.resident) + " of " + gib(n.experts) + " of experts are in VRAM, the most used ones. " +
+        gib(p.host_pinned_bytes) + " are in pinned RAM, " + gib(p.host_arena_bytes - p.host_pinned_bytes) + " in ordinary RAM.");
+    if (p.file_expert_bytes) out.rationale.emplace_back("About " + gib(p.file_expert_bytes) + " of experts have no room in memory. Steps that need one read it from the model file.");
+    out.rationale.emplace_back(p.kv_q8 ? "Keys and values are stored in Q8_0." : "Keys and values are stored in FP16.");
+    if (c.nextn) out.rationale.emplace_back("The draft layer of this file is not loaded.");
+    if (layout.shortfall) out.rationale.emplace_back("Weights, context and buffers exceed the VRAM by " + std::to_string((layout.shortfall + MiB - 1) / MiB) + " MiB; reduce --ctx.");
+    out.backend = std::move(p);
+}
+
+constexpr Bytes muse_draft_session = 384 * MiB; // Ring, taps and block buffers beside a GGUF target.
+
+Bytes muse_draft_weights(const UserRequest& u) {
+    return u.muse_drafter ? u.muse_drafter->gpu : u.draft_path.empty() ? 0 : u.draft_bytes;
+}
+
+// FITQ target. One GPU holds everything. Two GPUs share Q, gate, FFN and head rows at rotation block boundaries and each
+// keep the rest, with the drafter on the large one.
+void plan_muse_fitq(PlacementPlan& out, const WeightIndex& w, const UserRequest& u,
+                    const CalibrationProfile* c, std::vector<const GpuInfo*> devices) {
+    const auto cfg = mg::fitq_config(*w.fitq);
+    const bool draft = u.muse_drafter || !u.draft_path.empty();
+    const Bytes kv_row = out.needs.kv_per_token / unsigned(cfg.n_layers);
+    const auto kv_for = [&](unsigned context, unsigned batch) {
+        return kv_row * (Bytes(cfg.n_swa_layers()) * std::min(context, unsigned(cfg.swa_window) + std::max(batch, 8u)) +
+                         Bytes(cfg.n_global_layers()) * context);
+    };
+    MusePlan p;
+    p.fitq = true;
+    p.max_ctx = u.context;
+    p.max_batch = std::min({u.max_batch ? u.max_batch : mg::kFitqMaxBatch, mg::kFitqMaxBatch, u.context});
+    p.draft_vram_bytes = muse_draft_weights(u);
+    if (u.max_batch > mg::kFitqMaxBatch)
+        out.rationale.emplace_back("A FITQ target reads prompts in chunks of at most " + std::to_string(mg::kFitqMaxBatch) + " tokens.");
+    if (devices.empty()) {
+        const auto weights = mg::fitq_target_bytes(*w.fitq, cfg, mg::MuseTPPlan::make_single(cfg).rank[0]).gpu();
+        out.shortfall = weights + p.draft_vram_bytes + mg::fitq_scratch_bytes(draft) + kv_for(u.context, p.max_batch);
+        out.backend = p;
+        return;
+    }
+    auto& b = out.budget;
+    p.tp2 = devices.size() == 2;
+    if (p.tp2) {
+        std::swap(devices[0], devices[1]); // The small rank comes first.
+        p.dev_small = devices[0]->hip_ordinal;
+        p.ratio_small = dense_split_ratio(u, c, *devices[0], *devices[1]);
+    }
+    p.dev_large = devices.back()->hip_ordinal;
+    for (const auto* gpu : devices) add_gpu(b, *gpu, u, 0);
+    p.vram_reserve_large = b.gpu_reserve.back() + driver_margin;
+    p.vram_reserve_small = p.tp2 ? b.gpu_reserve.front() + driver_margin : 0;
+    const auto place = [&] {
+        auto shards = mg::MuseTPPlan::make_single(cfg);
+        if (p.tp2) {
+            // FFN down has input rotation blocks of 512 columns.
+            const int ff0 = mg::MuseTPPlan::make_tp2(cfg, p.ratio_small).rank[0].ff_count;
+            shards = mg::MuseTPPlan::make_tp2(cfg, p.ratio_small, 0, (ff0 + 256) / 512 * 512);
+        }
+        for (std::size_t i = 0; i < devices.size(); ++i) {
+            const bool large = i + 1 == devices.size();
+            const auto bytes = mg::fitq_target_bytes(*w.fitq, cfg, shards.rank[i]);
+            b.host_weights = bytes.host + (u.muse_drafter ? u.muse_drafter->host : 0);
+            b.gpu_weights[i] = bytes.gpu() + (large ? p.draft_vram_bytes : 0);
+            b.gpu_scratch[i] = mg::fitq_scratch_bytes(draft && large);
+        }
+    };
+    const auto shortfall_at = [&](unsigned context, unsigned batch) {
+        Bytes deficit = 0;
+        for (std::size_t i = 0; i < devices.size(); ++i)
+            deficit += remaining(b.gpu_weights[i] + b.gpu_scratch[i] + kv_for(context, batch), b.gpu_available[i]);
+        return deficit;
+    };
+    place();
+    if (p.tp2 && !u.muse_ratio_small && shortfall_at(u.context, p.max_batch)) {
+        // The small GPU takes more of the model when the drafter or a long context fills the other one.
+        const double usual = p.ratio_small;
+        while (shortfall_at(u.context, p.max_batch) && p.ratio_small < 0.5) {
+            p.ratio_small = std::min(0.5, p.ratio_small + 0.01);
+            place();
+        }
+        if (shortfall_at(u.context, p.max_batch)) p.ratio_small = usual, place();
+    }
+    for (unsigned batch : {128u, 64u})
+        if (batch < p.max_batch && shortfall_at(u.context, p.max_batch)) p.max_batch = batch;
+    out.shortfall = shortfall_at(u.context, p.max_batch);
+    std::fill(b.gpu_kv.begin(), b.gpu_kv.end(), kv_for(u.context, p.max_batch));
+    for (unsigned low = 0, high = max_context(w) / 256; low < high;) {
+        const auto mid = (low + high + 1) / 2;
+        if (shortfall_at(mid * 256, p.max_batch)) high = mid - 1;
+        else low = mid, p.fit_ctx = mid * 256;
+    }
+    out.rationale.emplace_back(p.tp2 ?
+        "Muse-Glimmer FITQ on two GPUs shards Q, gate, FFN and head rows at rotation block boundaries. Each GPU keeps K, V, the O projection and a KV cache." :
+        "Muse-Glimmer FITQ keeps all 52 layers, the head and the KV cache on one GPU. The BF16 embedding stays in host RAM.");
+    if (p.tp2)
+        out.rationale.push_back(std::string("Not runnable yet: ") + muse_fitq_plan_only + ".");
+    if (draft)
+        out.rationale.emplace_back("The DFlash-2 drafter takes " + std::to_string(p.draft_vram_bytes / MiB) +
+                                   " MiB of GPU " + std::to_string(p.dev_large) + ", its buffers are part of the scratch.");
+    if (out.shortfall)
+        out.rationale.emplace_back("Muse-Glimmer FITQ exceeds the net VRAM budget by " + std::to_string((out.shortfall + MiB - 1) / MiB) +
+            " MiB. " + (p.fit_ctx ? "Up to " + std::to_string(p.fit_ctx) + " tokens of context fit here." :
+                                    "No context fits here: free VRAM or use a smaller drafter."));
+    out.gpu_weights = std::accumulate(b.gpu_weights.begin(), b.gpu_weights.end(), Bytes{});
+    out.host_weights = b.host_weights;
+    out.runnable = !out.shortfall;
+    out.backend = std::move(p);
+}
+
 void plan_muse(PlacementPlan& out, const WeightIndex& w, const UserRequest& u,
                const CalibrationProfile* c, std::vector<const GpuInfo*> devices) {
+    if (w.fitq) return plan_muse_fitq(out, w, u, c, std::move(devices));
     MusePlan p;
     p.max_ctx = u.context;
+    p.draft_vram_bytes = muse_draft_weights(u);
+    const Bytes draft_session = u.muse_drafter || !u.draft_path.empty() ? muse_draft_session : 0;
     // Fused gate/up/SwiGLU prefill (~160 KiB/token scratch) lets single-GPU prefill run 512-token chunks.
     // Two GPUs overlap the halves of a batch with their exchange, and halves of 512 tokens hide more of it.
     const unsigned requested = std::min(u.max_batch ? u.max_batch : devices.size() == 2 ? 1024u : 512u, u.context);
@@ -578,7 +899,7 @@ void plan_muse(PlacementPlan& out, const WeightIndex& w, const UserRequest& u,
         return out.needs.fixed_scratch + out.needs.scratch_per_batch_token * batch;
     };
     if (devices.empty()) {
-        out.shortfall = w.bytes + kv_for(p.max_batch) + scratch_for(p.max_batch);
+        out.shortfall = w.bytes + p.draft_vram_bytes + draft_session + kv_for(p.max_batch) + scratch_for(p.max_batch);
         out.backend = p;
         return;
     }
@@ -607,11 +928,11 @@ void plan_muse(PlacementPlan& out, const WeightIndex& w, const UserRequest& u,
         const auto share = [&] {
             const Bytes small_sh = static_cast<Bytes>(double(sharded) * p.ratio_small);
             out.budget.gpu_weights[0] = replicated + small_sh;
-            out.budget.gpu_weights[1] = replicated + (sharded - small_sh);
+            out.budget.gpu_weights[1] = replicated + (sharded - small_sh) + p.draft_vram_bytes;
         };
         // The drafter with its buffers lives on the large GPU. Beside the cache of a long context there is no room for it
         // there, while the small GPU still has some: hand over more of the model.
-        const Bytes drafter = u.draft_path.empty() ? 0 : u.draft_bytes + 384 * MiB;
+        const Bytes drafter = p.draft_vram_bytes + draft_session;
         const auto fits = [&] {
             const Bytes buffers = kv_for(p.max_batch) + scratch_for(p.max_batch);
             const Bytes ff_small = static_cast<Bytes>(double(sharded) * p.ratio_small * 0.96); // As the backend cuts the FFN.
@@ -631,7 +952,7 @@ void plan_muse(PlacementPlan& out, const WeightIndex& w, const UserRequest& u,
     } else {
         p.vram_reserve_large = out.budget.gpu_reserve[0] + driver_margin;
         p.vram_reserve_small = 0;
-        out.budget.gpu_weights[0] = gpu_model_bytes;
+        out.budget.gpu_weights[0] = gpu_model_bytes + p.draft_vram_bytes;
     }
     out.budget.host_weights = embd_bytes;
     const auto price = [&] {
@@ -639,7 +960,7 @@ void plan_muse(PlacementPlan& out, const WeightIndex& w, const UserRequest& u,
         const Bytes kv = kv_for(p.max_batch);
         for (std::size_t i = 0; i < devices.size(); ++i) {
             out.budget.gpu_kv[i] = kv;
-            out.budget.gpu_scratch[i] = scratch_for(p.max_batch);
+            out.budget.gpu_scratch[i] = scratch_for(p.max_batch) + (i + 1 == devices.size() ? draft_session : 0);
             deficit += remaining(out.budget.gpu_weights[i] + kv + out.budget.gpu_scratch[i],
                                  out.budget.gpu_available[i]);
         }
@@ -654,10 +975,11 @@ void plan_muse(PlacementPlan& out, const WeightIndex& w, const UserRequest& u,
     if (out.shortfall && devices.size() == 1)
         out.rationale.emplace_back("Muse-Glimmer 30B Q4_K exceeds one GPU's net VRAM budget by " +
             std::to_string((out.shortfall + MiB - 1) / MiB) +
-            " MiB (display-shared GPU or large context). Use a headless 16GB GPU or dual-GPU TP2.");
+            " MiB (display-shared GPU, large context or drafter). Use a headless 16GB GPU, dual-GPU TP2 or the FITQ checkpoint.");
     else if (out.shortfall)
         out.rationale.emplace_back("Muse-Glimmer TP2 exceeds a rank's net VRAM budget; reduce context or free VRAM.");
-    out.gpu_weights = w.bytes;
+    if (u.muse_drafter && u.muse_drafter->fitq) out.rationale.push_back(std::string("Not runnable yet: ") + muse_fitq_plan_only + ".");
+    out.gpu_weights = w.bytes + p.draft_vram_bytes;
     out.runnable = !out.shortfall;
     out.backend = std::move(p);
 }
@@ -834,6 +1156,181 @@ void plan_nemochonk(PlacementPlan& out, const WeightIndex&, const HardwareProfil
     out.backend = std::move(p);
 }
 
+// Inkling-2-Mini: a layer split, not a tensor split. The core (layers 6..17) runs three times per token, so its experts get
+// VRAM first. What is left becomes a cache for the experts in use of the layers that run once.
+void plan_inkling2(PlacementPlan& out, const WeightIndex& w, const HardwareProfile& h, const UserRequest& u,
+                   const std::vector<const GpuInfo*>& devices) {
+    if (!u.draft_path.empty()) throw std::invalid_argument("Inkling-2-Mini has no draft model");
+    constexpr unsigned verify_rows = 8;           // Extra ring cells, for tokens that a draft may take back.
+    constexpr Bytes least_experts = 512 * MiB;    // Below this nearly every expert would run on the CPU.
+    constexpr Bytes staging = 2 * 64 * MiB;
+    const auto cfg = inkling2::parse_config(w);
+    const auto sizes = inkling2::validate_manifest(w, cfg);
+    const auto& n = out.needs;
+    auto& b = out.budget;
+    Inkling2Plan p;
+    p.max_ctx = u.context;
+    p.kv_q8 = detail::inkling2_kv_q8();
+    p.vocab = cfg.vocab_size;
+    p.padded_vocab = cfg.padded_vocab;
+    p.staging_bytes = staging;
+    const auto layer_experts = [&](unsigned layer) { return sizes.per_expert[layer] * cfg.experts; };
+    const bool dual = devices.size() == 2;
+    if (dual) p.ranks = {{.first_layer = 0, .last_layer = cfg.loop_end},
+                         {.first_layer = cfg.loop_end, .last_layer = cfg.layers, .output = true}};
+    else p.ranks = {{.first_layer = 0, .last_layer = cfg.layers, .output = true}};
+
+    // Everything but the experts, for one prefill batch.
+    const auto price = [&](unsigned batch) {
+        const auto cell = detail::inkling2_kv_cell(p.kv_q8);
+        const Bytes conv = Bytes(cfg.conv_taps - 1) * 2 * (Bytes(cfg.kv_heads) * cfg.head_dim + cfg.hidden) * sizeof(float);
+        p.max_batch = batch;
+        p.ring_cells = std::min(u.context, cfg.window + batch + verify_rows);
+        for (auto& r : p.ranks) {
+            r.fixed_bytes = (r.first_layer ? 0 : sizes.input_norm) + (r.output ? sizes.head : 0);
+            r.kv_bytes = r.conv_bytes = 0;
+            for (auto i = r.first_layer; i < r.last_layer; ++i) {
+                r.fixed_bytes += sizes.fixed[i];
+                r.kv_bytes += cell * cfg.passes(i) * (cfg.full(i) ? u.context : p.ring_cells);
+                r.conv_bytes += conv * cfg.passes(i);
+            }
+            r.scratch_bytes = n.fixed_scratch + n.scratch_per_batch_token * batch;
+            // The state and up to three saved depth blocks cross from one GPU to the other.
+            if (dual) r.scratch_bytes += Bytes(4) * cfg.hidden * sizeof(float) * batch;
+        }
+    };
+    const auto base = [](const Inkling2Plan::Rank& r) { return r.fixed_bytes + r.kv_bytes + r.conv_bytes + r.scratch_bytes; };
+    const auto core = [&](const Inkling2Plan::Rank& r) {
+        Bytes bytes = 0;
+        for (auto i = r.first_layer; i < r.last_layer; ++i) bytes += cfg.looped(i) ? layer_experts(i) : 0;
+        return bytes;
+    };
+    const unsigned requested = std::min({u.max_batch ? u.max_batch : 256u, 1024u, u.context});
+    if (devices.empty()) {
+        price(requested);
+        out.shortfall = base(p.ranks.front()) + least_experts;
+        out.backend = std::move(p);
+        return;
+    }
+    for (std::size_t i = 0; i < devices.size(); ++i) {
+        add_gpu(b, *devices[i], u, devices[i]->drives_display ? 768 * MiB : 256 * MiB);
+        // Display GPUs stay under 13/16 of total VRAM so WDDM compositing never pages; headless compute GPUs
+        // follow the live DXGI WDDM budget (with 512 MiB headroom above).
+        if (devices[i]->drives_display)
+            b.gpu_available[i] = std::min(b.gpu_available[i], devices[i]->vram_total / 16 * 13);
+        p.ranks[i].gpu = devices[i]->hip_ordinal;
+        p.ranks[i].vram_reserve = b.gpu_reserve[i] + driver_margin;
+    }
+    // A smaller batch is better than core experts outside VRAM.
+    std::vector<unsigned> batches{requested};
+    for (unsigned smaller : {128u, 64u}) if (smaller < requested) batches.push_back(smaller);
+    const auto fits = [&](unsigned batch, bool whole_core) {
+        price(batch);
+        for (std::size_t i = 0; i < p.ranks.size(); ++i)
+            if (base(p.ranks[i]) + std::max(whole_core ? core(p.ranks[i]) : 0, least_experts) > b.gpu_available[i]) return false;
+        return true;
+    };
+    const bool placed = std::ranges::any_of(batches, [&](unsigned batch) { return fits(batch, true); }) ||
+                        std::ranges::any_of(batches, [&](unsigned batch) { return fits(batch, false); });
+    if (p.max_batch < requested)
+        out.rationale.emplace_back("Prefill batch reduced to " + std::to_string(p.max_batch) + " to leave room for experts.");
+
+    bool core_resident = true;
+    for (std::size_t i = 0; i < p.ranks.size(); ++i) {
+        auto& r = p.ranks[i];
+        out.shortfall += remaining(base(r) + least_experts, b.gpu_available[i]);
+        Bytes room = remaining(b.gpu_available[i], base(r));
+        const auto pin = [&](unsigned layer) {
+            if (layer_experts(layer) > room) return false;
+            room -= layer_experts(layer);
+            r.pinned_bytes += layer_experts(layer);
+            r.pinned_layers |= 1u << layer;
+            return true;
+        };
+        std::vector<unsigned> waiting;
+        for (auto l = r.first_layer; l < r.last_layer; ++l) if (cfg.looped(l) && !pin(l)) waiting.push_back(l);
+        if (!waiting.empty()) core_resident = false; // The rest of the core gets the cache for itself.
+        else {
+            Bytes outer = 0;
+            for (auto l = r.first_layer; l < r.last_layer; ++l) outer += cfg.looped(l) ? 0 : layer_experts(l);
+            for (auto l = r.first_layer; l < r.last_layer; ++l)
+                if (!cfg.looped(l) && !(outer <= b.gpu_available[i] - base(r) - core(r) && pin(l))) waiting.push_back(l);
+        }
+        unsigned small = 0, large = 0; // Experts that compete for the slots, by size.
+        for (const auto l : waiting) {
+            r.cached_layers |= 1u << l;
+            (sizes.per_expert[l] == n.per_expert ? small : large) += cfg.experts;
+        }
+        // Every layer runs once per token: both sizes keep the same share of their experts.
+        if (const Bytes all = small * n.per_expert + large * n.max_expert) {
+            const auto take = [&](unsigned& slots, unsigned experts, Bytes size) {
+                const auto more = unsigned(std::min<Bytes>(experts - slots, room / size));
+                slots += more;
+                room -= more * size;
+            };
+            r.q8_slots = unsigned(std::min<Bytes>(large, std::min(room, all) * large / all));
+            if (r.q8_slots < cfg.active) r.q8_slots = 0;
+            room -= r.q8_slots * n.max_expert;
+            take(r.nvfp4_slots, small, n.per_expert);
+            take(r.q8_slots, large, n.max_expert);
+            r.cache_bytes = r.nvfp4_slots * n.per_expert + r.q8_slots * n.max_expert;
+        }
+        for (auto l = r.first_layer; l < r.last_layer; ++l) p.host_expert_bytes += r.pinned_layers >> l & 1 ? 0 : layer_experts(l);
+        b.gpu_weights[i] = r.fixed_bytes + r.pinned_bytes + r.cache_bytes;
+        b.gpu_kv[i] = r.kv_bytes + r.conv_bytes;
+        b.gpu_scratch[i] = r.scratch_bytes;
+    }
+    if (!placed) {
+        // Longest context with this batch: what the full layers of each GPU have room for.
+        Bytes cells = u.context;
+        for (std::size_t i = 0; i < p.ranks.size(); ++i) {
+            const auto& r = p.ranks[i];
+            Bytes per_cell = 0;
+            for (auto l = r.first_layer; l < r.last_layer; ++l) per_cell += cfg.full(l) ? cfg.passes(l) * detail::inkling2_kv_cell(p.kv_q8) : 0;
+            cells = std::min(cells, remaining(b.gpu_available[i], base(r) - per_cell * u.context + least_experts) / per_cell);
+        }
+        out.rationale.emplace_back("The fixed weights, the context and 512 MiB of experts exceed the VRAM budget. " +
+                                   (cells >= 1024 ? "--ctx " + std::to_string(cells / 1024 * 1024) + " would fit." : std::string("No context fits.")));
+    }
+
+    // The model file stays mapped. RAM has to hold the pages in use: the embedding and every expert that is not pinned.
+    b.host_reserve = 12 * GiB;
+    b.host_weights = sizes.embedding + p.host_expert_bytes;
+    b.host_pinned = staging;
+    b.host_mapped = w.bytes;
+    const auto free_ram = std::min(h.available_ram, u.host_limit.value_or(h.available_ram));
+    if (const auto missing = remaining(b.host_weights + b.host_pinned + b.host_reserve, free_ram)) {
+        out.shortfall += missing;
+        out.rationale.emplace_back("RAM is short by " + std::to_string((missing + MiB - 1) / MiB) +
+                                   " MiB: experts outside VRAM have to stay in memory, with 12 GiB left for everything else.");
+    }
+    // Mapped pages need no commit, the staging buffers and the process itself do.
+    if (h.commit_limit && h.available_commit < staging + 4 * GiB) {
+        out.shortfall += staging + 4 * GiB - h.available_commit;
+        out.rationale.emplace_back("Less than 4 GiB of commit is left; enlarge the page file or close programs.");
+    }
+    for (const auto* gpu : devices)
+        if (wddm_pin_budget(h, *gpu, u.host_limit.value_or(0)) < staging) {
+            out.shortfall += staging;
+            out.rationale.emplace_back("Windows has no room for 128 MiB of pinned staging memory.");
+            break;
+        }
+
+    out.gpu_weights = std::accumulate(b.gpu_weights.begin(), b.gpu_weights.end(), Bytes{});
+    out.host_weights = b.host_weights;
+    out.runnable = !out.shortfall;
+    out.rationale.emplace_back(core_resident ? "All experts of the core (layers 6-17, three passes per token) stay in VRAM."
+                                             : "The core (layers 6-17) does not fit in VRAM as a whole; its other experts share the cache.");
+    for (const auto& r : p.ranks)
+        if (r.cached_layers && core_resident)
+            out.rationale.emplace_back("GPU " + std::to_string(r.gpu) + ": " + std::to_string(r.nvfp4_slots) + " NVFP4 and " +
+                                       std::to_string(r.q8_slots) + " Q8_0 cache slots follow the experts in use of the other layers.");
+    if (dual) out.rationale.emplace_back("Layers 0-17 run on the first GPU, layers 18-23 and the output matrix on the second.");
+    out.rationale.emplace_back(p.kv_q8 ? "Keys and values are stored in Q8_0, about half the size of FP16 (MOFU_INKLING_KV_Q8=0)."
+                                       : "Keys and values are stored in FP16.");
+    out.backend = std::move(p);
+}
+
 // Explicit TP2 split knobs mean the user asked for a two-GPU layout; automatic fallback must not drop it.
 bool forces_split(std::string_view family, const UserRequest& u) {
     if (family == "muse-glimmer-30b" || family == "generic-dense") return u.muse_ratio_small.has_value();
@@ -873,9 +1370,11 @@ PlacementPlan plan_for_devices(const PlacementPlan& proto, const HardwareProfile
     }
     if (out.family.starts_with("gemma4-")) plan_gemma(out, w, u, c, h, devices);
     else if (out.family.starts_with("deepseek")) plan_deepseek(out, w, h, u, devices);
+    else if (qwen35_family(out.family)) plan_qwen35(out, w, h, u, c, devices);
     else if (out.family == "muse-glimmer-30b") plan_muse(out, w, u, c, devices);
     else if (out.family == "nemochonk-nano-95b") plan_nemochonk(out, w, h, u, devices);
     else if (out.family == "generic-dense") plan_generic_dense(out, w, u, c, devices);
+    else if (out.family == "inkling-2-mini") plan_inkling2(out, w, h, u, devices);
     else plan_qwen4exp(out, w, h, u, devices);
     return out;
 }
@@ -902,15 +1401,32 @@ PlacementPlan make_plan(const HardwareProfile& h, const CalibrationProfile* c, c
     if (out.family == "gemma4-31b" || out.family == "gemma4-26b-a4b") out.needs = needs_gemma(w);
     else if (out.family == "deepseek-v4.1-flash") out.needs = needs_deepseek(w);
     else if (qwen4exp_family(out.family)) out.needs = needs_qwen4exp(w);
+    else if (qwen35_family(out.family)) out.needs = needs_qwen35(w);
     else if (out.family == "muse-glimmer-30b") out.needs = needs_muse(w);
     else if (out.family == "nemochonk-nano-95b") out.needs = needs_nemochonk(w);
     else if (out.family == "generic-dense") out.needs = needs_generic_dense(w);
+    else if (out.family == "inkling-2-mini") {
+        try {
+            out.needs = needs_inkling2(w);
+        } catch (const std::invalid_argument& e) { // Another quantization, for example.
+            out.rationale.emplace_back(e.what());
+            out.shortfall = w.bytes;
+            out.backend = Inkling2Plan{};
+            return out;
+        }
+    }
     else {
         out.rationale.emplace_back("The model shape does not have an RDNA4 planner.");
         return out;
     }
-    out.cpu = choose_cpu(h, c, out.needs, u, qwen4exp_family(out.family), out.family == "nemochonk-nano-95b");
+    out.cpu = choose_cpu(h, c, out.needs, u, qwen4exp_family(out.family) || out.family == "qwen35moe",
+                         out.family == "nemochonk-nano-95b");
     const auto devices = select_gpus(h, c, u);
+    // One card is what the Muse FITQ files are made for: a second one joins when the first is too small or on request.
+    if (w.fitq && devices.size() == 2 && !u.secondary && !forces_split(out.family, u)) {
+        auto single = plan_for_devices(out, h, c, w, u, {devices.front()});
+        if (single.runnable) return single;
+    }
     auto first = plan_for_devices(out, h, c, w, u, devices);
     // Automatic selection only: an explicit --primary / --secondary, or a forced TP2 split, is never replaced.
     if (first.runnable || u.primary || u.secondary || devices.empty() || forces_split(out.family, u))

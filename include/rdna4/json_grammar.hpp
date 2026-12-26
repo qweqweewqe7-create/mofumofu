@@ -27,6 +27,10 @@ enum class ReasoningStart { Final, Optional, Open };
 struct ReplyEnvelope {
     ReasoningStart reasoning = ReasoningStart::Final;
     std::string_view opener, closer;
+    // For replies made of segments that each carry a header (Inkling). `answer` opens the answer without a thought before
+    // it, `reopen` closes one thought and opens the next, `end` is the token that ends a segment. If they are set, the
+    // reply has to open with a header, and only another header may follow `end`.
+    std::string_view answer, reopen, end;
 };
 ReplyEnvelope json_reply_envelope(ReplyStyle, std::string_view assistant_header);
 
@@ -55,8 +59,9 @@ public:
 
     // Visible controls take precedence during framing. Explicit stops always take precedence.
     enum class Kind { Hidden, Text, Framing, End, FramingEnd };
-    std::vector<Kind> classify(std::span<const std::int32_t> visible,
-                               std::span<const std::int32_t> stop) const;
+    // `closing` tokens belong to the framing before the answer and end the reply after it.
+    std::vector<Kind> classify(std::span<const std::int32_t> visible, std::span<const std::int32_t> stop,
+                               std::span<const std::int32_t> closing = {}) const;
     std::vector<std::int32_t> allowed(const JsonDecodeState&, std::span<const Kind>) const;
     std::string_view piece(std::int32_t id) const;
 private:

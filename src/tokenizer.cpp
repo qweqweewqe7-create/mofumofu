@@ -1,7 +1,9 @@
 #include "tokenizer_detail.hpp"
 #include "gguf_reader.hpp"
+#include <rdna4/fitq_format.hpp>
 #include <rdna4/json_grammar.hpp>
 #include <algorithm>
+#include <charconv>
 #include <cmath>
 #include <limits>
 #include <mutex>
@@ -55,6 +57,7 @@ Tokenizer::Tokenizer(std::shared_ptr<const Data> data) : data_(std::move(data)) 
 
 Tokenizer Tokenizer::load(const std::filesystem::path& path) {
     using namespace gguf_detail;
+    if (fitq::is_fitq(path)) return load_fitq(path);
     Reader r(path);
     check(r.get<U>() == 0x46554747 && r.get<U>() == 3, "tokenizer requires GGUF v3");
     (void)r.get<Bytes>(); // Tensor count. The tokenizer never visits tensor descriptors or payloads.
@@ -134,14 +137,121 @@ Tokenizer Tokenizer::load(const std::filesystem::path& path) {
     else if (model == "gemma" || model == "gemma4")
         v.algorithm = v.merges.empty() ? Algorithm::Unigram : Algorithm::MetaspaceBpe;
     else throw std::runtime_error("unsupported GGUF tokenizer: " + model);
-    check(!v.tokens.empty(), "empty tokenizer vocabulary");
     check(v.types.empty() || v.types.size() == v.tokens.size(), "token types do not match vocabulary");
     check(v.scores.empty() || v.scores.size() == v.tokens.size(), "token scores do not match vocabulary");
     data->add_bos = add_bos.value_or(model == "llama" || model == "gemma" ||
                                     v.pre == "llama-bpe" || v.pre == "llama3" || v.pre == "llama-v3" ||
                                     v.pre == "tekken" || v.pre == "tekken-num3");
     data->add_prefix = add_prefix.value_or(model == "llama" || model == "gemma");
+    if (v.algorithm == Algorithm::ByteBpe || v.algorithm == Algorithm::MetaspaceBpe)
+        check(read_keys.contains("tokenizer.ggml.merges"), "missing GGUF BPE merges");
+    return finish(std::move(data));
+}
 
+// A FITQ checkpoint brings the tokenizer of its source model: tokenizer.json, generation_config.json and
+// chat_template.jinja beside it, each checked against the hash in the header.
+Tokenizer Tokenizer::load_fitq(const std::filesystem::path& path) {
+    using gguf_detail::check;
+    const auto file = fitq::File::open(path);
+    const auto* type = json::string_member(json::member(&file.meta(), "model"), "model_type");
+    check(type && *type == "muse_glimmer", "no tokenizer support for this FITQ model");
+    const auto parsed = [&](const std::string& name) {
+        const auto text = file.sidecar(name);
+        check(!text.empty(), "the FITQ checkpoint does not list " + name);
+        try {
+            return json::parse(text);
+        } catch (const std::invalid_argument& e) {
+            throw std::runtime_error(name + ": " + e.what());
+        }
+    };
+    const auto id = [](const json::Value* value, const char* what) {
+        const auto* n = value ? value->get_if<json::Number>() : nullptr;
+        Id out = -1;
+        if (n) {
+            const auto* end = n->spelling.data() + n->spelling.size();
+            const auto [p, ec] = std::from_chars(n->spelling.data(), end, out);
+            if (ec != std::errc{} || p != end) out = -1;
+        }
+        check(out >= 0 && out < 4000000, std::string("invalid token ID: ") + what);
+        return out;
+    };
+    const auto is = [](const json::Value* value, std::string_view text) {
+        const auto* s = value ? value->get_if<std::string>() : nullptr;
+        return s && *s == text;
+    };
+    const auto root = parsed("tokenizer.json");
+    const auto* model = json::member(&root, "model");
+    const auto* vocab = json::member(model, "vocab") ? json::member(model, "vocab")->get_if<json::Object>() : nullptr;
+    const auto* merges = json::member(model, "merges") ? json::member(model, "merges")->get_if<json::Array>() : nullptr;
+    const auto* added = json::member(&root, "added_tokens") ? json::member(&root, "added_tokens")->get_if<json::Array>() : nullptr;
+    check(is(json::member(model, "type"), "BPE") && vocab && merges && added, "tokenizer.json is not a BPE tokenizer");
+    const auto* normalizer = json::member(&root, "normalizer");
+    check(!normalizer || normalizer->get_if<std::nullptr_t>(), "tokenizer.json has an unsupported normalizer");
+    // The word pattern the runtime implements as inkling2, then the GPT-2 byte alphabet.
+    constexpr std::string_view pattern =
+        R"re([^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|)re"
+        R"re([^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|)re"
+        R"re(\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+)re";
+    const auto* pre = json::member(&root, "pre_tokenizer");
+    const auto* steps = json::member(pre, "pretokenizers") ? json::member(pre, "pretokenizers")->get_if<json::Array>() : nullptr;
+    check(steps && steps->size() == 2 && is(json::member(&(*steps)[0], "type"), "Split") &&
+          is(json::member(json::member(&(*steps)[0], "pattern"), "Regex"), pattern) &&
+          is(json::member(&(*steps)[1], "type"), "ByteLevel"), "tokenizer.json splits words in an unsupported way");
+    const auto* ignore_merges = json::member(model, "ignore_merges") ? json::member(model, "ignore_merges")->get_if<bool>() : nullptr;
+    check(ignore_merges && *ignore_merges, "tokenizer.json does not set ignore_merges");
+
+    auto data = std::make_shared<Data>();
+    auto& v = data->vocab;
+    v.algorithm = Algorithm::ByteBpe;
+    v.pre = "inkling2";
+    data->architecture = "muse-glimmer"; // As in the GGUF. The chat code picks the template by it.
+    data->chat = file.sidecar("chat_template.jinja");
+    const auto place = [&](Id at, const std::string& piece, Id attr) {
+        if (std::size_t(at) >= v.tokens.size()) v.tokens.resize(std::size_t(at) + 1), v.types.resize(std::size_t(at) + 1, Unused);
+        check(v.types[at] == Unused || v.tokens[at] == piece, "tokenizer.json gives a token ID twice");
+        v.tokens[at] = piece;
+        v.types[at] = attr;
+    };
+    v.tokens.reserve(vocab->size() + added->size());
+    for (const auto& entry : *vocab) place(id(&entry.second, "vocab"), entry.first, Normal);
+    for (const auto& entry : *added) {
+        const auto* content = json::string_member(&entry, "content");
+        const auto* special = json::member(&entry, "special") ? json::member(&entry, "special")->get_if<bool>() : nullptr;
+        check(content && special, "tokenizer.json has a malformed added token");
+        place(id(json::member(&entry, "id"), "added_tokens"), *content, *special ? Control : UserDefined);
+    }
+    check(std::ranges::find(v.types, Id{Unused}) == v.types.end(), "tokenizer.json leaves token IDs unused");
+    v.merges.reserve(merges->size());
+    for (const auto& merge : *merges) {
+        const auto* pair = merge.get_if<json::Array>();
+        const auto* text = merge.get_if<std::string>();
+        if (text) { v.merges.push_back(*text); continue; }
+        const auto* left = pair && pair->size() == 2 ? (*pair)[0].get_if<std::string>() : nullptr;
+        const auto* right = left ? (*pair)[1].get_if<std::string>() : nullptr;
+        check(right, "tokenizer.json has a malformed merge");
+        v.merges.push_back(*left + ' ' + *right);
+    }
+    // One end token, or the end of text followed by the end of turn.
+    const auto config = parsed("generation_config.json");
+    data->bos = id(json::member(&config, "bos_token_id"), "bos_token_id");
+    const auto* eos = json::member(&config, "eos_token_id");
+    if (const auto* list = eos ? eos->get_if<json::Array>() : nullptr) {
+        check(!list->empty(), "generation_config.json has no eos_token_id");
+        for (const auto& entry : *list) data->eog.push_back(id(&entry, "eos_token_id"));
+        data->eos = data->eog.front();
+    } else data->eos = id(eos, "eos_token_id");
+    // The post-processor puts the BOS token first.
+    const auto* single = json::member(json::member(&root, "post_processor"), "single");
+    const auto* order = single ? single->get_if<json::Array>() : nullptr;
+    const auto* first = order && !order->empty() ? json::string_member(json::member(&order->front(), "SpecialToken"), "id") : nullptr;
+    data->add_bos = first && std::size_t(data->bos) < v.tokens.size() && *first == v.tokens[data->bos];
+    return finish(std::move(data));
+}
+
+Tokenizer Tokenizer::finish(std::shared_ptr<Data> data) {
+    using gguf_detail::check;
+    auto& v = data->vocab;
+    check(!v.tokens.empty(), "empty tokenizer vocabulary");
     v.ids.reserve(v.tokens.size());
     v.bytes.fill(-1);
     float min_score = std::numeric_limits<float>::infinity();
@@ -165,7 +275,6 @@ Tokenizer Tokenizer::load(const std::filesystem::path& path) {
         for (std::size_t i = 0; i < table.size(); ++i) v.bytes[i] = v.find(table[i]);
     }
     if (v.algorithm == Algorithm::ByteBpe || v.algorithm == Algorithm::MetaspaceBpe) {
-        check(read_keys.contains("tokenizer.ggml.merges"), "missing GGUF BPE merges");
         v.ranks.reserve(v.merges.size());
         for (std::size_t i = 0; i < v.merges.size(); ++i) {
             const std::string_view merge = v.merges[i];
@@ -182,7 +291,9 @@ Tokenizer Tokenizer::load(const std::filesystem::path& path) {
     validate_id(data->eos);
     validate_id(v.unknown);
     data->eog.push_back(data->eos);
-    for (const auto marker : end_markers) data->eog.push_back(v.find(marker));
+    // Inkling ends its replies with the EOS token alone. Its <|endoftext|> is only padding.
+    if (v.pre != "inkling2")
+        for (const auto marker : end_markers) data->eog.push_back(v.find(marker));
     for (const auto id : data->eog) validate_id(id);
     std::erase(data->eog, Id{-1});
     std::sort(data->eog.begin(), data->eog.end());

@@ -4,9 +4,9 @@
 
 # mofumofu
 
-**Windows에서 AMD Radeon RDNA 4 GPU로 GGUF 모델을 실행하는 네이티브 추론 엔진. 웹 UI와 OpenAI 호환 API를 내장했습니다.**
+**Windows에서 AMD Radeon RDNA 4 GPU로 GGUF·FITQ 모델을 실행하는 네이티브 추론 엔진. 웹 UI와 OpenAI 호환 API를 내장했습니다.**
 
-[![릴리스 v0.2.2](https://img.shields.io/badge/release-v0.2.2-f0604d)](https://github.com/qweqweewqe7-create/mofumofu/releases/tag/v0.2.2)
+[![릴리스 v0.3.0](https://img.shields.io/badge/release-v0.3.0-f0604d)](https://github.com/qweqweewqe7-create/mofumofu/releases/tag/v0.3.0)
 ![Windows x64](https://img.shields.io/badge/Windows-x64-0078d4)
 ![AMD RDNA 4 gfx1200 / gfx1201](https://img.shields.io/badge/AMD_RDNA_4-gfx1200%2F1201-c8102e)
 ![ROCm 10.4 포함](https://img.shields.io/badge/ROCm_10.4-bundled-2d7d46)
@@ -14,7 +14,7 @@
 
 [English](README.md) | **한국어**
 
-**[v0.2.2 다운로드](https://github.com/qweqweewqe7-create/mofumofu/releases/tag/v0.2.2)** · [빠른 시작](#빠른-시작) · [성능](#성능) · [지원 모델](#지원-모델) · [현재 한계](#현재-한계)
+**[v0.3.0 다운로드](https://github.com/qweqweewqe7-create/mofumofu/releases/tag/v0.3.0)** · [빠른 시작](#빠른-시작) · [성능](#성능) · [지원 모델](#지원-모델) · [현재 한계](#현재-한계)
 
 </div>
 
@@ -27,15 +27,20 @@
 ## 주요 특징
 
 - **16GB GPU 한 장으로도 빠릅니다.** RX 9070 XT 한 장에서 MTP를 켠 Gemma 4 26B A4B가 **291 tok/s**를 냅니다. 같은 입력에서 가장 빠른 `llama.cpp` 설정은 222 tok/s입니다.
+- **v0.3.0 신규 지원 — Qwen3.5(Dense·MoE), Inkling-2-Mini, Muse FITQ-Lightning.**
+  - **`qwen35` · `qwen35moe`** (Dense 4B/9B/27B, MoE 35B-A3B/122B-A10B): 단일 RX 9070 XT에서 **Qwen3.5-9B** **4,016 PP / 92.7 TG** (128K: **2,915 PP / 69.4 TG**), **Qwen3.5-35B-A3B** 4K **7,360 PP / 130.8 TG** (32K: **6,579 PP / 117.4 TG**).
+  - **`Inkling-2-Mini`** (`inkling2_loop` NVFP4/Q8_0): RDNA 4 전용 루프 트랜스포머 백엔드로 단일 RX 9070 XT 4K **3,667 PP / 106.2 TG** (듀얼 100% VRAM **3,998 PP / 83.0 TG**).
+  - **`Muse-Glimmer-1.5-30B-FITQ-Lightning` (`t4`, 12.65 GiB) + FITQ `5l-kor` / `3l-kor` DFlash-2**: **단일 16GB GPU에서 30B Dense 모델 + DFlash-2 투기적 디코딩**을 실행합니다(`t4` 단독 **35.7 tok/s** 최대 282K 문맥; `+5l-kor` +718 MiB 한국어 **52.5 tok/s** / Python 코드 **100.5 tok/s** / 샘플링 채팅 **89.4 tok/s**, greedy 출력 100% 비트 일치).
+  - **Gemma 4 D512 롱 컨텍스트 어텐션 2.3배 가속**: 추가 VRAM 0으로 Gemma 4 26B 단일 GPU 프리필이 **42K +20%(5,134 tok/s)**, **177K +54%(3,239 tok/s)**, **256K +63%(2,575 tok/s)** 빨라졌습니다(비트 동일).
 - **64GB PC에 맞춘 자체 MoE 엔진.** 내장 `qwen4exp` 엔진이 16GB GPU 한 장에서 드래프트를 켠 **Qwen4-35B-A3B**를 **155 tok/s**, **Qwen3.8-Flash-Next(QFN)** 를 **95 tok/s**로 돌립니다. RDNA 4 GPU를 한 장 더하면 QFN은 **126 tok/s**가 됩니다.
-- **일반 채팅에서도 투기적 디코딩이 동작합니다.** Gemma 4·Qwen4·NemoChonk의 MTP와 Muse-Glimmer·QFN의 DFlash-2 모두 `temperature`, `top_k`, `top_p`, `min_p`, `repeat_penalty` 설정에서 작동하며, 정확한 기각 샘플링으로 원본 모델의 출력 분포를 유지합니다.
+- **일반 채팅에서도 투기적 디코딩이 동작합니다.** Gemma 4·Qwen4·NemoChonk의 MTP와 Muse-Glimmer(GGUF·FITQ)·QFN의 DFlash-2 모두 `temperature`, `top_k`, `top_p`, `min_p`, `repeat_penalty` 설정에서 작동하며, 정확한 기각 샘플링으로 원본 모델의 출력 분포를 유지합니다.
 - **도구 호출, JSON 출력, 이미지 입력.** OpenAI API가 `tool_calls`와 문법 제약 `response_format`(`json_object` / `json_schema`)을 스트리밍 포함 지원하며 Open WebUI 같은 클라이언트와 함께 쓸 수 있습니다. `--mmproj`를 지정하면 **Gemma 4 26B·31B**, **Qwen4-35B-A3B**, **Qwen3.8-Flash-Next**, **Muse-Glimmer**, **NemoChonk**가 이미지도 읽습니다.
 - **최대 512K~1M 초장문 고속 처리.** 문맥 상한이 각 모델 GGUF 최대치(최대 1M)까지 열렸습니다. 단일 RX 9070 XT에서 **Qwen4-35B-A3B**가 **500K 입력에서도 4,325 tok/s PP · 138~142 tok/s TG**를 유지하며, **Gemma 4 26B** Elastic KV는 `--ctx 262144`에서도 4K 기준 **174 tok/s**를 유지합니다. RX 9070 XT + RX 9060 XT 혼합 듀얼 GPU도 지원합니다.
 - **약 66MB ZIP 하나면 끝.** 엔진, 웹 UI, API 서버, ROCm 10.4 런타임, Visual C++ 런타임이 모두 들어 있어 별도 툴킷을 설치할 필요가 없습니다.
 
 ## 빠른 시작
 
-1. [v0.2.2 릴리스](https://github.com/qweqweewqe7-create/mofumofu/releases/tag/v0.2.2)에서 **`mofu-0.2.2-win64-rdna4-standalone.zip`** (약 66MB)을 받아 압축을 풉니다. 최신 AMD 그래픽 드라이버만 있으면 바로 실행됩니다. *(코드 서명이 없어 첫 실행 시 Windows SmartScreen 경고가 한 번 뜰 수 있습니다.)*
+1. [v0.3.0 릴리스](https://github.com/qweqweewqe7-create/mofumofu/releases/tag/v0.3.0)에서 **`mofu-0.3.0-win64-rdna4-standalone.zip`** (약 66MB)을 받아 압축을 풉니다. 최신 AMD 그래픽 드라이버만 있으면 바로 실행됩니다. *(코드 서명이 없어 첫 실행 시 Windows SmartScreen 경고가 한 번 뜰 수 있습니다.)*
 2. GGUF 모델을 준비합니다(ZIP에는 모델이 들어 있지 않습니다). 16GB GPU 한 장이라면 [`gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf`](https://huggingface.co/unsloth/gemma-4-26B-A4B-it-qat-GGUF/blob/main/gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf)로 시작하는 것을 권합니다.
 3. 압축을 푼 폴더에서 PowerShell을 엽니다.
 
@@ -98,12 +103,24 @@ $model = 'D:\models\gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf'        # 내 모델 
 
 MTP와 DFlash-2는 샘플링을 켠 일반 채팅에서도 동작합니다. `temp 0.7, top-p 0.9`에서 RX 9070 XT 한 장: Gemma 4 26B 181 → **247**, Qwen4-35B-A3B 133 → **158**, Qwen3.8-Flash-Next 70 → **89**. 두 장: Gemma 4 31B 42.5 → **84**, Muse-Glimmer 47.5 → **66** tok/s. 짧은 채팅 입력에서 최대 256토큰씩 생성한 결과입니다. 같은 시드라도 드래프트를 켜면 문장이 달라질 수 있지만 원본 모델과 같은 확률 분포를 따릅니다.
 
+### v0.3.0 신규 모델 (RX 9070 XT 16GB 한 장, Q8_0 KV, Greedy)
+
+| 모델 | 입력 / 워크로드 | 드래프트 | PP | TG | VRAM |
+|---|---|---|---:|---:|---:|
+| **Qwen3.5-9B** (`UD-Q4_K_XL`) | 4K / 32K / 128K | — | **4,016** / 3,689 / 2,915 | **92.7** / 86.1 / 69.4 | 6.2~8.2 GiB |
+| **Qwen3.5-35B-A3B** (`UD-Q4_K_XL`) | 4K / 32K | — | **7,360** / 6,579 | **130.8** / 117.4 | 14.5 GiB |
+| **Inkling-2-Mini** (`UD-Q4_K_XL`) | 4K / 32K (단일) | — | **3,667** / 3,517 | **106.2** / 86.7 | 14.6 GiB |
+| **Muse-Glimmer-30B FITQ** (`t4`) | 4K / 32K / 110K | — | **1,450** / 1,297 / 1,009 | **34.8** / 33.1 / 29.3 | 13.1~13.8 GiB |
+| **Muse-Glimmer-30B FITQ** (`t4`) | 한국어 / Python 코드 (128 tok) | **FITQ `5l-kor`** (+718 MiB) | 1,156 / 1,068 | **52.5** / **100.5** | 13.9 GiB |
+| **Muse-Glimmer-30B FITQ** (`t4`) | 한국어 / Python 코드 (128 tok) | **FITQ `3l-kor`** (+310 MiB) | 1,169 / 1,056 | **48.0** / **81.7** | 13.5 GiB |
+
 ### 긴 문맥
 
 | 모델 | GPU | 입력 | PP | TG |
 |---|---|---:|---:|---:|
-| **Gemma 4 26B A4B** + MTP | 단일 | 42K | 4,357 | **246~255** |
-| | | 177K | 1,747 | **143~154** |
+| **Gemma 4 26B A4B** + MTP *(0.3.0 D512)* | 단일 | 42K | **5,134** *(+20%)* | **246~255** |
+| | | 177K | **3,239** *(+54%)* | **143~154** |
+| | | 256K | **2,575** *(+63%)* | — |
 | **Qwen4-35B-A3B** + MTP *(0.2.2)* | 단일 | 44K | 6,069 | **178~179** |
 | | | 184K | 5,443 | **155~156** |
 | | | 500K | 4,325 | **138~142** |
@@ -130,7 +147,9 @@ MTP와 DFlash-2는 샘플링을 켠 일반 채팅에서도 동작합니다. `tem
 | **Gemma 4 31B** | `gemma4` dense | 불가(20GB 이상 필요) | 가능 | **지원** | MTP / 조회(Lookup) | MTP / 조회(Lookup) |
 | **Qwen4-35B-A3B** | `qwen4exp` | [가능](PORTS.md#qfn-and-qwen4-35b-a3b) (램 64GB 권장, 32GB는 더 느림) | — | **지원** | 내장 MTP | 내장 MTP |
 | **Qwen3.8-Flash-Next (QFN)** | `qwen4exp` | [가능](PORTS.md#qfn-and-qwen4-35b-a3b) (램 64GB 여유 권장, 32GB부터 느림) | [`--secondary ID` 지정 시](docs/second-gpu-experts.md) | **지원** | DFlash-2 | DFlash-2 |
-| **Muse-Glimmer-1.5-30B** | `muse` dense | 가능 | 가능 | **지원** | DFlash-2 | DFlash-2 / 조회(Lookup) |
+| **Qwen3.5** (4B / 9B / 27B) · **Qwen3.5-MoE** (35B-A3B / 122B-A10B) | `qwen35`, `qwen35moe` | 가능 | 가능 | 미지원 | — | — |
+| **Inkling-2-Mini** | `inkling2_loop` (`NVFP4`) | 가능 | 가능 (100% VRAM) | 미지원 | — | — |
+| **Muse-Glimmer-1.5-30B** (GGUF · **FITQ `t4`**) | `muse` dense | 가능 (**FITQ + `5l-kor`/`3l-kor`**) | 가능 (GGUF TP2) | **지원** (GGUF) | DFlash-2 (GGUF·FITQ) | DFlash-2 / 조회(Lookup) |
 | **NemoChonk-Nano-95B** | `nemochonk` MoE | 가능 | 가능 | **지원** | MTP-1 | MTP-1 |
 | **DeepSeek-V4.1-Flash** | `deepseek41` MoE | 가능 (RAM + SSD) | 가능 | 미지원 | — | 조회(Lookup) |
 | **Generic Dense** | `llama`, `qwen2`, `qwen3`, `mistral` | 가능 (`Q4_0`~`Q8_0`) | 가능 | 미지원 | — | — |
@@ -185,11 +204,15 @@ JSON 출력에서는 `stop`을 비우고 도구를 끕니다. 메시지에 원�
 # Qwen3.8-Flash-Next의 전문가를 두 번째 RDNA 4 GPU에도 올리기 (번호는 `mofu doctor`로 확인)
 .\mofu.exe serve $model --draft D:\models\qwen3.8-flash-next-dflash2.gguf --secondary 0
 
+# 단일 16GB GPU에서 Muse-Glimmer-1.5-30B FITQ-Lightning(t4) + FITQ 5L DFlash-2 실행
+.\mofu.exe serve D:\models\Muse-Glimmer-1.5-30B-FITQ-Lightning\t4 `
+  --draft D:\models\Muse-Glimmer-1.5-30B-FITQ-Lightning\drafters\5l-kor\drafter.fitq
+
 # 드래프트 모델과 256K 문맥으로 서버 실행
 .\mofu.exe serve $model --draft D:\models\mtp-gemma-4-26B-A4B-it.gguf --ctx 262144
 ```
 
-이미 호환 ROCm 런타임(`amdhip64_7.dll`)이 `PATH`에 있고 [Visual C++ 재배포 패키지](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist)가 설치되어 있다면 더 가벼운 **`mofu-0.2.2-win64-rdna4-bin.zip`** (약 15MB)을 받아도 됩니다. 전체 CLI 옵션과 하드웨어 세부 설명은 [영문 README](README.md#reference)를 참고하세요.
+이미 호환 ROCm 런타임(`amdhip64_7.dll`)이 `PATH`에 있고 [Visual C++ 재배포 패키지](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist)가 설치되어 있다면 더 가벼운 **`mofu-0.3.0-win64-rdna4-bin.zip`** (약 15MB)을 받아도 됩니다. 전체 CLI 옵션과 하드웨어 세부 설명은 [영문 README](README.md#reference)를 참고하세요.
 
 ## 현재 한계
 

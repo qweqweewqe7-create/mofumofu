@@ -6,6 +6,7 @@
 #include <rdna4/vision.hpp>
 #include <atomic>
 #include <functional>
+#include <optional>
 
 namespace rdna4 {
 class SpeculativeSession;
@@ -24,6 +25,7 @@ struct GenerationRequest {
     std::size_t reply_header = 0;
     std::shared_ptr<const JsonGrammar> json_grammar;
     ReplyEnvelope json_reply;
+    std::vector<std::int32_t> json_closing_tokens; // Frame the reasoning, and end the reply after the JSON.
 };
 struct SpeculativeTelemetry {
     std::size_t draft_tokens = 0, accepted_draft_tokens = 0, verify_rounds = 0;
@@ -57,7 +59,8 @@ using TokenCallback = std::function<void(std::string_view utf8)>;
 // Cancellation is observed between session calls and callbacks, which may set the flag.
 // GenerationRequest::reply_header (at least 1, or 0: unknown) of a prompt made with format_chat(tokenizer, messages).
 std::size_t reply_header_tokens(const Tokenizer&, std::span<const ChatMessage> messages, std::string_view text,
-                                std::span<const std::int32_t> prompt, std::span<const json::Value> tools = {});
+                                std::span<const std::int32_t> prompt, std::span<const json::Value> tools = {},
+                                std::optional<double> effort = {});
 GenerationResult generate(Session&, const Tokenizer&, const GenerationRequest&,
                           TokenCallback callback = {}, const std::atomic<bool>* cancel = nullptr,
                           SpeculativeSession* spec = nullptr, VisionEncoder* vision = nullptr,

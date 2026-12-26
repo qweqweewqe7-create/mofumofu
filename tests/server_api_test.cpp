@@ -1117,6 +1117,12 @@ void loopback_tests(const Tokenizer& tokenizer) {
     const auto page = http_body(response, 200);
     REQUIRE(page == dashboard_ui_html() && page.find("<html") != page.npos && page.find("mofu") != page.npos);
     REQUIRE(http_body(raw("GET /index.html HTTP/1.1\r\nHost: localhost\r\n\r\n"), 200) == page);
+    // A service worker left by another web UI on this address gets a replacement that removes itself.
+    response = raw("GET /sw.js HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    REQUIRE(response.find("Content-Type: text/javascript; charset=utf-8\r\n") != response.npos);
+    REQUIRE(response.find("Cache-Control: no-cache\r\n") != response.npos);
+    const auto worker = http_body(response, 200);
+    REQUIRE(worker.find("skipWaiting()") != worker.npos && worker.find("registration.unregister()") != worker.npos);
     response = raw("GET /api/status HTTP/1.1\r\nHost: localhost\r\n\r\n");
     REQUIRE(response.find("WWW-Authenticate: Bearer\r\n") != response.npos && !http_body(response, 401).empty());
     REQUIRE(!http_body(http("GET", "/api/status", {}, "wrong"), 401).empty());

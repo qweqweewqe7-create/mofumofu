@@ -73,6 +73,11 @@ void syntax() {
     };
     std::string text;
     enumerate(enumerate, text, 5);
+    // Pretty-printed whitespace up to the consecutive limit is allowed; runaway whitespace outside strings is rejected.
+    CHECK(accepts(object, "{\n  \"a\": 0\n}"));
+    CHECK(accepts(object, std::string(32, ' ') + "{}"));
+    CHECK(!accepts(object, std::string(33, ' ') + "{}"));
+    CHECK(accepts(grammar(R"({"type":"string"})"), "\"" + std::string(80, ' ') + "\""));
 }
 
 void schema() {

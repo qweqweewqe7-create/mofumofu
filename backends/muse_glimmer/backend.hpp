@@ -18,5 +18,6 @@ struct MuseGlimmerOptions {
 };
 
 std::unique_ptr<ModelBackend> muse_glimmer_backend(MuseGlimmerOptions options);
+std::unique_ptr<ModelBackend> muse_fitq_backend(MuseGlimmerOptions options);
 
 } // namespace rdna4

@@ -262,7 +262,9 @@ void launch_flash_prefill_q8_fast(
     int32_t kv_max_pos,
     float freq_base,
     bool single_v_k_eq_v,
-    const int32_t * reach_dev = nullptr); // [M] last position each row sees (head_dim 256); default: its own
+    const int32_t * reach_dev = nullptr, // [M] last position each row sees (head_dim 256); default: its own
+    void * panel_scratch = nullptr,      // D=512 K=V without a window: idle memory for a packed key panel (28 MB, best
+    size_t panel_bytes = 0);             // 56 MB). Twice as fast, same bits; MOFU_G4_D512_FAST=0 ignores it.
 
 // Wire-compressed TP2 Spin AllReduce:
 //   - n_elems <= 65536 (decode / MTP verify): BF16 wire (2 B/val, 50% less PCIe)

@@ -12,6 +12,7 @@ namespace rdna4 {
 class JsonTokenIndex;
 class Tokenizer {
 public:
+    // First GGUF shard, or a FITQ checkpoint (file or folder) with tokenizer.json and its companions beside it.
     static Tokenizer load(const std::filesystem::path& first_shard);
     // add_bos gates the GGUF automatic BOS setting. Automatic EOS follows GGUF.
     std::vector<std::int32_t> encode(std::string_view text, bool add_bos = true,
@@ -33,6 +34,8 @@ public:
 private:
     struct Data;
     explicit Tokenizer(std::shared_ptr<const Data> data);
+    static Tokenizer load_fitq(const std::filesystem::path&);
+    static Tokenizer finish(std::shared_ptr<Data>); // Lookup tables, special tokens and end tokens.
     std::vector<std::int32_t> encode_impl(std::string_view, bool add_bos, bool parse_special, bool add_eos) const;
     std::shared_ptr<const Data> data_;
 };
@@ -47,6 +50,7 @@ private:
 };
 
 std::string format_chat(const Tokenizer&, std::span<const ChatMessage> messages, bool add_assistant = true,
-                        std::span<const json::Value> tools = {}, std::size_t* assistant_begin = nullptr);
+                        std::span<const json::Value> tools = {}, std::size_t* assistant_begin = nullptr,
+                        std::optional<double> effort = {}, std::optional<bool> thinking = {});
 ReplyStyle reply_style(const Tokenizer&);
 } // namespace rdna4

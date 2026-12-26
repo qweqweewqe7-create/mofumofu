@@ -1,11 +1,14 @@
 #include <rdna4/engine.hpp>
 #include "gguf_reader.hpp"
+#include "../backends/muse_glimmer/fitq_model.hpp"
 #include <algorithm>
 #include <bit>
+#include <cmath>
 #include <fstream>
 #include <map>
 #include <set>
 #include <stdexcept>
+#include <utility>
 
 namespace rdna4 {
 namespace {
@@ -15,11 +18,52 @@ struct Header {
     std::string arch;
     std::map<std::string,U> values;
     std::map<std::string,double> numbers; // every scalar numeric value (incl. float, bool, 64-bit)
+    std::map<std::string,std::vector<double>> arrays; // short numeric arrays (<= 4096 entries)
     U value(const std::string& k, U d=0) const {
         auto it=values.find(k);
         return it==values.end()?d:it->second;
     }
 };
+// Per-layer and architecture hyperparameters. Other arrays (token types, scores, merges) are large and stay in the file.
+bool kept_array(std::string_view key) {
+    for(std::string_view name:{".attention.head_count",".attention.head_count_kv",".attention.sliding_window_pattern",
+                               ".attention.recurrent_layers",".rope.dimension_sections",".expert_feed_forward_length",
+                               ".swiglu_clamp_exp",".swiglu_clamp_shexp"})
+        if(key.ends_with(name)) return true;
+    return false;
+}
+// One number of GGUF type t. A double holds every value of the types up to 32 bits; larger integers must fit exactly.
+double number(Reader& r,U t) {
+    const auto whole=[](auto v) {
+        constexpr auto limit=std::int64_t{1}<<53;
+        check(std::cmp_less_equal(v,limit) && std::cmp_greater_equal(v,-limit),"GGUF integer too large");
+        return double(v);
+    };
+    switch(t) {
+    case 0: return r.get<std::uint8_t>();
+    case 1: return r.get<std::int8_t>();
+    case 2: return r.get<std::uint16_t>();
+    case 3: return r.get<std::int16_t>();
+    case 4: return r.get<std::uint32_t>();
+    case 5: return r.get<std::int32_t>();
+    case 6: return r.get<float>();
+    case 7: { const auto b=r.get<std::uint8_t>(); check(b<=1,"invalid GGUF boolean"); return b; }
+    case 10: return whole(r.get<std::uint64_t>());
+    case 11: return whole(r.get<std::int64_t>());
+    case 12: return r.get<double>();
+    default: throw std::runtime_error("GGUF array does not hold numbers");
+    }
+}
+std::vector<double> numeric_array(Reader& r,const std::string& key) {
+    const auto type=r.get<U>();
+    const auto n=r.get<Bytes>();
+    check(type<8 || (type>=10 && type<=12),"expected numbers in GGUF array "+key);
+    check(n<=max_metadata_array,"GGUF array "+key+" has more than "+std::to_string(max_metadata_array)+" entries");
+    std::vector<double> out;
+    out.reserve(static_cast<std::size_t>(n));
+    for(Bytes i=0;i<n;++i) out.push_back(number(r,type));
+    return out;
+}
 Header metadata(Reader& r) {
     Header h;
     auto count=r.get<Bytes>();
@@ -35,10 +79,9 @@ Header metadata(Reader& r) {
             check(h.values.emplace(key,v).second,"duplicate numeric key");
             h.numbers.emplace(key,t==5?double(std::int32_t(v)):double(v));
         } else if(t==1 || t==3 || t==6 || t==7 || (t>=10 && t<=12)) {
-            double v=t==1?r.get<std::int8_t>():t==3?r.get<std::int16_t>():t==6?r.get<float>():
-                     t==7?r.get<std::uint8_t>():t==10?double(r.get<std::uint64_t>()):
-                     t==11?double(r.get<std::int64_t>()):r.get<double>();
-            check(h.numbers.emplace(key,v).second,"duplicate numeric key");
+            check(h.numbers.emplace(key,number(r,t)).second,"duplicate numeric key");
+        } else if(t==9 && kept_array(key)) {
+            check(!h.numbers.contains(key) && h.arrays.emplace(key,numeric_array(r,key)).second,"duplicate numeric key");
         } else r.discard(t);
     }
     return h;
@@ -51,7 +94,7 @@ Bytes payload(const Tensor& t) {
         {13,{256,176}},{14,{256,210}},{15,{256,292}},{16,{256,66}},
         {17,{256,74}},{18,{256,98}},{19,{256,50}},{20,{32,18}},{21,{256,110}},
         {22,{256,82}},{23,{256,136}},{24,{1,1}},{25,{1,2}},{26,{1,4}},
-        {27,{1,8}},{28,{1,8}},{29,{256,56}},{30,{1,2}},{39,{32,17}},{42,{64,18}}
+        {27,{1,8}},{28,{1,8}},{29,{256,56}},{30,{1,2}},{39,{32,17}},{40,{64,36}},{42,{64,18}}
     };
     auto it=formats.find(t.type);
     check(it!=formats.end(),"unknown type "+std::to_string(t.type)+" on "+t.name);
@@ -76,6 +119,7 @@ Path shard(const Path& p,U i,U count) {
 } // namespace
 
 WeightIndex inspect(const Path& first) {
+    if(fitq::is_fitq(first)) return mg::fitq_index(first);
     WeightIndex out;
     std::set<std::string> names;
     U count=1,expected=0;
@@ -96,6 +140,7 @@ WeightIndex inspect(const Path& first) {
                        h.value(k+"expert_count"),h.value(k+"expert_used_count"),
                        h.value(k+"nextn_predict_layers")};
             out.metadata=std::move(h.numbers);
+            out.arrays=std::move(h.arrays);
         }
         check(h.value("split.count",1)==count && h.value("split.no",count==1?0:UINT32_MAX)==i
               && h.value("split.tensors.count",expected)==expected,"inconsistent shard metadata");

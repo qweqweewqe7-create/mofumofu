@@ -44,6 +44,9 @@ std::string_view identify(const ModelSpec& m) {
         return "qwen4-35b-a3b";
     if(matches("muse-glimmer",52,6656,0,0)) return "muse-glimmer-30b";
     if(matches("nemochonk",40,3072,512,10)) return "nemochonk-nano-95b";
+    if(matches("inkling2_loop",24,2304,128,8) && !m.nextn) return "inkling-2-mini";
+    if(m.architecture=="qwen35" && !m.experts) return "qwen35";
+    if(m.architecture=="qwen35moe" && m.experts && m.active) return "qwen35moe";
     // Standard HuggingFace dense decoders (any size): backends/generic.
     if(m.experts==0 && runtime::dense_arch(m.architecture)) return "generic-dense";
     return "unknown";
@@ -58,9 +61,19 @@ std::string unsupported_model(const ModelSpec& m) {
         "NemoChonk-Nano-95B, DeepSeek-V4.1-Flash, and dense models with architecture llama, qwen2, qwen3 or mistral.";
 }
 
+std::string qwen35_unavailable(const ModelSpec& m) {
+    return "this build cannot run "+m.architecture+" models yet: it can inspect and plan them (--plan-only), but the GPU part "
+           "of the backend (MOFU_QWEN35_HIP) is not in it";
+}
+
 unsigned max_context(const WeightIndex& w) {
     const auto family=identify(w.model);
-    if(!qwen4exp_family(family) && family!="muse-glimmer-30b" && family!="nemochonk-nano-95b") return base_context;
+    if(qwen35_family(family)) { // Also below 256K, where the file says so.
+        const auto it=w.metadata.find(w.model.architecture+".context_length");
+        return it==w.metadata.end() || !(it->second>=1)?base_context:unsigned(std::min(it->second,double(longest_context)));
+    }
+    if(!qwen4exp_family(family) && family!="muse-glimmer-30b" && family!="nemochonk-nano-95b" &&
+       family!="inkling-2-mini") return base_context;
     const auto it=w.metadata.find(w.model.architecture+".context_length");
     if(it==w.metadata.end() || !(it->second>base_context)) return base_context;
     return it->second<longest_context?unsigned(it->second):longest_context;

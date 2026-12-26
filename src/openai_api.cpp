@@ -300,6 +300,17 @@ Object call_json(const ToolCall& call) {
             {"function", Object{{"name", call.name}, {"arguments", call.arguments}}}};
 }
 
+// reasoning_effort by name, or as a number like the chat template takes it.
+std::optional<double> requested_effort(const Object& request) {
+    const auto* value = option(request, "reasoning_effort");
+    if (!value) return {};
+    if (const auto* level = value->get_if<std::string>()) return thinking_effort(*level);
+    double effort = 0;
+    read_number(request, "reasoning_effort", effort);
+    if (effort < 0 || effort > 0.99) throw std::invalid_argument("reasoning_effort must be in [0.0, 0.99]");
+    return effort;
+}
+
 std::string_view finish_reason(const GenerationResult& result, bool called) {
     return called && result.finish_reason == "stop" ? "tool_calls" : result.finish_reason;
 }
@@ -548,6 +559,22 @@ std::string status_json(const ServerStatusSnapshot& s) {
         {"history", std::move(history)}});
 }
 
+// Another local server that ran on this address may have left a service worker in the browser. That
+// worker keeps showing its own cached page instead of ours. Browsers check the worker's script for
+// updates on each visit and install this replacement. It unregisters right at installation, because a
+// cached page that keeps polling can hold off activation for as long as it is open; from then on a
+// refresh shows our page. If activation does happen, the open pages reload by themselves. Site data
+// such as saved chats stays.
+constexpr std::string_view retire_service_worker_js = R"js(self.addEventListener("install", () => {
+  self.skipWaiting();
+  self.registration.unregister(); // Not awaited: it completes only after the installation.
+});
+self.addEventListener("activate", (event) => event.waitUntil((async () => {
+  const pages = await self.clients.matchAll({ type: "window" });
+  await Promise.allSettled(pages.map((page) => page.navigate(page.url)));
+})()));
+)js";
+
 HttpResponse api_error(unsigned status, std::string_view message) {
     return response(status, {{"error", Object{{"message", message}, {"type", "invalid_request_error"}}}});
 }
@@ -580,6 +607,8 @@ std::variant<HttpResponse, CompletionRequest> OpenAiApi::prepare(const HttpReque
     if (request.method == "GET" && (request.path == "/" || request.path == "/index.html"))
         return HttpResponse{200, dashboard_ui_html(), std::string(html_content_type)};
     if (request.method == "GET" && request.path == "/favicon.ico") return HttpResponse{204, {}};
+    if (request.method == "GET" && request.path == "/sw.js")
+        return HttpResponse{200, std::string(retire_service_worker_js), std::string(js_content_type)};
     if (!authorized(request)) return api_error(401, "invalid bearer token");
     if (request.method == "GET" && request.path == "/api/status") {
         auto snapshot = status_ ? status_() : ServerStatusSnapshot{};
@@ -650,11 +679,14 @@ std::variant<HttpResponse, CompletionRequest> OpenAiApi::prepare(const HttpReque
 
         std::string text;
         std::vector<ChatMessage> chat;
+        std::optional<double> effort;
         if (completion.chat) {
             const auto& messages = require<Array>(field(object, "messages"), "messages must be an array");
             if (messages.empty()) throw std::invalid_argument("messages must not be empty");
             chat.reserve(messages.size());
             completion.style = reply_style(tokenizer_);
+            const bool inkling = completion.style == ReplyStyle::Inkling2;
+            if (inkling) effort = requested_effort(object);
             if (const auto* choice = option(object, "tool_choice")) {
                 if (generation.json_grammar) {
                     const auto* mode = choice->get_if<std::string>();
@@ -685,6 +717,8 @@ std::variant<HttpResponse, CompletionRequest> OpenAiApi::prepare(const HttpReque
                 turn.role = std::move(role);
                 turn.content = message_content(field(message, "content"), image);
                 answered.emplace_back();
+                if (const auto* reasoning = turn.role == "assistant" ? option(message, "reasoning_content") : nullptr)
+                    turn.reasoning = require<std::string>(reasoning, "reasoning_content must be a string");
                 if (turn.role == "tool") {
                     if (const auto* name = option(message, "name")) turn.name = require<std::string>(name, "tool names must be strings");
                     if (const auto* id = option(message, "tool_call_id"))
@@ -694,9 +728,18 @@ std::variant<HttpResponse, CompletionRequest> OpenAiApi::prepare(const HttpReque
                 }
             }
             match_answers(chat, answered);
+            // As in llama.cpp and vLLM. Templates without the switch ignore it.
+            std::optional<bool> thinking;
+            if (const auto* extra = option(object, "chat_template_kwargs"))
+                if (const auto* on = option(require<Object>(extra, "chat_template_kwargs must be an object"), "enable_thinking"))
+                    thinking = require<bool>(on, "enable_thinking must be a boolean");
+            if (!completion.opening.empty()) thinking = false; // A demanded call cannot start inside a thought.
             std::size_t assistant_begin = std::string::npos;
-            text = format_chat(tokenizer_, chat, true, completion.tools, generation.json_grammar ? &assistant_begin : nullptr)
-                 + completion.opening;
+            text = format_chat(tokenizer_, chat, true, completion.tools, &assistant_begin, effort, thinking);
+            const auto envelope = json_reply_envelope(completion.style, assistant_begin == std::string::npos
+                ? std::string_view{} : std::string_view(text).substr(assistant_begin));
+            if (envelope.reasoning == ReasoningStart::Open) completion.thought = envelope.opener;
+            text += completion.opening;
             const auto ids = [&](const std::vector<std::string_view>& markers, std::vector<std::int32_t>& out) {
                 for (const auto marker : markers)
                     if (const auto id = tokenizer_.encode(marker, false); id.size() == 1) out.push_back(id.front());
@@ -704,11 +747,10 @@ std::variant<HttpResponse, CompletionRequest> OpenAiApi::prepare(const HttpReque
             ids(ReplyParser::visible(completion.style, !completion.tools.empty()), generation.visible_tokens);
             ids(ReplyParser::stop(completion.style, !completion.tools.empty()), generation.stop_tokens);
             if (generation.json_grammar) {
-                const auto header = assistant_begin == std::string::npos ? std::string_view{}
-                    : std::string_view(text).substr(assistant_begin);
-                generation.json_reply = json_reply_envelope(completion.style, header);
+                generation.json_reply = envelope;
                 if (generation.json_reply.reasoning != ReasoningStart::Final)
                     ids({generation.json_reply.opener, generation.json_reply.closer}, generation.visible_tokens);
+                if (!generation.json_reply.end.empty()) ids({generation.json_reply.end}, generation.json_closing_tokens);
             }
         } else {
             const auto* prompt = field(object, "prompt");
@@ -720,7 +762,7 @@ std::variant<HttpResponse, CompletionRequest> OpenAiApi::prepare(const HttpReque
             text = require<std::string>(prompt, "prompt must be a string");
         }
         generation.prompt_tokens = tokenizer_.encode_prompt(text);
-        if (completion.chat) generation.reply_header = reply_header_tokens(tokenizer_, chat, text, generation.prompt_tokens, completion.tools);
+        if (completion.chat) generation.reply_header = reply_header_tokens(tokenizer_, chat, text, generation.prompt_tokens, completion.tools, effort);
         if (vision_) place_images(generation, image_token_);
         const auto prompt = generation.prompt_tokens.size();
         if (tokenize) return response(200, {{"prompt_tokens", integer(prompt)}});
@@ -807,6 +849,7 @@ HttpResponse OpenAiApi::complete(Session& session, SpeculativeSession* spec, con
         ReplyParser reply(request.style, request.tools,
                           {[&](std::string_view piece) { text += piece; }, [&](std::string_view piece) { reasoning += piece; },
                            [&](const ToolCall& call) { calls.push_back(call_json(call)); }});
+        reply.push(request.thought);
         reply.push(request.opening);
         reply.push(result.text);
         reply.finish();
@@ -860,7 +903,10 @@ void OpenAiApi::stream(Session& session, SpeculativeSession* spec, const Complet
                            delta({{"tool_calls", Array{std::move(item)}}});
                        }});
     const bool structured = bool(request.generation.json_grammar);
-    if (request.chat && !structured) reply.push(request.opening);
+    if (request.chat && !structured) {
+        reply.push(request.thought);
+        reply.push(request.opening);
+    }
     TokenCallback content;
     if (structured) content = [&](std::string_view piece) { delta({{"content", piece}}); };
     else content = [&](std::string_view piece) {

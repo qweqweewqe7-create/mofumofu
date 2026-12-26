@@ -32,6 +32,7 @@ endforeach()
 add_library(rdna_inference STATIC src/inference.cpp src/backend_gemma.cpp src/backend_deepseek.cpp)
 target_sources(rdna_inference PRIVATE src/backend_gemma_spec.cpp)
 target_link_libraries(rdna_inference PUBLIC rdna4 gemma_backend deepseek_backend)
+include(cmake/Fitq.cmake)
 include(cmake/MuseGlimmer.cmake)
 include(cmake/NemoChonk.cmake)
 target_link_libraries(rdna_inference PRIVATE muse_glimmer_backend nemochonk_backend)
@@ -42,6 +43,13 @@ include(cmake/Qwen4Exp.cmake)
 target_link_libraries(rdna_inference PRIVATE qwen4exp_backend)
 # Gemma 4 26B A4B MoE (backends/gemma4moe): adds its adapter source and library to rdna_inference.
 include(cmake/Gemma4Moe.cmake)
+# Inkling-2-Mini (backends/inkling2). Its host parts are in rdna4.
+include(cmake/Inkling2.cmake)
+target_link_libraries(rdna_inference PRIVATE inkling2_backend)
+# Qwen3.5 dense and MoE hybrids (backends/qwen35).
+include(cmake/Qwen35.cmake)
+target_link_libraries(rdna_inference PRIVATE qwen35_backend)
+target_compile_definitions(rdna_inference PRIVATE MOFU_QWEN35_HIP)
 # Image encoders (mmproj GGUF) for the models with image input.
 set_source_files_properties(backends/vision/kernels.hip PROPERTIES LANGUAGE CXX
   COMPILE_OPTIONS "-x;hip;${flags};-O3;-ffast-math;-fno-gpu-rdc")
@@ -53,6 +61,7 @@ target_link_options(vision_backend INTERFACE ${flags})
 add_executable(mofu src/run.cpp)
 target_link_libraries(mofu PRIVATE rdna_inference vision_backend)
 target_link_options(mofu PRIVATE ${flags})
+target_compile_definitions(mofu PRIVATE MOFU_QWEN35_HIP)
 # CPU expert ISA tables: Q8_K bytes, superblock integer sums and rel L2 across scalar / AVX2 / AVX-VNNI /
 # AVX-512 (each table only where this CPU runs it). CPU only; no GPU or model needed.
 add_executable(cpu_experts_isa_test tests/cpu_experts_isa_test.cpp)

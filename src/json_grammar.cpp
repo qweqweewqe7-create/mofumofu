@@ -28,7 +28,7 @@ namespace {
 using Id = std::uint32_t;
 using Ids = std::vector<Id>;
 constexpr Id any = 0, never = 1;
-constexpr unsigned depth_limit = 64, count_limit = 4096, number_limit = 1024, key_limit = 16384;
+constexpr unsigned depth_limit = 64, count_limit = 4096, number_limit = 1024, key_limit = 16384, space_limit = 32;
 constexpr std::size_t output_limit = 1u << 20;
 enum Type : unsigned { Null = 1, False = 2, True = 4, Integer = 8, Fraction = 16, String = 32,
                        Array = 64, Object = 128, Boolean = False | True, Number = Integer | Fraction, All = 255 };
@@ -753,7 +753,7 @@ struct Scalar {
 } // namespace
 
 struct JsonDecodeState::Cursor {
-    struct Markers { std::string opener, closer; };
+    struct Markers { std::string opener, closer, answer, reopen, end; };
     std::shared_ptr<const JsonGrammar> grammar;
     std::shared_ptr<Frame> frame;
     std::shared_ptr<const Markers> markers;
@@ -765,6 +765,7 @@ struct JsonDecodeState::Cursor {
     std::string word;
     std::string_view literal;
     std::size_t bytes = 0, matched = 0;
+    unsigned spaces = 0;
     bool done = false, track = false;
 
     Cursor(std::shared_ptr<const JsonGrammar> g, ReplyEnvelope envelope)
@@ -773,7 +774,9 @@ struct JsonDecodeState::Cursor {
             (mode == ReasoningStart::Optional && envelope.opener.empty()))
             throw std::invalid_argument("structured reasoning requires its framing markers");
         if (mode != ReasoningStart::Final)
-            markers = std::make_shared<const Markers>(Markers{std::string(envelope.opener), std::string(envelope.closer)});
+            markers = std::make_shared<const Markers>(Markers{
+                std::string(envelope.opener), std::string(envelope.closer), std::string(envelope.answer),
+                std::string(envelope.reopen), std::string(envelope.end)});
         Choices choices;
         append(choices, grammar->root, depth_limit, 0);
         frame->choices = std::make_shared<const Choices>(std::move(choices));
@@ -958,7 +961,8 @@ struct JsonDecodeState::Cursor {
             if (!retain(frame, [&](const Choice& choice) { return numeric_match(*choice.shape, value); })) return false;
             close_value();
         }
-        if (space(c)) return true;
+        if (space(c)) return ++spaces <= space_limit;
+        spaces = 0;
         if (done) return false;
         const auto closing = frame->type == Object ? '}' : ']';
         switch (frame->phase) {
@@ -988,16 +992,47 @@ struct JsonDecodeState::Cursor {
     bool final_byte(char c, ReplyChunks* chunks) {
         // An object waiting for its value uses the same phase as the root.
         if (bytes >= output_limit) return false;
+        // Blanks between a thought and the value belong to neither.
+        const bool blank = space(c) && !frame->parent && !frame->type && lex == Lex::None && !done;
         if (lex == Lex::None && !done && frame->type == Object && frame->phase == Phase::Value && !space(c)) {
+            spaces = 0;
             if (!child(c)) return false;
         } else if (!parse(static_cast<unsigned char>(c))) return false;
         ++bytes;
-        if (chunks) chunks->content += c;
+        if (chunks && !blank) chunks->content += c;
+        return true;
+    }
+    // The same for replies whose segments carry headers: anything but a known header is refused.
+    bool push_segment(ReplyChunks* chunks) {
+        const auto& m = *markers;
+        const auto enter = [&](ReasoningStart next) {
+            framing.clear();
+            mode = next;
+            return true;
+        };
+        if (mode == ReasoningStart::Optional) {
+            if (framing == m.opener) return enter(ReasoningStart::Open);
+            if (framing == m.answer) return enter(ReasoningStart::Final);
+            return m.opener.starts_with(framing) || m.answer.starts_with(framing);
+        }
+        if (framing == m.closer) return enter(ReasoningStart::Final);
+        if (framing == m.reopen) {
+            if (chunks) chunks->reasoning += "\n\n";
+            return enter(ReasoningStart::Open);
+        }
+        const auto viable = [&](std::string_view tail) { return m.closer.starts_with(tail) || m.reopen.starts_with(tail); };
+        if (viable(framing)) return true;
+        if (framing.starts_with(m.end)) return false;
+        std::size_t emitted = 0;
+        while (!viable(std::string_view(framing).substr(emitted))) ++emitted;
+        if (chunks) chunks->reasoning.append(framing, 0, emitted);
+        framing.erase(0, emitted);
         return true;
     }
     bool push(char c, ReplyChunks* chunks) {
         if (mode == ReasoningStart::Final) return final_byte(c, chunks);
         framing += c;
+        if (!markers->answer.empty()) return push_segment(chunks);
         if (mode == ReasoningStart::Optional) {
             const auto pos = framing.find_first_not_of(" \t\r\n");
             const auto marker = pos == framing.npos ? std::string_view{} : std::string_view(framing).substr(pos);
@@ -1047,7 +1082,9 @@ bool JsonDecodeState::can_finish() const { return cursor_->can_finish(); }
 bool JsonDecodeState::sealed() const { return cursor_->done; }
 bool JsonDecodeState::in_final() const { return cursor_->mode == ReasoningStart::Final; }
 std::string JsonDecodeState::finish_reasoning() const {
-    return cursor_->mode == ReasoningStart::Open ? cursor_->framing : std::string{};
+    const auto& c = *cursor_;
+    if (c.mode != ReasoningStart::Open || (!c.markers->end.empty() && c.framing.starts_with(c.markers->end))) return {};
+    return c.framing;
 }
 
 struct JsonTokenIndex::Data {
@@ -1118,7 +1155,8 @@ JsonTokenIndex::JsonTokenIndex(const Tokenizer& tokenizer) {
 JsonTokenIndex::~JsonTokenIndex() = default;
 std::string_view JsonTokenIndex::piece(std::int32_t id) const { return data_->piece(id); }
 std::vector<JsonTokenIndex::Kind> JsonTokenIndex::classify(std::span<const std::int32_t> visible,
-                                                          std::span<const std::int32_t> stop) const {
+                                                          std::span<const std::int32_t> stop,
+                                                          std::span<const std::int32_t> closing) const {
     auto kinds = data_->kinds;
     const auto valid = [&](auto id) { return id >= 0 && static_cast<std::size_t>(id) < kinds.size(); };
     for (auto id : visible) {
@@ -1126,6 +1164,7 @@ std::vector<JsonTokenIndex::Kind> JsonTokenIndex::classify(std::span<const std::
         if (kinds[id] == Kind::End) kinds[id] = Kind::FramingEnd;
         else if (kinds[id] == Kind::Hidden) kinds[id] = Kind::Framing;
     }
+    for (auto id : closing) if (valid(id) && !piece(id).empty()) kinds[id] = Kind::FramingEnd;
     for (auto id : stop) if (valid(id)) kinds[id] = Kind::End;
     return kinds;
 }

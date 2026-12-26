@@ -9,6 +9,9 @@ namespace {
 using json::Value;
 constexpr std::string_view blanks = " \t\r\n";
 constexpr std::string_view muse_end = "<|eom|>", muse_body = "<|message|>";
+// Inkling replies are segments: HEADER [function] KIND body END. The model writes every header itself.
+constexpr std::string_view ink_header = "<|message_model|>", ink_think = "<|content_thinking|>", ink_text = "<|content_text|>",
+                           ink_call = "<|content_invoke_tool_json|>", ink_end = "<|end_message|>";
 constexpr std::string_view dsml = "｜DSML｜ ", atem = "atem:";
 
 struct Markers {
@@ -67,6 +70,7 @@ Value typed(std::string_view raw, const Value* schema) {
     const auto word = trim(raw);
     if (allows(schema, "null") && word == "null") return nullptr;
     if (allows(schema, "string")) return raw;
+    if (allows(schema, "null") && word == "None") return nullptr; // Qwen3.5 reads its earlier calls in Python's spelling.
     if (allows(schema, "boolean") && (word == "True" || word == "False")) return word == "True";
     if (auto value = parsed(word)) return std::move(*value);
     return raw;
@@ -194,6 +198,10 @@ std::string call_opening(ReplyStyle style, std::string_view name) {
     case ReplyStyle::Muse:
         return " to=" + (function.empty() ? std::string{} :
                          function + "<|message|><atem:function_calls>\n<atem:invoke name=\"" + function + "\">\n");
+    // Without a name, the header of a call has none and the JSON names the function.
+    case ReplyStyle::Inkling2:
+        return std::string(ink_header) + function + std::string(ink_call) + "{\"name\":" +
+               (function.empty() ? "\"" : json::serialize(function) + ",\"args\":");
     case ReplyStyle::Plain: break;
     }
     return {};
@@ -201,6 +209,9 @@ std::string call_opening(ReplyStyle style, std::string_view name) {
 
 ReplyEnvelope json_reply_envelope(ReplyStyle style, std::string_view assistant_header) {
     if (style == ReplyStyle::Muse) return {};
+    if (style == ReplyStyle::Inkling2)
+        return {ReasoningStart::Optional, "<|message_model|><|content_thinking|>", "<|end_message|><|message_model|><|content_text|>",
+                "<|message_model|><|content_text|>", "<|end_message|><|message_model|><|content_thinking|>", ink_end};
     const auto m = markers(style);
     const auto open = m.think.empty() ? std::string_view("<think>") : m.think;
     const auto close = m.unthink.empty() ? std::string_view("</think>") : m.unthink;
@@ -213,6 +224,7 @@ ReplyEnvelope json_reply_envelope(ReplyStyle style, std::string_view assistant_h
 std::vector<std::string_view> ReplyParser::visible(ReplyStyle style, bool tools) {
     if (style == ReplyStyle::Muse) return tools ? std::vector<std::string_view>{"<|start|>", muse_body, muse_end}
                                                 : std::vector<std::string_view>{};
+    if (style == ReplyStyle::Inkling2) return {ink_header, ink_think, ink_text, ink_call, ink_end};
     const auto m = markers(style);
     std::vector<std::string_view> out;
     if (style == ReplyStyle::Gemma) out = {"<|channel>", "<channel|>"};
@@ -241,6 +253,7 @@ ReplyParser::ReplyParser(ReplyStyle style, std::span<const Value> tools, Sink si
         if (tools.empty()) style_ = ReplyStyle::Plain; // The prompt opens the message to the user.
         else state_ = State::Header;
     }
+    if (style == ReplyStyle::Inkling2) state_ = State::Header;
 }
 
 void ReplyParser::push(std::string_view text) {
@@ -249,11 +262,11 @@ void ReplyParser::push(std::string_view text) {
         return;
     }
     pending_ += text;
-    while (step(false)) {}
+    while (style_ == ReplyStyle::Inkling2 ? segment_step(false) : step(false)) {}
 }
 
 void ReplyParser::finish() {
-    while (step(true)) {}
+    while (style_ == ReplyStyle::Inkling2 ? segment_step(true) : step(true)) {}
     if (state_ == State::Text && !called_) flush_space();
 }
 
@@ -275,6 +288,7 @@ void ReplyParser::text(std::string_view piece) {
         return;
     }
     flush_space();
+    (state_ == State::Reasoning ? thought_ : said_) = true;
     (state_ == State::Reasoning ? sink_.reasoning : sink_.text)(piece.substr(0, last + 1));
     space_ = piece.substr(last + 1);
 }
@@ -359,6 +373,73 @@ bool ReplyParser::step(bool last) {
     return true;
 }
 
+bool ReplyParser::segment_step(bool last) {
+    if (pending_.empty()) return false;
+    // Segments of a kind are paragraphs: a blank line stands between them, no blanks before the first or after the last.
+    const auto enter = [&](State state) {
+        state_ = state;
+        trim_ = true;
+        space_.clear();
+        if (state == State::Reasoning ? thought_ : state == State::Text && said_) space_ = "\n\n";
+    };
+    if (state_ == State::Header) {
+        if (!pending_.starts_with(ink_header)) {
+            if (!last && ink_header.starts_with(pending_)) return false;
+            enter(State::Text); // A reply without framing.
+            trim_ = said_;
+            return true;
+        }
+        std::size_t at = pending_.npos;
+        std::string_view kind;
+        for (const auto marker : {ink_think, ink_text, ink_call, ink_end})
+            if (const auto here = pending_.find(marker, ink_header.size()); here < at) at = here, kind = marker;
+        if (at == pending_.npos && !last) return false;
+        recipient_ = pending_.substr(ink_header.size(), at == pending_.npos ? at : at - ink_header.size());
+        pending_.erase(0, at == pending_.npos ? at : at + kind.size());
+        if (kind == ink_think || kind == ink_text) {
+            enter(kind == ink_think ? State::Reasoning : State::Text);
+            return true;
+        }
+        if (kind == ink_call && !tools_.empty()) {
+            enter(State::Call);
+            return true;
+        }
+        // An empty or cut-off segment, or a call nobody asked for: its words are text.
+        enter(State::Text);
+        if (kind == ink_call) recipient_ += ink_call;
+        if (!recipient_.empty()) text(recipient_);
+        if (kind == ink_end) state_ = State::Header;
+        return true;
+    }
+    if (state_ == State::Call) {
+        const auto at = pending_.find(ink_end);
+        if (at == pending_.npos && !last) return false;
+        const auto body = pending_.substr(0, at);
+        pending_.erase(0, at == pending_.npos ? at : at + ink_end.size());
+        if (calls(body)) called_ = true;
+        else {
+            enter(State::Text);
+            text(recipient_ + std::string(ink_call) + body + std::string(at == std::string::npos ? std::string_view{} : ink_end));
+        }
+        state_ = State::Header;
+        return true;
+    }
+    // A header without the end of the segment before it opens the next one as well.
+    std::size_t at = pending_.npos, hold = 0;
+    std::string_view found;
+    for (const auto marker : {ink_end, ink_header}) {
+        if (const auto here = pending_.find(marker); here < at) at = here, found = marker;
+        for (auto n = std::min(pending_.size(), marker.size() - 1); !last && n > hold; --n)
+            if (pending_.ends_with(marker.substr(0, n))) hold = n;
+    }
+    const bool ends = at != pending_.npos;
+    const auto ready = pending_.substr(0, ends ? at : pending_.size() - hold);
+    pending_.erase(0, ready.size() + (found == ink_end ? ink_end.size() : 0));
+    if (!ready.empty()) text(ready);
+    if (ends) state_ = State::Header;
+    return ends;
+}
+
 const Value* ReplyParser::parameters(std::string_view function) const {
     for (const auto& tool : tools_) {
         const auto* declared = json::member(&tool, "function");
@@ -387,6 +468,16 @@ bool ReplyParser::calls(std::string_view body) {
             break;
         case ReplyStyle::Muse: ok = named_parameter_calls(body, atem, found); break;
         case ReplyStyle::DeepSeek: ok = named_parameter_calls(body, dsml, found); break;
+        case ReplyStyle::Inkling2:
+            if (const auto value = parsed(trim(body))) {
+                const auto* name = json::string_member(&*value, "name");
+                const auto* arguments = json::member(&*value, "args");
+                if (value->get_if<json::Object>() && (!arguments || arguments->get_if<json::Object>())) {
+                    found.push_back({{}, name ? *name : std::string(trim(recipient_)), arguments ? json::serialize(*arguments) : "{}"});
+                    ok = !found.back().name.empty();
+                }
+            }
+            break;
         case ReplyStyle::Plain: break;
         }
     } catch (const std::invalid_argument&) {

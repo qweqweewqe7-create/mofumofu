@@ -299,105 +299,6 @@ static int doctor(bool json) {
     return 0;
 }
 
-static std::string jplan(const PlacementPlan& p, const HardwareProfile& h, bool calibrated, double calibration_ms) {
-    static constexpr const char* isa_names[]{"scalar","avx2","avx-vnni","avx512"};
-    std::ostringstream j;
-    j<<std::boolalpha;
-    const auto array=[&](const auto& values) {
-        j<<'[';
-        for(std::size_t i=0;i<values.size();++i) j<<(i?",":"")<<values[i];
-        j<<']';
-    };
-    const auto& b=p.budget;
-    const auto& n=p.needs;
-    j<<"{\"family\":"<<jstr(p.family)<<",\"runnable\":"<<p.runnable<<",\"calibrated\":"<<calibrated
-     <<",\"calibration_lookup_ms\":"<<calibration_ms
-     <<",\"gpu_weights\":"<<p.gpu_weights<<",\"host_weights\":"<<p.host_weights
-     <<",\"shortfall\":"<<p.shortfall<<",\"cpu\":{\"isa\":"<<jstr(isa_names[unsigned(p.cpu.isa)])
-     <<",\"threads\":"<<p.cpu.threads<<",\"spin_us\":"<<p.cpu.spin_us<<",\"cpu_set\":";
-    array(p.cpu.cpu_set);
-    j<<"},\"needs\":{\"dense\":"<<n.dense<<",\"experts\":"<<n.experts<<",\"per_expert\":"<<n.per_expert
-     <<",\"max_expert\":"<<n.max_expert<<",\"mapped\":"<<n.mapped<<",\"kv_per_token\":"<<n.kv_per_token
-     <<",\"fixed_scratch\":"<<n.fixed_scratch<<",\"scratch_per_batch_token\":"<<n.scratch_per_batch_token
-     <<",\"layers\":"<<n.layers<<",\"experts_per_layer\":"<<n.experts_per_layer<<",\"active\":"<<n.active
-     <<",\"expert_format_bytes\":";
-    array(n.expert_format_bytes);
-    j<<"},\"budget\":{\"gpu\":[";
-    for(std::size_t i=0;i<b.gpu_ids.size();++i) {
-        const auto gpu=std::find_if(h.gpus.begin(),h.gpus.end(),[&](const auto& g){return g.hip_ordinal==b.gpu_ids[i];});
-        j<<(i?",":"")<<"{\"id\":"<<b.gpu_ids[i]<<",\"name\":"<<jstr(gpu->name)<<",\"arch\":"<<jstr(gpu->arch)
-         <<",\"vram_total\":"<<gpu->vram_total<<",\"hip_free\":"<<gpu->vram_free<<",\"wddm_known\":"<<gpu->wddm_known
-         <<",\"wddm_budget\":"<<gpu->wddm_budget<<",\"wddm_usage\":"<<gpu->wddm_usage
-         <<",\"wddm_shared_known\":"<<gpu->wddm_shared_known
-         <<",\"wddm_shared_budget\":"<<gpu->wddm_shared_budget<<",\"wddm_shared_usage\":"<<gpu->wddm_shared_usage
-         <<",\"wddm_pin_budget\":"<<wddm_pin_budget(h,*gpu)
-         <<",\"display_known\":"<<gpu->display_known<<",\"drives_display\":"<<gpu->drives_display
-         <<",\"available\":"<<b.gpu_available[i]<<",\"weights\":"<<b.gpu_weights[i]
-         <<",\"kv\":"<<b.gpu_kv[i]<<",\"scratch\":"<<b.gpu_scratch[i]<<",\"reserve\":"<<b.gpu_reserve[i]<<'}';
-    }
-    j<<"],\"host_total\":"<<h.total_ram<<",\"host_available\":"<<h.available_ram
-     <<",\"host_weights\":"<<b.host_weights<<",\"host_pinned\":"<<b.host_pinned
-     <<",\"host_mapped\":"<<b.host_mapped<<",\"host_reserve\":"<<b.host_reserve<<"},\"backend\":";
-    if (const auto* g=std::get_if<GemmaPlan>(&p.backend)) {
-        j<<"{\"mode\":"<<jstr(g->mode==GemmaPlan::Tp2?"tp2":"single")
-         <<",\"dev_small\":"<<g->dev_small<<",\"dev_large\":"<<g->dev_large
-         <<",\"max_ctx\":"<<g->max_ctx<<",\"max_batch\":"<<g->max_batch<<",\"ff0_blocks\":"<<g->ff0_blocks
-         <<",\"vocab0\":"<<g->vocab0<<",\"swa_kv0\":"<<g->swa_kv0<<",\"glb_kv0\":"<<g->glb_kv0
-         <<",\"pp_overlap\":"<<g->pp_overlap<<",\"pp_chunks\":"<<g->pp_chunks<<",\"fp8x\":"<<g->fp8x
-         <<",\"draft_path\":"<<jstr(path_text(g->draft_path))<<",\"draft_topk\":"<<g->draft_topk<<'}';
-    } else if (const auto* d=std::get_if<DeepSeekPlan>(&p.backend)) {
-        j<<"{\"mode\":"<<jstr(d->dual_mode?"expert":"single")<<",\"dual_mode\":"<<d->dual_mode<<",\"gpu_ids\":";
-        array(d->gpu_ids);
-        j<<",\"reserve_mb\":";
-        array(d->reserve_mb);
-        j<<",\"expert_profile\":"<<jstr(path_text(d->expert_profile))<<",\"vram_dynamic\":"<<d->vram_dynamic
-         <<",\"lane_chain\":"<<d->lane_chain<<",\"fast_decode\":"<<d->fast_decode<<",\"warm\":"<<d->warm
-         <<",\"offload_now\":"<<d->offload_now<<",\"prefill_capacity\":"<<d->prefill_capacity
-         <<",\"max_context\":"<<d->max_context
-         <<",\"placement_publish\":"<<jstr(d->placement_publish==Placement::Epoch?"epoch":
-                                             d->placement_publish==Placement::Frozen?"frozen":"async")
-         <<",\"ram_tier_bytes\":";
-        if(d->ram_tier_bytes) j<<*d->ram_tier_bytes; else j<<"null";
-        j<<",\"ram_tier_lock\":"<<d->ram_tier_lock<<'}';
-    } else if (const auto* m=std::get_if<GemmaMoePlan>(&p.backend)) {
-        j<<"{\"mode\":"<<jstr(m->hybrid?"hybrid":"resident")<<",\"gpu\":"<<m->gpu<<",\"max_ctx\":"<<m->max_ctx
-         <<",\"max_batch\":"<<m->max_batch<<",\"resident_experts\":"<<m->resident_experts
-         <<",\"total_experts\":"<<m->total_experts<<",\"vram_budget\":"<<m->vram_budget
-         <<",\"expert_vram_bytes\":"<<m->expert_vram_bytes<<",\"expert_host_bytes\":"<<m->expert_host_bytes<<'}';
-    } else if (const auto* q=std::get_if<Qwen4ExpPlan>(&p.backend)) {
-        j<<"{\"mode\":"<<jstr(q->second_gpu<0?"single":"dual")<<",\"gpu\":"<<q->gpu<<",\"second_gpu\":"<<q->second_gpu
-         <<",\"second_expert_bytes\":"<<q->second_expert_bytes<<",\"context\":"<<q->context<<",\"prefill_chunk\":"<<q->prefill_chunk
-         <<",\"expert_cache_bytes\":"<<q->expert_cache_bytes<<",\"host_pinned_bytes\":"<<q->host_pinned_bytes
-         <<",\"host_arena_bytes\":"<<q->host_arena_bytes<<",\"vram_reserve_bytes\":"<<q->vram_reserve_bytes
-         <<",\"kv_q8\":"<<(q->kv_q8?"true":"false")<<'}';
-    } else if (const auto* m=std::get_if<MusePlan>(&p.backend)) {
-        j<<"{\"mode\":"<<jstr(m->tp2?"tp2":"single")<<",\"dev_small\":"<<m->dev_small
-         <<",\"dev_large\":"<<m->dev_large<<",\"max_ctx\":"<<m->max_ctx<<",\"max_batch\":"<<m->max_batch
-         <<",\"ratio_small\":"<<m->ratio_small
-         <<",\"vram_reserve_large\":"<<m->vram_reserve_large
-         <<",\"vram_reserve_small\":"<<m->vram_reserve_small<<'}';
-    } else if (const auto* nc=std::get_if<NemoChonkPlan>(&p.backend)) {
-        j<<"{\"mode\":"<<jstr(nc->gpu_ids.size()>1?"dual-expert":"single")<<",\"gpu_ids\":";
-        array(nc->gpu_ids);
-        j<<",\"max_ctx\":"<<nc->max_ctx<<",\"max_batch\":"<<nc->max_batch
-         <<",\"expert_cache_primary\":"<<nc->expert_cache_primary
-         <<",\"expert_cache_secondary\":"<<nc->expert_cache_secondary
-         <<",\"expert_pin_bytes\":"<<nc->expert_pin_bytes
-         <<",\"vram_reserve_primary\":"<<nc->vram_reserve_primary
-         <<",\"vram_reserve_secondary\":"<<nc->vram_reserve_secondary<<'}';
-    } else if (const auto* gd=std::get_if<GenericDensePlan>(&p.backend)) {
-        j<<"{\"mode\":"<<jstr(gd->tp2?"tp2":"single")<<",\"dev_small\":"<<gd->dev_small
-         <<",\"dev_large\":"<<gd->dev_large<<",\"max_ctx\":"<<gd->max_ctx<<",\"max_batch\":"<<gd->max_batch
-         <<",\"ratio_small\":"<<gd->ratio_small<<",\"host_embd\":"<<gd->host_embd
-         <<",\"vram_reserve_large\":"<<gd->vram_reserve_large
-         <<",\"vram_reserve_small\":"<<gd->vram_reserve_small<<'}';
-    } else j<<"null";
-    j<<",\"rationale\":[";
-    for(std::size_t i=0;i<p.rationale.size();++i) j<<(i?",":"")<<jstr(p.rationale[i]);
-    j<<"]}\n";
-    return j.str();
-}
-
 static void write_json(const fs::path& path, const std::string& data) {
     std::ofstream out(path,std::ios::binary);
     out<<data;
@@ -460,6 +361,15 @@ static void jprovenance(std::ostream& j, const Provenance& p) {
     } else if(const auto* q=std::get_if<Qwen4ExpPlan>(&p.split.backend))
         j<<"{\"expert_cache_bytes\":"<<q->expert_cache_bytes
          <<",\"host_arena_bytes\":"<<q->host_arena_bytes<<'}';
+    else if(const auto* ik=std::get_if<Inkling2Plan>(&p.split.backend)) {
+        j<<"{\"kv_q8\":"<<ik->kv_q8<<",\"ranks\":[";
+        for(std::size_t i=0;i<ik->ranks.size();++i) {
+            const auto& r=ik->ranks[i];
+            j<<(i?",":"")<<"{\"gpu\":"<<r.gpu<<",\"first_layer\":"<<r.first_layer<<",\"last_layer\":"<<r.last_layer
+             <<",\"pinned_layers\":"<<r.pinned_layers<<",\"nvfp4_slots\":"<<r.nvfp4_slots<<",\"q8_slots\":"<<r.q8_slots<<'}';
+        }
+        j<<"]}";
+    } else if(const auto* h=std::get_if<Qwen35Plan>(&p.split.backend)) j<<plan_json(*h);
     else j<<"null";
 }
 
@@ -564,10 +474,29 @@ static int text_console(Session& session, SpeculativeSession* spec, const Tokeni
                         const Provenance& provenance) {
     const auto base=(!messages.empty() && messages.front().role=="system")?std::size_t{1}:0;
     unsigned pass=0;
+    // Inkling frames thought and answer in segments of their own: the answer goes to stdout, the thought to stderr.
+    const bool segments=!raw && reply_style(tokenizer.chat_template(),tokenizer.architecture())==ReplyStyle::Inkling2;
+    if(segments)
+        for(const auto marker:ReplyParser::visible(ReplyStyle::Inkling2,false))
+            if(const auto id=tokenizer.encode(marker,false);id.size()==1) request.visible_tokens.push_back(id.front());
     const auto respond=[&] {
         const auto before=json_out.empty()?Mem{}:mem_sample();
-        auto result=generate(session,tokenizer,request,[](std::string_view piece){std::cout<<piece<<std::flush;},
-                             nullptr,spec);
+        std::string answer, thought;
+        ReplyParser parser(ReplyStyle::Inkling2,{},{
+            [&](std::string_view piece) {
+                if(answer.empty() && !thought.empty()) std::cerr<<'\n'<<std::flush;
+                answer+=piece;
+                std::cout<<piece<<std::flush;
+            },
+            [&](std::string_view piece) { thought+=piece; std::cerr<<piece<<std::flush; }, {}});
+        auto result=generate(session,tokenizer,request,[&](std::string_view piece) {
+            if(segments) parser.push(piece);
+            else std::cout<<piece<<std::flush;
+        },nullptr,spec);
+        if(segments) {
+            parser.finish();
+            result.text=std::move(answer);
+        }
         std::cout<<'\n'<<std::flush;
         const auto rate=[](std::size_t n,double ms){return ms>0?1000.0*n/ms:0;};
         const auto pp=rate(result.prefilled_prompt_tokens,result.prompt_ms), tg=rate(result.decode_count,result.decode_ms);
@@ -599,7 +528,10 @@ static int text_console(Session& session, SpeculativeSession* spec, const Tokeni
             write_json(json_out,j.str());
         }
         ++pass;
-        if(chat) messages.push_back({"assistant",std::move(result.text)});
+        if(chat) {
+            messages.push_back({"assistant",std::move(result.text)});
+            messages.back().reasoning=std::move(thought);
+        }
     };
     if(messages.size()>base) respond();
     if(!chat) return 0;
@@ -697,7 +629,8 @@ static int mofu_main(int argc,wchar_t** argv) try {
                    "     [--reset-mode kv|full] [--placement frozen|async|epoch]\n"
                    "     (--tokens ID ... | --tokens-file FILE)\n"
                    "mofu FIRST.gguf --plan-only [--primary ID] [--secondary ID|-1] [--json OUT]\n"
-                   "  --plan-only        inspect headers and device budgets, print the plan, and exit\n"
+                   "  --plan-only        inspect headers and device budgets, print the plan, and exit; also takes\n"
+                   "                     Muse Glimmer FITQ files (FILE.fitq or its folder, --draft drafter.fitq)\n"
                    "  --ctx N            session context in tokens, 1..1048576 (1M), above 262144 only if the model has it\n"
                    "  --host, --port     serve: listen address; open http://HOST:PORT/ for the web UI\n"
                    "  --api-key KEY      serve: require Authorization: Bearer KEY (also allows any browser origin)\n"
@@ -714,6 +647,7 @@ static int mofu_main(int argc,wchar_t** argv) try {
                    "  --no-chat-template encode raw text without adding conversation markers\n"
                    "  --stop STR         stop text/chat at STR without displaying it (repeatable)\n"
                    "  --auto-plan       use the hardware plan at load (default); --no-plan uses manual settings\n"
+                   "  --gpu ID           the same as --primary ID\n"
                    "  --secondary ID|-1  second GPU, -1: none. Default: the plan decides. Qwen3.8 Flash Next uses\n"
                    "                     one only if you name it here\n"
                    "  --draft PATH       model drafter for Gemma 31B, Gemma 26B A4B, NemoChonk or\n"
@@ -817,7 +751,7 @@ static int mofu_main(int argc,wchar_t** argv) try {
         }
         else if(serve && k==L"--image-max-tokens") image_max_tokens=number(argv[i]);
         else if(serve && k==L"--vision-device") vision_device=number(argv[i]);
-        else if(k==L"--primary") o.primary=int(number(argv[i]));
+        else if(k==L"--primary" || k==L"--gpu") o.primary=int(number(argv[i]));
         else if(k==L"--secondary") {o.secondary=v==L"-1"?-1:int(number(argv[i]));explicit_secondary=true;}
         else if(k==L"--steps") { steps=number(argv[i]); explicit_steps=true; }
         else if(k==L"--warmup") warmup=number(argv[i]);
@@ -871,12 +805,17 @@ static int mofu_main(int argc,wchar_t** argv) try {
     const bool gemma=family=="gemma4-31b";
     const bool deepseek=family=="deepseek-v4.1-flash";
     const bool qwen4exp=qwen4exp_family(family);
+    const bool qwen35=qwen35_family(family);
     const bool muse=family=="muse-glimmer-30b";
     const bool nemochonk=family=="nemochonk-nano-95b";
     const bool gemma_moe=family=="gemma4-26b-a4b";
     const bool generic=family=="generic-dense";
-    if(!plan_only && !gemma && !deepseek && !qwen4exp && !gemma_moe && !muse && !nemochonk && !generic)
+    const bool inkling=family=="inkling-2-mini";
+    if(!plan_only && !gemma && !deepseek && !qwen4exp && !gemma_moe && !muse && !nemochonk && !generic && !inkling && !qwen35)
         throw std::runtime_error(unsupported_model(w.model));
+#ifndef MOFU_QWEN35_HIP
+    if(!plan_only && qwen35) throw std::runtime_error(qwen35_unavailable(w.model));
+#endif
     if(o.context>max_context(w)) throw std::invalid_argument(context_too_long(w,o.context));
     const auto* draft_env=qwen4exp?L"MOFU_QFN_DFLASH2":gemma_moe?L"MOFU_G4MOE_DRAFT":nemochonk?L"MOFU_NEMO_DRAFT":muse?L"MOFU_MUSE_DRAFT":nullptr;
     if(!draft_path.empty() && !gemma && !draft_env)
@@ -889,6 +828,11 @@ static int mofu_main(int argc,wchar_t** argv) try {
             if(!qwen4exp || std::wstring_view(value)!=L"0") draft_path=value;
         }
     }
+    // Read before any GPU work: a wrong or damaged drafter fails here.
+    std::optional<MuseDrafterCost> muse_drafter;
+    if(muse && !draft_path.empty()) muse_drafter=muse_drafter_cost(draft_path,w);
+    if(muse && !plan_only && muse_drafter && !w.fitq && muse_drafter->fitq)
+        throw std::runtime_error("FITQ drafters require a Muse FITQ target checkpoint; use the GGUF DFlash-2 drafter with a GGUF target");
     // The file of Qwen4 35B has its own draft layer. MOFU_QWEN4_DRAFT=0 leaves it out.
     const bool qwen4=family=="qwen4-35b-a3b";
     const auto* own_draft_env=_wgetenv(L"MOFU_QWEN4_DRAFT");
@@ -911,14 +855,15 @@ static int mofu_main(int argc,wchar_t** argv) try {
     o.placement=placement.value_or(nemochonk && (serve || text_mode)?Placement::Async:Placement::Frozen);
     if(!deepseek && !nemochonk && o.placement!=Placement::Frozen)
         throw std::invalid_argument("--placement applies to DeepSeek and NemoChonk");
-    if(host_limit && ((!qwen4exp && !gemma_moe && !deepseek && !nemochonk) || (!plan_only && !auto_plan)))
-        throw std::invalid_argument("--host-limit requires DeepSeek, Qwen3.8 Flash Next, Qwen4 35B, Gemma 26B A4B or NemoChonk planning");
+    if(host_limit && ((!qwen4exp && !gemma_moe && !deepseek && !nemochonk && !inkling && !qwen35) || (!plan_only && !auto_plan)))
+        throw std::invalid_argument("--host-limit requires DeepSeek, Qwen3.8 Flash Next, Qwen4 35B, Qwen3.5, Gemma 26B A4B, NemoChonk or Inkling-2-Mini planning");
     if(vram_limit && (!gemma_moe || (!plan_only && !auto_plan)))
         throw std::invalid_argument("--vram-limit requires Gemma 26B A4B planning");
     const auto batch_env=o.explicit_batch?std::nullopt:gemma?env_number(L"MOFU_G4_UBATCH"):
-        deepseek?env_number(L"MOFU_DS_PREFILL"):qwen4exp?env_number(L"MOFU_QFN_PREFILL"):
+        deepseek?env_number(L"MOFU_DS_PREFILL"):qwen4exp?env_number(L"MOFU_QFN_PREFILL"):qwen35?env_number(L"MOFU_QWEN35_PREFILL"):
         gemma_moe?env_number(L"MOFU_G4MOE_UBATCH"):muse?env_number(L"MOFU_MUSE_PREFILL"):
-        nemochonk?env_number(L"MOFU_NC_PREFILL"):generic?env_number(L"MOFU_GENERIC_PREFILL"):std::nullopt;
+        nemochonk?env_number(L"MOFU_NC_PREFILL"):generic?env_number(L"MOFU_GENERIC_PREFILL"):
+        inkling?env_number(L"MOFU_INKLING_PREFILL"):std::nullopt;
     if(batch_env && (!*batch_env || *batch_env>4096))
         throw std::invalid_argument("prefill batch environment setting expects 1..4096");
     std::optional<VisionConfig> vision_config;
@@ -999,6 +944,7 @@ static int mofu_main(int argc,wchar_t** argv) try {
             std::error_code none;
             request.draft_path=draft_path;
             request.draft_bytes=fs::is_regular_file(draft_path,none)?fs::file_size(draft_path):0;
+            request.muse_drafter=muse_drafter;
         }
         auto h=hardware();
         const auto lookup_start=Clock::now();
@@ -1022,7 +968,7 @@ static int mofu_main(int argc,wchar_t** argv) try {
         const bool cached=!calibration.cpu.empty();
         planned=make_plan(h,cached?&calibration:nullptr,w,request);
         if(plan_only) {
-            const auto json=jplan(planned,h,cached,lookup_ms);
+            const auto json=plan_json(planned,h,cached,lookup_ms);
             std::cout<<json;
             if(!json_out.empty()) write_json(json_out,json);
             return 0;
@@ -1063,6 +1009,16 @@ static int mofu_main(int argc,wchar_t** argv) try {
             o.primary=nc.gpu_ids.front();
             o.secondary=nc.gpu_ids.size()>1?nc.gpu_ids[1]:-1;
             o.batch=nc.max_batch;
+        } else if(inkling) {
+            const auto& ik=std::get<Inkling2Plan>(planned.backend);
+            o.primary=ik.ranks.front().gpu;
+            o.secondary=ik.ranks.size()>1?ik.ranks[1].gpu:-1;
+            o.batch=ik.max_batch;
+        } else if(qwen35) {
+            const auto& q=std::get<Qwen35Plan>(planned.backend);
+            o.primary=q.ranks.front().gpu;
+            o.secondary=q.ranks.size()>1?q.ranks[1].gpu:-1;
+            o.batch=q.prefill_chunk;
         } else {
             const auto& q=std::get<Qwen4ExpPlan>(planned.backend);
             o.primary=q.gpu;
@@ -1117,7 +1073,7 @@ static int mofu_main(int argc,wchar_t** argv) try {
     auto start=Clock::now();
     const ExecutionPlan manual{family};
     engine->load(w,auto_plan?static_cast<const ExecutionPlan&>(planned):manual);
-    if(qwen4exp || generic || nemochonk) {
+    if(qwen4exp || generic || nemochonk || inkling || qwen35) {
         o.secondary=engine->active_secondary();
         if(o.secondary<0) devices.resize(1);
     }
@@ -1160,7 +1116,8 @@ static int mofu_main(int argc,wchar_t** argv) try {
             static constexpr const char* isa_labels[]{"Scalar","AVX2","AVX-VNNI","AVX-512"};
             info.cpu_isa=isa_labels[unsigned(isa)];
             if(auto_plan) info.rationale=planned.rationale;
-            return serve_model(std::move(server_options),*session,spec,*tokenizer,argv[model_arg],o);
+            // A FITQ checkpoint may be named by its folder.
+            return serve_model(std::move(server_options),*session,spec,*tokenizer,w.files.front(),o);
         }
         return text_console(*session,spec,*tokenizer,std::move(generation),std::move(messages),chat,raw,json_out,provenance);
     }

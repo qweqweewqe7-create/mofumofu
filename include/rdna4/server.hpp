@@ -27,6 +27,7 @@ struct HttpRequest {
 };
 inline constexpr std::string_view json_content_type = "application/json; charset=utf-8";
 inline constexpr std::string_view html_content_type = "text/html; charset=utf-8";
+inline constexpr std::string_view js_content_type = "text/javascript; charset=utf-8";
 
 struct HttpResponse {
     unsigned status;
@@ -121,6 +122,7 @@ struct CompletionRequest {
     ReplyStyle style = ReplyStyle::Plain;
     std::vector<json::Value> tools;
     std::string opening; // The start of a demanded call; it ends the prompt.
+    std::string thought; // The marker of a thought that the prompt opened: the reply begins inside.
 };
 
 // Lower-cases and validates origins for OpenAiApi::set_allowed_origins; throws std::invalid_argument.
@@ -132,6 +134,7 @@ public:
 
     // Validate and tokenize before committing a response or placing work on the inference queue.
     // GET / and /index.html serve the embedded web UI without a key so the browser can ask for one.
+    // GET /sw.js retires a service worker left by another local web UI that used the same address.
     std::variant<HttpResponse, CompletionRequest> prepare(const HttpRequest&) const;
     // The optional turn receives timings and token counts for telemetry.
     HttpResponse complete(Session&, SpeculativeSession*, const CompletionRequest&,

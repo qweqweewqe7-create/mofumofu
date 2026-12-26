@@ -11,6 +11,15 @@
 
 namespace rdna4 {
 
+// A DFlash-2 drafter of Muse-Glimmer: what it keeps in VRAM and in host memory, without session buffers.
+struct MuseDrafterCost {
+    bool fitq{};
+    unsigned layers{};
+    Bytes gpu{}, host{};
+};
+// Reads the header of a FITQ or GGUF drafter. Throws when it does not belong to the target.
+MuseDrafterCost muse_drafter_cost(const std::filesystem::path& drafter, const WeightIndex& target);
+
 struct UserRequest {
     unsigned context = 4096, max_batch = 0, prompt_tokens = 0, max_threads = 0;
     std::optional<unsigned> threads; // Exact override, including SMT workers.
@@ -21,6 +30,7 @@ struct UserRequest {
     std::filesystem::path draft_path;
     int draft_topk = 2;
     Bytes draft_bytes{};
+    std::optional<MuseDrafterCost> muse_drafter; // Muse: exact cost of draft_path, else draft_bytes counts as VRAM.
     std::optional<double> muse_ratio_small;
     std::string model_hash;
     std::span<const ModelSplitRecord> verified_splits;
@@ -39,9 +49,12 @@ struct ModelNeeds {
 ModelNeeds needs_gemma(const WeightIndex&);
 ModelNeeds needs_deepseek(const WeightIndex&);
 ModelNeeds needs_qwen4exp(const WeightIndex&);
+ModelNeeds needs_qwen35(const WeightIndex&);
 ModelNeeds needs_muse(const WeightIndex&);
 ModelNeeds needs_nemochonk(const WeightIndex&);
 ModelNeeds needs_generic_dense(const WeightIndex&);
+// Checks the whole tensor manifest and throws std::invalid_argument if anything differs from the supported file.
+ModelNeeds needs_inkling2(const WeightIndex&);
 // Descriptor of a llama / qwen2 / qwen3 / mistral index (throws std::invalid_argument when unsupported).
 runtime::DenseDecoderDesc dense_desc(const WeightIndex&);
 
@@ -106,12 +119,37 @@ struct Qwen4ExpPlan {
     Bytes second_reserve_bytes{}, second_expert_bytes{};
 };
 
+// Qwen3.5 hybrids, dense and routed (backends/qwen35).
+struct Qwen35Plan {
+    // Contiguous layers. The first GPU has the token embeddings, unless they stay in RAM, and the last the output head.
+    struct Rank {
+        int gpu{-1};
+        unsigned first_layer{}, layers{};
+        Bytes dense_bytes{}, kv_bytes{}, state_bytes{}, scratch_bytes{};
+        Bytes expert_bytes{}; // Room for experts of these layers.
+        Bytes vram_reserve_bytes{};
+    };
+    std::vector<Rank> ranks; // Primary first.
+    bool moe{}, kv_q8{}, host_embedding{};
+    unsigned host_layers{}; // The weights and caches of layers [0, host_layers) stay in RAM, where the GPU reads them.
+    unsigned layers{}, full_layers{}, context{}, prefill_chunk{};
+    // Host memory for experts if some are not in VRAM: pinned, and all of it. The rest stays in the file.
+    Bytes expert_bytes{}, host_pinned_bytes{}, host_arena_bytes{}, file_expert_bytes{};
+    // One sequence's recurrent state, and its snapshots in RAM.
+    Bytes state_bytes{}, checkpoint_bytes{};
+    unsigned checkpoint_interval{}, checkpoint_slots{};
+};
+std::string plan_json(const Qwen35Plan&);
+
 struct MusePlan {
     bool tp2{};
     int dev_small{-1}, dev_large{-1};
     unsigned max_ctx{}, max_batch{};
     double ratio_small{1.0 / 3.0};
     Bytes vram_reserve_large{}, vram_reserve_small{};
+    bool fitq{};              // The target is a FITQ checkpoint.
+    Bytes draft_vram_bytes{}; // Drafter weights on the large GPU, part of its gpu_weights.
+    unsigned fit_ctx{};       // FITQ: longest context, in steps of 256, that this placement holds.
 };
 
 struct NemoChonkPlan {
@@ -131,13 +169,41 @@ struct GenericDensePlan {
     Bytes vram_reserve_large{}, vram_reserve_small{};
 };
 
+// Inkling-2-Mini (backends/inkling2): layers 6..17 run three times per token. One GPU, or layers 0..17 on the first
+// and 18..23 with the output matrix on the second.
+struct Inkling2Plan {
+    struct Rank {
+        int gpu{-1};
+        unsigned first_layer{}, last_layer{}; // Physical layers [first, last).
+        bool output{};                        // Computes the logits.
+        // Bit i: every expert of layer i stays in VRAM. The layers of cached_layers share the slots below, which follow
+        // the experts in use. Any other expert runs on the CPU, or is copied over for a prompt.
+        std::uint32_t pinned_layers{}, cached_layers{};
+        unsigned nvfp4_slots{}, q8_slots{};   // Slots of 4,478,976 and 8,460,288 bytes.
+        Bytes fixed_bytes{}, pinned_bytes{}, cache_bytes{};
+        Bytes kv_bytes{}, conv_bytes{}, scratch_bytes{};
+        Bytes vram_reserve{};
+    };
+    std::vector<Rank> ranks;
+    unsigned max_ctx{}, max_batch{};
+    unsigned ring_cells{};          // Cells of a sliding-window layer's KV ring.
+    bool kv_q8{true};               // Keys and values in Q8_0 instead of FP16 (MOFU_INKLING_KV_Q8).
+    unsigned vocab{}, padded_vocab{}; // The head computes `vocab` rows; the matrix has padded_vocab.
+    Bytes host_expert_bytes{};      // Experts of every layer that is not pinned. They stay in RAM.
+    Bytes staging_bytes{};          // Pinned, in two buffers.
+};
+
+// The planner prices Muse FITQ targets and drafters. The GPU engine has no FITQ kernels for Muse yet and refuses them.
+inline constexpr const char* muse_fitq_plan_only =
+    "this build reads and plans Muse-Glimmer FITQ files (--plan-only) but cannot run them yet; use the GGUF model and drafter";
+
 // The original capacity-only API and backend load signature stay source-compatible.
 struct PlacementPlan : ExecutionPlan {
     CpuPlan cpu;
     PlacementBudget budget;
     ModelNeeds needs;
     std::variant<std::monostate, GemmaPlan, DeepSeekPlan, Qwen4ExpPlan, GemmaMoePlan, MusePlan, NemoChonkPlan,
-                 GenericDensePlan> backend;
+                 GenericDensePlan, Inkling2Plan, Qwen35Plan> backend;
     bool runnable{}; // The estimated allocation fits and has a supported runtime path.
     std::vector<std::string> rationale;
 };
@@ -145,6 +211,8 @@ struct PlacementPlan : ExecutionPlan {
 std::vector<int> recommended_gpu_order(const HardwareProfile&, const CalibrationProfile* = nullptr);
 PlacementPlan make_plan(const HardwareProfile&, const CalibrationProfile*, const WeightIndex&,
                         const UserRequest&);
+// The JSON printed by --plan-only.
+std::string plan_json(const PlacementPlan&, const HardwareProfile&, bool calibrated, double calibration_ms);
 
 namespace detail {
 // Classify the routed expert banks from the index. Shared experts remain dense.
@@ -153,5 +221,7 @@ bool gemma_a4b(const ModelSpec&);
 std::array<Bytes, 2> gemma_weights(const WeightIndex&, const GemmaPlan&);
 std::array<Bytes, 2> gemma_kv(const WeightIndex&, const GemmaPlan&);
 Bytes gemma_scratch(const GemmaPlan&, unsigned rank);
+bool inkling2_kv_q8(); // MOFU_INKLING_KV_Q8: unset or 1 for Q8_0, 0 for FP16.
+Bytes inkling2_kv_cell(bool q8); // Keys and values of one token in one layer visit.
 }
 } // namespace rdna4
