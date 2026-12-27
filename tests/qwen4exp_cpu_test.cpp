@@ -58,6 +58,17 @@ void lending() {
         c.put(s.key, s.slot);
     }
     check(slots == std::set<int>{0, 1, 2, 3}, "every lent slot is used again");
+
+    // The GPU takes an expert that is also on its way to a lent slot.
+    c.lend(0, 1, [](qx::ExpertCache::Place) {});
+    c.use({1, 7}, 1, 20);
+    const auto twice = c.refill(0, 1);
+    check(twice.size() == 1 && twice[0].key.expert == 7 && twice[0].slot == 0, "the expert is on its way");
+    c.put({1, 7}, 5);
+    c.put(twice[0].key, twice[0].slot);
+    check(c.vacant(0, 6) == std::vector<int>{5}, "the slot the GPU took has nobody");
+    for (const auto& s : c.refill(0, c.vacant(0, 6))) c.put(s.key, s.slot);
+    check(c.vacant(0, 6).empty() && c.spares(0, 6).size() == 6, "a vacant slot is used again");
 }
 void host_budget() {
     std::uint64_t available = 11;

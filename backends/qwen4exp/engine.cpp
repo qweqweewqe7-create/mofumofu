@@ -19,6 +19,13 @@ void EngineImpl::load_slot(const ExpertCache::Place& p) {
                       hipMemcpyHostToDevice, copies_), "expert upload");
     loading_.push_back(p);
 }
+// If a step takes an expert that is also on its way to another slot, the slot it took ends up with nobody. Spares only have
+// slots with an expert, so without this it would never be used again. No copies may be under way.
+void EngineImpl::fill_vacant() {
+    for (std::size_t kind = 0; kind < slot_at_.size(); ++kind)
+        for (const auto& p : cache_->refill(int(kind), cache_->vacant(int(kind), int(slot_at_[kind].size())))) load_slot(p);
+    if (!loading_.empty()) ok(hipEventRecord(copied_, copies_), "expert upload");
+}
 // Follows the changes the GPU made to its table.
 void EngineImpl::apply_taken() {
     auto* taken = taken_host_.host<int>();
@@ -65,6 +72,7 @@ void EngineImpl::place_experts(bool wait) {
             patch(p.key, slot_address(p.key.layer, p.slot));
         }
         loading_.clear();
+        if (!wait) fill_vacant();
     }
     if (!wait) move_some();
     send_patches();

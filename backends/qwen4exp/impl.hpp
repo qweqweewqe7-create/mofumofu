@@ -268,6 +268,7 @@ private:
     void batch_attention(const Layer& y, int pos, int M);
     void batch_experts(int l, int M);
     void place_experts(bool wait = false);
+    void fill_vacant();
     bool place_later_ = false; // enqueue() has to call it, before the first router.
     void tap(const char* what, int layer, const float* from, std::size_t count) {
         if (!opt_.tap) return;
