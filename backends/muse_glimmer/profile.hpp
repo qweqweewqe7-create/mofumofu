@@ -196,6 +196,7 @@ struct ProfileInfo {
     std::int32_t vocab[2] = {0, 0};
     int dev[2] = {-1, -1};
     bool fused_ffn = true;
+    bool fp8 = false;  // MOFU_MUSE_FP8 prefill GEMMs
     std::string graph; // e.g. "on", "off (env)", "off (profile=1 stage stamps)", "failed -> eager"
     std::string ar;    // TP2 AllReduce transports, e.g. "fused-bf16+wide-q8"
 };
@@ -289,7 +290,7 @@ public:
         } else {
             std::fprintf(f, " q_heads=%d ff=%d vocab=%d", info.q_heads[0], info.ff[0], info.vocab[0]);
         }
-        std::fprintf(f, " fused_ffn=%d graph=%s", info.fused_ffn ? 1 : 0, info.graph.c_str());
+        std::fprintf(f, " fused_ffn=%d fp8=%d graph=%s", info.fused_ffn ? 1 : 0, info.fp8 ? 1 : 0, info.graph.c_str());
         if (info.tp2) std::fprintf(f, " ar=%s", info.ar.c_str());
         std::fprintf(f, "\n");
         for (int r = 0; r < n_ranks_; ++r)

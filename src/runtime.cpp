@@ -58,6 +58,11 @@ unsigned max_context(const WeightIndex& w) {
     if(it==w.metadata.end() || !(it->second>base_context)) return base_context;
     return it->second<longest_context?unsigned(it->second):longest_context;
 }
+unsigned trained_context(const WeightIndex& w) {
+    const auto it=w.metadata.find(w.model.architecture+".context_length");
+    const auto most=max_context(w);
+    return it==w.metadata.end() || !(it->second>=1)?most:unsigned(std::min(it->second,double(most)));
+}
 std::string context_too_long(const WeightIndex& w, unsigned context) {
     return "--ctx "+std::to_string(context)+" is too long: "+std::string(identify(w.model))+" supports up to "+
         std::to_string(max_context(w))+" tokens";

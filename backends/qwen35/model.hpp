@@ -148,6 +148,8 @@ public:
             throw std::invalid_argument("qwen35: the GPU kernels do not support the shape of this model");
         if (c.moe && (c.experts > kMaxExperts || c.top > kMaxTop || c.expert_ff % 64 || c.shared_ff % 64))
             throw std::invalid_argument("qwen35: the GPU kernels do not support the experts of this model");
+        if (!c.moe && (c.ff % 32))
+            throw std::invalid_argument("qwen35: the GPU kernels do not support the feed-forward width of this model");
         for (const auto& f : index_.files) files_.push_back(std::make_unique<MappedFile>(f));
         workers = std::make_unique<Workers>(std::clamp(threads, 1u, 16u), std::vector<std::uint32_t>{});
         for (auto& s : staging) s.allocate(kStaging);

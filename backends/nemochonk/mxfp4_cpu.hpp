@@ -33,7 +33,13 @@ struct Mxfp4CpuOps {
     // Two decode rows, sharing decoded weights and retaining gemv's accumulation order.
     void (*gemv2)(const block_mxfp4* W, const Q8Block32* const* x, float* const* y,
                   int32_t rows, int32_t cols) = nullptr;
+    // 1 <= nt <= kGemvnMax verification rows sharing one weight decode. Row t of y is bit for bit what gemv gives for x[t]:
+    // every token keeps gemv's own accumulation order, tail rows included.
+    void (*gemvn)(const block_mxfp4* W, const Q8Block32* const* x, float* const* y,
+                  int32_t nt, int32_t rows, int32_t cols) = nullptr;
 };
+
+inline constexpr int kGemvnMax = 8;
 
 void quantize_f32_to_q8_32(const float * src, Q8Block32 * dst, int32_t n);
 

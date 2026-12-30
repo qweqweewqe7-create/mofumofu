@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -311,10 +312,12 @@ Work lay_out_work(const Manifest& m, int chunk, Bytes stage) {
     put(Work::Found, 16);
     put(Work::X, S * E * one);
     put(Work::Wide, S * E * one);
-    put(Work::Norm, S * E * half);
+    const Bytes s_tiles = ((S + 63) / 64) * 64;
+    const Bytes m_tiles = ((M + 63) / 64) * 64;
+    put(Work::Norm, s_tiles * E * half);
     put(Work::In, M * in * one);
     put(Work::Gates, M * 2 * gdn * one);
-    put(Work::Mixed, M * mixed * half);
+    put(Work::Mixed, m_tiles * mixed * half);
     // Of a GDN: convolved queries, keys (twice) and values, its decays, and its outputs in FP32.
     const Bytes padded = (M + 15) / 16 * 16;
     put(Work::Update, std::max(padded * ((3 * Bytes(c.key_heads) * Bytes(c.state_dim) + Bytes(c.inner)) * half + 2 * gdn * one + Bytes(c.inner) * one), M * heads * half));
@@ -324,7 +327,7 @@ Work lay_out_work(const Manifest& m, int chunk, Bytes stage) {
         const auto& b = m.blocks[i];
         differ |= c.moe ? b.shared_gate.type() != b.shared_up.type() : b.ffn_gate.type() != b.ffn_up.type();
     }
-    put(Work::Hidden, S * (c.moe ? top * Bytes(c.expert_ff) : Bytes(c.ff)) * half);
+    put(Work::Hidden, (c.moe ? S * top * Bytes(c.expert_ff) : s_tiles * Bytes(c.ff)) * half);
     put(Work::Both, differ ? S * 2 * Bytes(c.moe ? c.shared_ff : c.ff) * one : 0);
     if (c.moe) {
         put(Work::BatchLogits, S * Bytes(c.experts + 1) * one);
@@ -334,15 +337,23 @@ Work lay_out_work(const Manifest& m, int chunk, Bytes stage) {
         put(Work::Tiles, (S * top / 64 + Bytes(c.experts)) * 16);
         put(Work::TileCount, one);
         put(Work::Rows, S * top * E * half);
-        put(Work::SharedHidden, S * Bytes(c.shared_ff) * half);
+        put(Work::SharedHidden, s_tiles * Bytes(c.shared_ff) * half);
         put(Work::Shared, S * E * half);
     }
+    // The widest input of a product, for all rows of a chunk.
+    const int fp8_cols = std::max({c.E, c.moe ? c.shared_ff : c.ff, c.inner, c.heads * c.head_dim});
+    put(Work::Fp8, fp8_prefill() ? fp8_bytes(chunk, fp8_cols) : 0);
     put(Work::Stage, stage);
     return w;
 }
 Bytes scratch_bytes(const Manifest& m, int chunk, Bytes stage) {
     constexpr Bytes mib = 1 << 20;
     return (lay_out_work(m, chunk, stage).total + 8 * mib + mib - 1) / mib * mib;
+}
+
+bool fp8_prefill() { // Read at every load.
+    const char* v = std::getenv("MOFU_QWEN35_FP8");
+    return !(v && *v && std::strtol(v, nullptr, 10) == 0);
 }
 
 bool supported_type(std::uint32_t type) { return rdna4::kernels::block_elems(static_cast<QType>(type)) > 0; }

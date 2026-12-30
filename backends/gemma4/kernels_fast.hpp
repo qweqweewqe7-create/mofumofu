@@ -39,14 +39,31 @@ void launch_geglu_q8_1(
     int32_t M,
     int32_t dim);
 
+// SoA Tiled Q8_0 activation writers for 2x-rate INT8 WMMA prefill (Q4_0 / Q8_0 weights):
+// Layout inside q8_soa buffer (requires >= ((M+127)&~127)*K*9/8 + 256 bytes, K % 32 == 0):
+//   qs: int8_t[M_tile/128][K/32][128][32]  (4096B per K-block, 100% coalesced)
+//   d:  float[M_tile/128][K/32][128]       (placed at 256B-aligned offset after qs)
+void launch_quantize_q8_soa_tiled(hipStream_t stream, const float * X, void * q8_soa, int32_t M, int32_t K);
+void launch_rms_norm_q8_soa_tiled(
+    hipStream_t stream, const float * x, const float * w,
+    void * q8_soa, int32_t M, int32_t dim, float eps);
+void launch_geglu_q8_soa_tiled(
+    hipStream_t stream, const float * gate, const float * up,
+    void * q8_soa, int32_t M, int32_t dim);
+
 // Prefill FP16 activation writers (skip Q8_1 quant+dequant roundtrip for FP16 WMMA GEMM!)
+// When tiled=true, writes contiguous [M/128, K/32, 128, 32] tiles (requires K % 32 == 0 and >= groups(M,128)*128*K elems).
 void launch_fp32_to_f16(hipStream_t stream, const float * X, uint16_t * Y_f16, int64_t n_elems);
+void launch_fp32_to_f16_tiled(hipStream_t stream, const float * X, uint16_t * Y_f16, int32_t M, int32_t K);
 void launch_rms_norm_f16(
     hipStream_t stream, const float * x, const float * w,
-    uint16_t * f16_out, float * fp32_out, int32_t M, int32_t dim, float eps);
+    uint16_t * f16_out, float * fp32_out, int32_t M, int32_t dim, float eps, bool out_tiled = false);
 void launch_geglu_f16(
     hipStream_t stream, const float * gate, const float * up,
     uint16_t * f16_out, int64_t n_elems);
+void launch_geglu_f16_tiled(
+    hipStream_t stream, const float * gate, const float * up,
+    uint16_t * f16_out, int32_t M, int32_t dim);
 
 // Prefill FP8 E4M3 activation writers (per-row amax/240 scale for gfx12 FP8 WMMA GEMM!)
 void launch_fp32_to_fp8_rows(
@@ -126,7 +143,9 @@ void launch_post_norm_add_pre_norm_q8_1(
     float eps,
     uint16_t * next_f16_out = nullptr,  // optional FP16 pre-norm output for prefill WMMA
     uint8_t * next_fp8_out = nullptr,   // optional FP8 E4M3 pre-norm output for FP8 WMMA
-    float * next_fp8_sc = nullptr);     // [M] per-row FP8 E4M3 scales when next_fp8_out != nullptr
+    float * next_fp8_sc = nullptr,      // [M] per-row FP8 E4M3 scales when next_fp8_out != nullptr
+    bool f16_tiled = false,             // write next_f16_out in [M/128, dim/32, 128, 32] tiles
+    bool q8_soa_tiled = false);         // write next_q8_out in SoA Tile128x32 Q8 layout for INT8 WMMA
 
 // Fast multi-column (M = 1..4) gfx12 sdot4 GEMV: reads each weight block ONCE for all M tokens!
 // Supports Q4_K, Q5_K, Q6_K, Q4_0, Q8_0. Returns false if wtype or M > 4 requires fallback.
@@ -184,7 +203,73 @@ bool launch_gemm_wmma_f16x_fast(
     float * Y,
     int32_t M,
     int32_t N,
-    int32_t K);
+    int32_t K,
+    bool x_tiled = false,
+    bool swizzle = false);
+
+// Fused 2-way or 3-way FP16-X WMMA GEMM (e.g. Q+K or Q+K+V sharing the same X_f16 and weight type).
+bool launch_gemm_wmma_f16x_multi(
+    hipStream_t stream,
+    GGMLType wtype,
+    const void * W0, int32_t N0, float * Y0,
+    const void * W1, int32_t N1, float * Y1,
+    const void * W2, int32_t N2, float * Y2,
+    const uint16_t * X_f16,
+    int32_t M,
+    int32_t K,
+    bool x_tiled = false,
+    bool swizzle = false);
+
+// Fused Gate + Up + GeGLU -> FP16 (row-major or Tile128x32) WMMA GEMM for Q4_0 / Q8_0 / Q4_K.
+bool launch_gemm_wmma_f16x_geglu(
+    hipStream_t stream,
+    GGMLType wtype,
+    const void * Wg,
+    const void * Wu,
+    const uint16_t * X_f16,
+    uint16_t * H_f16_out,
+    int32_t M,
+    int32_t N,
+    int32_t K,
+    bool x_tiled = false,
+    bool y_tiled = false,
+    bool swizzle = false);
+
+// Phase 2E Fast Prefill: 2x-rate INT8 WMMA GEMM for Q4_0 / Q8_0 over SoA Tile128x32 Q8 activations
+// (128x128x64 Dense/Multi, 128x64x64 paired Gate+Up+GeGLU -> SoA Tile128x32 Q8).
+bool launch_gemm_wmma_q32_i8_fast(
+    hipStream_t stream,
+    GGMLType wtype,
+    const void * W,
+    const void * X_q8_soa,
+    float * Y,
+    int32_t M,
+    int32_t N,
+    int32_t K,
+    bool swizzle = true);
+
+bool launch_gemm_wmma_q32_i8_multi(
+    hipStream_t stream,
+    GGMLType wtype,
+    const void * W0, int32_t N0, float * Y0,
+    const void * W1, int32_t N1, float * Y1,
+    const void * W2, int32_t N2, float * Y2,
+    const void * X_q8_soa,
+    int32_t M,
+    int32_t K,
+    bool swizzle = true);
+
+bool launch_gemm_wmma_q32_i8_geglu(
+    hipStream_t stream,
+    GGMLType wtype,
+    const void * Wg,
+    const void * Wu,
+    const void * X_q8_soa,
+    void * H_q8_soa_out,
+    int32_t M,
+    int32_t N,
+    int32_t K,
+    bool swizzle = true);
 
 // Phase 2D Fast Prefill (M > 4) gfx12 FP8 E4M3 WMMA GEMM (2x WMMA rate, BK=64, per-row W/X scale):
 bool launch_gemm_wmma_fp8x_fast(

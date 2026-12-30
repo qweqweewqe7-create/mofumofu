@@ -57,6 +57,51 @@ __device__ __forceinline__ int32_t sdot4_i32(int32_t a, int32_t b, int32_t c) {
 #endif
 }
 
+// ---- FP8 E4M3 helpers (MOFU_MUSE_FP8 prefill) ----
+// gfx12 v_cvt_pk_fp8_f32 is OCP E4M3: 448 -> 0x7e (the largest finite code), larger values saturate to it.
+constexpr float kFp8Max = 448.0f;
+constexpr float kFp8MinAmax = 1e-30f; // floor so kFp8Max / a never overflows FP32 to Inf
+
+__device__ __forceinline__ float fp8_inv_scale(float a) { return (a > kFp8MinAmax) ? (kFp8Max / a) : 0.0f; }
+__device__ __forceinline__ float fp8_scale(float a) { return (a > kFp8MinAmax) ? (a / kFp8Max) : 0.0f; }
+
+__device__ __forceinline__ uint32_t fp8_pack_lo(float a, float b) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    return static_cast<uint32_t>(__builtin_amdgcn_cvt_pk_fp8_f32(a, b, 0, false));
+#else
+    (void)a; (void)b;
+    return 0u;
+#endif
+}
+
+__device__ __forceinline__ uint32_t fp8_pack_hi(float a, float b, uint32_t old) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    return static_cast<uint32_t>(__builtin_amdgcn_cvt_pk_fp8_f32(a, b, static_cast<int>(old), true));
+#else
+    (void)a; (void)b;
+    return old;
+#endif
+}
+
+// One 256-wide K block of tile row `row` (absolute row of the tiled matrix, kb_per_row = K / 256) from 32 lanes x 8
+// consecutive values (lane l holds K offsets 8l .. 8l + 7): per-block amax scale, E4M3 codes, scale = amax / 448.
+__device__ __forceinline__ void store_fp8_block256(Fp8Tile256 * tiles, int32_t kb_per_row, int32_t row, int32_t kb,
+                                                   int lane, const float (&v)[8]) {
+    float a = 0.0f;
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) a = fmaxf(a, fabsf(v[j]));
+    a = warp_max32(a);
+    const float isc = fp8_inv_scale(a);
+    uint32_t u0 = fp8_pack_lo(v[0] * isc, v[1] * isc);
+    u0 = fp8_pack_hi(v[2] * isc, v[3] * isc, u0);
+    uint32_t u1 = fp8_pack_lo(v[4] * isc, v[5] * isc);
+    u1 = fp8_pack_hi(v[6] * isc, v[7] * isc, u1);
+    Fp8Tile256 & t = tiles[static_cast<size_t>(row >> 7) * kb_per_row + kb];
+    const int c = lane * 8;
+    *reinterpret_cast<uint2 *>(&t.q[c >> 6][row & 127][c & 63]) = make_uint2(u0, u1);
+    if (lane == 0) t.sc[row & 127] = fp8_scale(a);
+}
+
 // ---- 1. Token embedding Q4_K lookup + weightless RMSNorm + fused layer-0 attn_norm ----
 // Grid: (M), Block: 256 (8 warps). Works for any dim multiple of 256 (Muse-Glimmer: 6656 = 26 * 256).
 __global__ __launch_bounds__(256) void k_embd_rms_norm_q4k(
@@ -67,7 +112,9 @@ __global__ __launch_bounds__(256) void k_embd_rms_norm_q4k(
     block_q8_1 * __restrict__ q8_out,
     uint16_t * __restrict__ f16_out,
     int32_t dim,
-    float eps) {
+    float eps,
+    Fp8Tile256 * __restrict__ fp8_out,
+    int32_t fp8_row0) {
     __shared__ float s_warp[8];
     const int m = blockIdx.x;
     const int tid = threadIdx.x;
@@ -133,7 +180,16 @@ __global__ __launch_bounds__(256) void k_embd_rms_norm_q4k(
     __syncthreads();
     const float inv1 = s_warp[0];
 
-    // Pass 3: write attn0_norm output as Q8_1 (32 elems per warp!) and/or F16
+    // Pass 3: write attn0_norm output as Q8_1 (32 elems per warp!) and/or F16, or FP8 tiles (256 elems per warp)
+    if (fp8_out) {
+        for (int b = wid; b < nb; b += 8) {
+            const int base = b * 256 + lane * 8;
+            float v[8];
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) v[j] = xrow[base + j] * inv1 * attn0_norm_w[base + j];
+            store_fp8_block256(fp8_out, nb, fp8_row0 + m, b, lane, v);
+        }
+    }
     const int n_blocks32 = dim >> 5;
     block_q8_1 * qrow = q8_out ? (q8_out + static_cast<size_t>(m) * n_blocks32) : nullptr;
     uint16_t * frow = f16_out ? (f16_out + static_cast<size_t>(m) * dim) : nullptr;
@@ -169,11 +225,13 @@ void launch_embd_rms_norm_q4k(
     uint16_t * f16_out,
     int32_t M,
     int32_t dim,
-    float eps) {
+    float eps,
+    Fp8Tile256 * fp8_out,
+    int32_t fp8_row0) {
     if (M <= 0) return;
     k_embd_rms_norm_q4k<<<dim3(M), dim3(256), 0, stream>>>(
         static_cast<const block_q4_K *>(tok_embd_q4k),
-        tokens_dev, attn0_norm_w, x_out, q8_out, f16_out, dim, eps);
+        tokens_dev, attn0_norm_w, x_out, q8_out, f16_out, dim, eps, fp8_out, fp8_row0);
 }
 
 // ---- KV cache access (FP16 or Q8_0, kv_q8.hpp) ----
@@ -761,7 +819,7 @@ __device__ __forceinline__ float halfwarp_sum16(float v) {
 // achieving up to 16 Q-tokens x 8 Q-heads = 128x GDDR6 KV reuse per load!
 // Fast: the next tile is read while this one is computed, and work that leaves the running sums as they are is skipped.
 // Every value is added up in the same order, so the output is bitwise identical.
-template <bool Q8, bool Fast>
+template <bool Q8, bool Fast, bool OUT8>
 __global__ __launch_bounds__(256) void k_flash_prefill_d128_wmma_gated_f16(
     const float * __restrict__ Q,
     const float * __restrict__ gate,
@@ -769,6 +827,7 @@ __global__ __launch_bounds__(256) void k_flash_prefill_d128_wmma_gated_f16(
     const void * __restrict__ v_cache,
     const int32_t * __restrict__ positions,
     uint16_t * __restrict__ out_f16,
+    Fp8Tile256 * __restrict__ out_fp8,
     int32_t M,
     int32_t q_head_start,
     int32_t q_head_count,
@@ -1072,6 +1131,55 @@ __global__ __launch_bounds__(256) void k_flash_prefill_d128_wmma_gated_f16(
         __syncthreads();
     }
 
+    if constexpr (OUT8) {
+        // 4'. Normalize, fuse sigmoid(gate), and store FP8 tiles: warps 2j and 2j + 1 hold the two heads of one 256-wide
+        // block (heads come in even pairs), so a row's block amax is the max of both warps' row maxima. Every warp
+        // reaches the barrier (inactive heads write nothing).
+        __shared__ float s_amax[8][16];
+        float rmax[8];
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int gm = q0 + q_base + i;
+            const bool ok = head_active && gm < M;
+            const float inv_l = (l_run[i] > 0.0f) ? (1.0f / l_run[i]) : 0.0f;
+            const size_t row_off = (static_cast<size_t>(ok ? gm : 0) * q_head_count + qh_local) * 128;
+            float a = 0.0f;
+            #pragma unroll
+            for (int dt = 0; dt < 8; ++dt) {
+                const int d = dt * 16 + lane_i;
+                float v = 0.0f;
+                if (ok) v = o_acc[dt][i] * inv_l * (1.0f / (1.0f + __expf(-gate[row_off + d])));
+                o_acc[dt][i] = v;
+                a = fmaxf(a, fabsf(v));
+            }
+            rmax[i] = halfwarp_max16(a);
+        }
+        if (lane_i == 0) {
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) s_amax[wid][q_base + i] = rmax[i];
+        }
+        __syncthreads();
+        if (!head_active) return;
+        const int kb_per_row = q_head_count >> 1;
+        const int kb = qh_local >> 1;
+        const int col0 = (qh_local & 1) * 128;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int gm = q0 + q_base + i;
+            if (gm >= M) continue;
+            const float a = fmaxf(s_amax[wid][q_base + i], s_amax[wid ^ 1][q_base + i]);
+            const float isc = fp8_inv_scale(a);
+            Fp8Tile256 & t = out_fp8[static_cast<size_t>(gm >> 7) * kb_per_row + kb];
+            const int r = gm & 127;
+            #pragma unroll
+            for (int dt = 0; dt < 8; ++dt) {
+                const int c = col0 + dt * 16 + lane_i;
+                t.q[c >> 6][r][c & 63] = static_cast<uint8_t>(fp8_pack_lo(o_acc[dt][i] * isc, 0.0f) & 0xFFu);
+            }
+            if (lane_i == 0 && (qh_local & 1) == 0) t.sc[r] = fp8_scale(a);
+        }
+        return;
+    }
     if (!head_active) return;
 
     // 4. Normalize by 1/l_run, fuse sigmoid(gate), and store FP16 output!
@@ -1105,7 +1213,8 @@ void launch_flash_prefill_d128_gated_f16(
     int32_t total_q_heads,
     int32_t n_kv_heads,
     int32_t cache_cap,
-    int32_t swa_window) {
+    int32_t swa_window,
+    Fp8Tile256 * out_fp8) {
     if (M <= 0) return;
     const int32_t gqa_ratio = total_q_heads / n_kv_heads;
     const int32_t n_qh_groups = (gqa_ratio + 7) / 8;
@@ -1115,13 +1224,22 @@ void launch_flash_prefill_d128_gated_f16(
             const char * v = std::getenv("MOFU_MUSE_PREFILL_FAST"); // 0: the plain tile loop, for comparisons
             return v && v[0] == '0';
         }();
-        if (plain)
-            k_flash_prefill_d128_wmma_gated_f16<decltype(fmt)::value, false><<<grid, dim3(256), 0, stream>>>(
-                Q, gate, k_cache, v_cache, positions_dev, out_f16,
+        if (out_fp8) {
+            if (plain)
+                k_flash_prefill_d128_wmma_gated_f16<decltype(fmt)::value, false, true><<<grid, dim3(256), 0, stream>>>(
+                    Q, gate, k_cache, v_cache, positions_dev, nullptr, out_fp8,
+                    M, q_head_start, q_head_count, gqa_ratio, n_kv_heads, n_qh_groups, cache_cap, swa_window);
+            else
+                k_flash_prefill_d128_wmma_gated_f16<decltype(fmt)::value, true, true><<<grid, dim3(256), 0, stream>>>(
+                    Q, gate, k_cache, v_cache, positions_dev, nullptr, out_fp8,
+                    M, q_head_start, q_head_count, gqa_ratio, n_kv_heads, n_qh_groups, cache_cap, swa_window);
+        } else if (plain)
+            k_flash_prefill_d128_wmma_gated_f16<decltype(fmt)::value, false, false><<<grid, dim3(256), 0, stream>>>(
+                Q, gate, k_cache, v_cache, positions_dev, out_f16, nullptr,
                 M, q_head_start, q_head_count, gqa_ratio, n_kv_heads, n_qh_groups, cache_cap, swa_window);
         else
-            k_flash_prefill_d128_wmma_gated_f16<decltype(fmt)::value, true><<<grid, dim3(256), 0, stream>>>(
-                Q, gate, k_cache, v_cache, positions_dev, out_f16,
+            k_flash_prefill_d128_wmma_gated_f16<decltype(fmt)::value, true, false><<<grid, dim3(256), 0, stream>>>(
+                Q, gate, k_cache, v_cache, positions_dev, out_f16, nullptr,
                 M, q_head_start, q_head_count, gqa_ratio, n_kv_heads, n_qh_groups, cache_cap, swa_window);
     };
     if (kv_q8) launch(std::true_type{});
@@ -1138,7 +1256,9 @@ __global__ __launch_bounds__(256) void k_post_norm_add_pre_norm_mg(
     uint16_t * __restrict__ next_f16_out,
     int32_t dim,
     float post_eps,
-    float pre_eps) {
+    float pre_eps,
+    Fp8Tile256 * __restrict__ next_fp8_out,
+    int32_t fp8_row0) {
     __shared__ float s_warp[8];
     const int m = blockIdx.x;
     const int tid = threadIdx.x;
@@ -1183,6 +1303,16 @@ __global__ __launch_bounds__(256) void k_post_norm_add_pre_norm_mg(
     __syncthreads();
     const float inv_pre = s_warp[0];
 
+    if (next_fp8_out) {
+        const int nb = dim >> 8;
+        for (int b = wid; b < nb; b += 8) {
+            const int base = b * 256 + lane * 8;
+            float v[8];
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) v[j] = xrow[base + j] * inv_pre * next_pre_w[base + j];
+            store_fp8_block256(next_fp8_out, nb, fp8_row0 + m, b, lane, v);
+        }
+    }
     const int n_blocks32 = dim >> 5;
     block_q8_1 * qrow = next_q8_out ? (next_q8_out + static_cast<size_t>(m) * n_blocks32) : nullptr;
     uint16_t * frow = next_f16_out ? (next_f16_out + static_cast<size_t>(m) * dim) : nullptr;
@@ -1219,10 +1349,12 @@ void launch_post_norm_add_pre_norm_mg(
     int32_t M,
     int32_t dim,
     float post_eps,
-    float pre_eps) {
+    float pre_eps,
+    Fp8Tile256 * next_fp8_out,
+    int32_t fp8_row0) {
     if (M <= 0) return;
     k_post_norm_add_pre_norm_mg<<<dim3(M), dim3(256), 0, stream>>>(
-        x, proj, post_w, next_pre_w, next_q8_out, next_f16_out, dim, post_eps, pre_eps);
+        x, proj, post_w, next_pre_w, next_q8_out, next_f16_out, dim, post_eps, pre_eps, next_fp8_out, fp8_row0);
 }
 
 // Per-superblock-pair contribution with a fixed FP32 order (-ffast-math may otherwise reassociate the M=1 and
@@ -2368,6 +2500,557 @@ bool launch_tp2_ar_post_norm_mg(
 }
 
 // DFlash-2 drafter kernels (Muse-owned, not on the target path).
+// ---- 10. Prefill FP8 E4M3 block-scaled WMMA GEMMs over Q4_K weights (MOFU_MUSE_FP8) ----
+// v_wmma_f32_16x16x16_fp8_fp8 runs at twice the FP16 rate. Each workgroup computes a 128 x 128 tile (MULTI, B64) or
+// 128 rows x 64 gate + 64 up columns (GATE_UP) in 8 waves of 64 x 32, BK = 64 per double-buffered LDS stage (16 KiB
+// of X + 16 KiB of W codes). A thread dequantizes 32 Q4_K weights of one row per stage in FP32 and encodes them as E4M3
+// with the row's per-superblock (B256) or per-64-pair (B64) amax scale, exactly like the activation tiles. B256
+// accumulates a superblock's 4 stages in unscaled FP32 and rescales once per 256 K; B64 rescales every stage.
+// The 16-byte chunks of a 64-byte LDS row are XOR-swizzled by (row >> 1) & 3: no bank conflicts on the 16-byte stores
+// or the 8-byte WMMA fragment loads. Grids run in groups of 8 N tiles over all M tiles (L2 reuse of the weights).
+using int32x2_mg = __attribute__((__vector_size__(2 * sizeof(int)))) int;
+
+__device__ __forceinline__ floatx8_t wmma_f32_16x16x16_fp8_mg(int32x2_mg a, int32x2_mg b, floatx8_t c) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    return __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(a, b, c);
+#else
+    (void)a; (void)b;
+    return c;
+#endif
+}
+
+// Barrier for LDS hand-offs only: no wait on outstanding global loads (the next stage's prefetch stays in flight).
+__device__ __forceinline__ void lds_barrier_mg() {
+#if defined(__HIP_DEVICE_COMPILE__)
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+    __builtin_amdgcn_s_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+#endif
+}
+
+__device__ __forceinline__ int32x2_mg load_fp8x8_lds_mg(const uint8_t * p) {
+    int32x2_mg v;
+    __builtin_memcpy(&v, p, 8);
+    return v;
+}
+
+// Groups of 8 N tiles sweep all M tiles before the next group starts.
+__device__ __forceinline__ void fp8_tile_order(int & m_tile, int & n_tile) {
+    constexpr uint32_t kGrp = 8;
+    const uint32_t gx = gridDim.x, gy = gridDim.y;
+    const uint32_t flat = blockIdx.y * gx + blockIdx.x;
+    const uint32_t gs = kGrp * gy;
+    const uint32_t grp = flat / gs;
+    const uint32_t rem = flat - grp * gs;
+    const uint32_t n0g = grp * kGrp;
+    const uint32_t gw = (gx - n0g < kGrp) ? (gx - n0g) : kGrp;
+    const uint32_t mt = rem / gw;
+    m_tile = static_cast<int>(mt);
+    n_tile = static_cast<int>(n0g + (rem - mt * gw));
+}
+
+__device__ __forceinline__ void q4k_pair_scales_f32(const uint4 & hdr, int p, float & d0, float & m0, float & d1, float & m1) {
+    const float dw   = fp16_to_fp32(static_cast<uint16_t>(hdr.x & 0xFFFFu));
+    const float dmin = fp16_to_fp32(static_cast<uint16_t>(hdr.x >> 16));
+    uint32_t sc0, mm0, sc1, mm1;
+    if (p < 2) {
+        const int sh0 = p * 16;
+        const int sh1 = sh0 + 8;
+        sc0 = (hdr.y >> sh0) & 63u;
+        sc1 = (hdr.y >> sh1) & 63u;
+        mm0 = (hdr.z >> sh0) & 63u;
+        mm1 = (hdr.z >> sh1) & 63u;
+    } else {
+        const int sh0 = (p - 2) * 16;
+        const int sh1 = sh0 + 8;
+        sc0 = ((hdr.w >> sh0) & 0xFu)       | (((hdr.y >> (sh0 + 6)) & 3u) << 4);
+        sc1 = ((hdr.w >> sh1) & 0xFu)       | (((hdr.y >> (sh1 + 6)) & 3u) << 4);
+        mm0 = ((hdr.w >> (sh0 + 4)) & 0xFu) | (((hdr.z >> (sh0 + 6)) & 3u) << 4);
+        mm1 = ((hdr.w >> (sh1 + 4)) & 0xFu) | (((hdr.z >> (sh1 + 6)) & 3u) << 4);
+    }
+    d0 = dw * static_cast<float>(sc0);
+    m0 = dmin * static_cast<float>(mm0);
+    d1 = dw * static_cast<float>(sc1);
+    m1 = dmin * static_cast<float>(mm1);
+}
+
+// Bound of |q * d - m| (q = 0..15) over the 8 sub-blocks of a Q4_K superblock.
+__device__ __forceinline__ float q4k_superblock_amax(const uint4 & hdr) {
+    float amax = 0.0f;
+    #pragma unroll
+    for (int p = 0; p < 4; ++p) {
+        float d0, m0, d1, m1;
+        q4k_pair_scales_f32(hdr, p, d0, m0, d1, m1);
+        amax = fmaxf(amax, fmaxf(fmaxf(m0, 15.0f * d0 - m0), fmaxf(m1, 15.0f * d1 - m1)));
+    }
+    return amax;
+}
+
+// 4 nibbles (one per byte, 0..15) -> 4 E4M3 codes of q * ds + nms.
+__device__ __forceinline__ uint32_t q4x4_to_fp8(uint32_t q4, float ds, float nms) {
+    const float f0 = static_cast<float>(q4 & 0xFFu) * ds + nms;
+    const float f1 = static_cast<float>((q4 >> 8) & 0xFFu) * ds + nms;
+    const float f2 = static_cast<float>((q4 >> 16) & 0xFFu) * ds + nms;
+    const float f3 = static_cast<float>(q4 >> 24) * ds + nms;
+    return fp8_pack_hi(f2, f3, fp8_pack_lo(f0, f1));
+}
+
+// 32 weights of one row and pair (16 bytes: low nibbles = K 0..31 of the pair's first sub-block slice of this thread,
+// high nibbles = the second) scaled by inv_ws -> two 16-byte groups of E4M3 codes.
+__device__ __forceinline__ void q4k_pair_to_fp8(const uint4 & qv, float d0, float m0, float d1, float m1, float inv_ws,
+                                                uint4 & wl, uint4 & wh) {
+    const float ds0 = d0 * inv_ws, nms0 = -m0 * inv_ws;
+    const float ds1 = d1 * inv_ws, nms1 = -m1 * inv_ws;
+    wl.x = q4x4_to_fp8(qv.x & 0x0F0F0F0Fu, ds0, nms0);
+    wl.y = q4x4_to_fp8(qv.y & 0x0F0F0F0Fu, ds0, nms0);
+    wl.z = q4x4_to_fp8(qv.z & 0x0F0F0F0Fu, ds0, nms0);
+    wl.w = q4x4_to_fp8(qv.w & 0x0F0F0F0Fu, ds0, nms0);
+    wh.x = q4x4_to_fp8((qv.x >> 4) & 0x0F0F0F0Fu, ds1, nms1);
+    wh.y = q4x4_to_fp8((qv.y >> 4) & 0x0F0F0F0Fu, ds1, nms1);
+    wh.z = q4x4_to_fp8((qv.z >> 4) & 0x0F0F0F0Fu, ds1, nms1);
+    wh.w = q4x4_to_fp8((qv.w >> 4) & 0x0F0F0F0Fu, ds1, nms1);
+}
+
+// GATE_UP = false: MULTI segments -> FP32 Y. GATE_UP = true: SiLU(gate) * up -> Fp8Tile64 H through a 32 KiB LDS
+// union with the stage buffers (the epilogue quantizes each row's 64 columns with one scale).
+template <bool GATE_UP>
+__global__ __launch_bounds__(256) void k_gemm_fp8_b256_mg(
+    Q4KGemmSegs segs,
+    const block_q4_K * __restrict__ Wg,
+    const block_q4_K * __restrict__ Wu,
+    Fp8Tile64 * __restrict__ H_out,
+    int32_t N_gu,
+    const Fp8Tile256 * __restrict__ X_tiles,
+    int32_t M,
+    int32_t K) {
+    __shared__ union {
+        struct {
+            alignas(16) uint8_t x[2][128][64];
+            alignas(16) uint8_t w[2][128][64];
+        } g;
+        float h[128][64];
+    } smem;
+    __shared__ float x_sc_sh[2][128];
+    __shared__ float w_sc_sh[2][128];
+
+    const int tid    = threadIdx.x;
+    const int wid    = tid >> 5;
+    const int lane   = tid & 31;
+    const int lane_i = lane & 15;
+    const int lane_h = lane >> 4;
+    const int wm     = wid >> 2;
+    const int wn     = wid & 3;
+    const int n_sb_k = K >> 8;
+    const int r_ld   = tid >> 1;
+    const int h_ld   = tid & 1;
+
+    int m_tile = 0, n_tile = 0;
+    fp8_tile_order(m_tile, n_tile);
+    const int m0 = m_tile * 128;
+    int n0 = 0, N = 0;
+    float * Y = nullptr;
+    const block_q4_K * w_row = nullptr;
+    if constexpr (GATE_UP) {
+        n0 = n_tile * 64;
+        N = N_gu;
+        if (n0 >= N || m0 >= M) return;
+        const int gn = n0 + (r_ld & 63);
+        if (gn < N) w_row = ((r_ld < 64) ? Wg : Wu) + static_cast<size_t>(gn) * n_sb_k;
+    } else {
+        int s = 0;
+        while (s + 1 < segs.n_segs && n_tile >= segs.tile_end[s]) ++s;
+        const int t0 = (s == 0) ? 0 : segs.tile_end[s - 1];
+        n0 = (n_tile - t0) * 128;
+        N = segs.N[s];
+        Y = segs.Y[s];
+        if (n0 >= N || m0 >= M) return;
+        const int gn = n0 + r_ld;
+        if (gn < N) w_row = static_cast<const block_q4_K *>(segs.W[s]) + static_cast<size_t>(gn) * n_sb_k;
+    }
+    const bool m_ok = (m0 + r_ld < M);
+    const Fp8Tile256 * x_tbase = X_tiles + static_cast<size_t>(m_tile) * n_sb_k;
+
+    const int r_ld_swz = (r_ld >> 1) & 3;
+    const int c_lo_off = (h_ld ^ r_ld_swz) * 16;
+    const int c_hi_off = ((2 + h_ld) ^ r_ld_swz) * 16;
+    const int r_rd_swz = (lane_i >> 1) & 3;
+    const int b_row0 = GATE_UP ? (wn * 16 + lane_i) : (wn * 32 + lane_i);
+    const int b_row1 = GATE_UP ? (64 + wn * 16 + lane_i) : (wn * 32 + 16 + lane_i);
+
+    floatx8_t acc[4][2];
+    #pragma unroll
+    for (int mi = 0; mi < 4; ++mi)
+        #pragma unroll
+        for (int ni = 0; ni < 2; ++ni)
+            acc[mi][ni] = floatx8_t{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+
+    auto store_stage = [&](int buf, const uint4 & hdr, int p4, float inv_ws, const uint4 & qv,
+                           const uint4 & xl, const uint4 & xh) __attribute__((always_inline)) {
+        float d0, m0f, d1, m1f;
+        q4k_pair_scales_f32(hdr, p4, d0, m0f, d1, m1f);
+        uint4 wl, wh;
+        q4k_pair_to_fp8(qv, d0, m0f, d1, m1f, inv_ws, wl, wh);
+        *reinterpret_cast<uint4 *>(&smem.g.w[buf][r_ld][c_lo_off]) = wl;
+        *reinterpret_cast<uint4 *>(&smem.g.w[buf][r_ld][c_hi_off]) = wh;
+        *reinterpret_cast<uint4 *>(&smem.g.x[buf][r_ld][c_lo_off]) = xl;
+        *reinterpret_cast<uint4 *>(&smem.g.x[buf][r_ld][c_hi_off]) = xh;
+    };
+
+    auto run_stage = [&](int buf, floatx8_t (&part)[4][2]) __attribute__((always_inline)) {
+        #pragma unroll
+        for (int kh = 0; kh < 4; ++kh) {
+            const int k_off = (kh ^ r_rd_swz) * 16 + lane_h * 8;
+            int32x2_mg a_f[4], b_f[2];
+            #pragma unroll
+            for (int mi = 0; mi < 4; ++mi) a_f[mi] = load_fp8x8_lds_mg(&smem.g.x[buf][wm * 64 + mi * 16 + lane_i][k_off]);
+            b_f[0] = load_fp8x8_lds_mg(&smem.g.w[buf][b_row0][k_off]);
+            b_f[1] = load_fp8x8_lds_mg(&smem.g.w[buf][b_row1][k_off]);
+            #pragma unroll
+            for (int mi = 0; mi < 4; ++mi) {
+                part[mi][0] = wmma_f32_16x16x16_fp8_mg(a_f[mi], b_f[0], part[mi][0]);
+                part[mi][1] = wmma_f32_16x16x16_fp8_mg(a_f[mi], b_f[1], part[mi][1]);
+            }
+        }
+    };
+
+    // Prologue: superblock 0, stage 0.
+    uint4 hdr = w_row ? *reinterpret_cast<const uint4 *>(&w_row[0]) : make_uint4(0, 0, 0, 0);
+    float w_amax = q4k_superblock_amax(hdr);
+    float inv_ws = fp8_inv_scale(w_amax);
+    if (h_ld == 0) {
+        w_sc_sh[0][r_ld] = fp8_scale(w_amax);
+        x_sc_sh[0][r_ld] = m_ok ? x_tbase[0].sc[r_ld] : 0.0f;
+    }
+    {
+        const uint4 qv = w_row ? load_u128_unaligned(w_row[0].qs + h_ld * 16) : make_uint4(0, 0, 0, 0);
+        const uint4 xl = m_ok ? *reinterpret_cast<const uint4 *>(&x_tbase[0].q[0][r_ld][h_ld * 16]) : make_uint4(0, 0, 0, 0);
+        const uint4 xh = m_ok ? *reinterpret_cast<const uint4 *>(&x_tbase[0].q[0][r_ld][32 + h_ld * 16]) : make_uint4(0, 0, 0, 0);
+        store_stage(0, hdr, 0, inv_ws, qv, xl, xh);
+    }
+    lds_barrier_mg();
+
+    #pragma nounroll
+    for (int ib = 0; ib < n_sb_k; ++ib) {
+        const int sbuf = ib & 1;
+        floatx8_t part[4][2];
+        #pragma unroll
+        for (int mi = 0; mi < 4; ++mi)
+            #pragma unroll
+            for (int ni = 0; ni < 2; ++ni)
+                part[mi][ni] = floatx8_t{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+
+        #pragma nounroll
+        for (int p4 = 0; p4 < 4; ++p4) {
+            const int buf = p4 & 1;
+            const bool last_p = (p4 == 3);
+            const int nib = last_p ? (ib + 1) : ib;
+            const int np4 = last_p ? 0 : (p4 + 1);
+            const bool has_next = (nib < n_sb_k);
+
+            uint4 nxl = make_uint4(0, 0, 0, 0), nxh = make_uint4(0, 0, 0, 0);
+            uint4 nhdr = hdr, nqv = make_uint4(0, 0, 0, 0);
+            float nxsc = 0.0f;
+            if (has_next) {
+                if (m_ok) {
+                    const Fp8Tile256 & xt = x_tbase[nib];
+                    nxl = *reinterpret_cast<const uint4 *>(&xt.q[np4][r_ld][h_ld * 16]);
+                    nxh = *reinterpret_cast<const uint4 *>(&xt.q[np4][r_ld][32 + h_ld * 16]);
+                    if (last_p && h_ld == 0) nxsc = xt.sc[r_ld];
+                }
+                if (w_row) {
+                    if (last_p) nhdr = *reinterpret_cast<const uint4 *>(&w_row[nib]);
+                    nqv = load_u128_unaligned(w_row[nib].qs + np4 * 32 + h_ld * 16);
+                }
+            }
+            run_stage(buf, part);
+            if (has_next) {
+                if (last_p) {
+                    hdr = nhdr;
+                    w_amax = q4k_superblock_amax(hdr);
+                    inv_ws = fp8_inv_scale(w_amax);
+                    if (h_ld == 0) {
+                        w_sc_sh[sbuf ^ 1][r_ld] = fp8_scale(w_amax);
+                        x_sc_sh[sbuf ^ 1][r_ld] = nxsc;
+                    }
+                }
+                store_stage(buf ^ 1, hdr, np4, inv_ws, nqv, nxl, nxh);
+                lds_barrier_mg();
+            }
+        }
+        // One rescale per 256 K: scale = W row scale (per lane column) x X row scale.
+        const float ws0 = w_sc_sh[sbuf][b_row0];
+        const float ws1 = w_sc_sh[sbuf][b_row1];
+        #pragma unroll
+        for (int mi = 0; mi < 4; ++mi) {
+            const int mb = wm * 64 + mi * 16 + lane_h * 8;
+            #pragma unroll
+            for (int l = 0; l < 8; ++l) {
+                const float xs = x_sc_sh[sbuf][mb + l];
+                acc[mi][0][l] += part[mi][0][l] * (ws0 * xs);
+                acc[mi][1][l] += part[mi][1][l] * (ws1 * xs);
+            }
+        }
+    }
+
+    if constexpr (GATE_UP) {
+        lds_barrier_mg(); // every wave is done with the stage buffers the epilogue overwrites
+        const int lc = wn * 16 + lane_i;
+        #pragma unroll
+        for (int mi = 0; mi < 4; ++mi) {
+            const int r_in = wm * 64 + mi * 16 + lane_h * 8;
+            #pragma unroll
+            for (int l = 0; l < 8; ++l) {
+                const float g = acc[mi][0][l];
+                const float u = acc[mi][1][l];
+                smem.h[r_in + l][lc] = (g / (1.0f + __expf(-g))) * u;
+            }
+        }
+        lds_barrier_mg();
+        // Wave wid quantizes rows [16 wid, 16 wid + 16): lane = 2 columns, one scale per row and 64 columns.
+        Fp8Tile64 & dst = H_out[static_cast<size_t>(m_tile) * (N >> 6) + n_tile];
+        #pragma unroll 4
+        for (int ri = 0; ri < 16; ++ri) {
+            const int r = wid * 16 + ri;
+            if (m0 + r >= M) break;
+            const float v0 = smem.h[r][lane * 2 + 0];
+            const float v1 = smem.h[r][lane * 2 + 1];
+            const float a = warp_max32(fmaxf(fabsf(v0), fabsf(v1)));
+            const float isc = fp8_inv_scale(a);
+            *reinterpret_cast<uint16_t *>(&dst.q[r][lane * 2]) = static_cast<uint16_t>(fp8_pack_lo(v0 * isc, v1 * isc));
+            if (lane == 0) dst.sc[r] = fp8_scale(a);
+        }
+    } else {
+        #pragma unroll
+        for (int ni = 0; ni < 2; ++ni) {
+            const int col_n = n0 + wn * 32 + ni * 16 + lane_i;
+            if (col_n >= N) continue;
+            #pragma unroll
+            for (int mi = 0; mi < 4; ++mi) {
+                const int mb = m0 + wm * 64 + mi * 16 + lane_h * 8;
+                #pragma unroll
+                for (int l = 0; l < 8; ++l)
+                    if (mb + l < M) Y[static_cast<size_t>(mb + l) * N + col_n] = acc[mi][ni][l];
+            }
+        }
+    }
+}
+
+// 64-blocked X (ffn_down over the gate/up kernel's Fp8Tile64 output): W and X scales per 64-K stage.
+__global__ __launch_bounds__(256) void k_gemm_fp8_b64_mg(
+    const block_q4_K * __restrict__ W,
+    const Fp8Tile64 * __restrict__ X_tiles,
+    float * __restrict__ Y,
+    int32_t M,
+    int32_t N,
+    int32_t K) {
+    __shared__ alignas(16) uint8_t x_sh[2][128][64];
+    __shared__ alignas(16) uint8_t w_sh[2][128][64];
+    __shared__ float x_sc_sh[2][128];
+    __shared__ float w_sc_sh[2][128];
+
+    const int tid    = threadIdx.x;
+    const int wid    = tid >> 5;
+    const int lane   = tid & 31;
+    const int lane_i = lane & 15;
+    const int lane_h = lane >> 4;
+    const int wm     = wid >> 2;
+    const int wn     = wid & 3;
+
+    int m_tile = 0, n_tile = 0;
+    fp8_tile_order(m_tile, n_tile);
+    const int m0 = m_tile * 128;
+    const int n0 = n_tile * 128;
+    if (m0 >= M || n0 >= N) return;
+
+    const int n_sb_k  = K >> 8;
+    const int n_pairs = n_sb_k * 4;
+    const int r_ld    = tid >> 1;
+    const int h_ld    = tid & 1;
+    const int gn      = n0 + r_ld;
+    const block_q4_K * w_row = (gn < N) ? (W + static_cast<size_t>(gn) * n_sb_k) : nullptr;
+    const bool m_ok = (m0 + r_ld < M);
+    const Fp8Tile64 * x_tbase = X_tiles + static_cast<size_t>(m_tile) * n_pairs;
+
+    const int r_ld_swz = (r_ld >> 1) & 3;
+    const int c_lo_off = (h_ld ^ r_ld_swz) * 16;
+    const int c_hi_off = ((2 + h_ld) ^ r_ld_swz) * 16;
+    const int r_rd_swz = (lane_i >> 1) & 3;
+    const int b_row0   = wn * 32 + lane_i;
+    const int b_row1   = wn * 32 + 16 + lane_i;
+
+    floatx8_t acc[4][2];
+    #pragma unroll
+    for (int mi = 0; mi < 4; ++mi)
+        #pragma unroll
+        for (int ni = 0; ni < 2; ++ni)
+            acc[mi][ni] = floatx8_t{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+
+    auto load_x = [&](int p_idx, uint4 & xl, uint4 & xh, float & xsc) __attribute__((always_inline)) {
+        if (m_ok) {
+            const Fp8Tile64 & xt = x_tbase[p_idx];
+            xl = *reinterpret_cast<const uint4 *>(&xt.q[r_ld][h_ld * 16]);
+            xh = *reinterpret_cast<const uint4 *>(&xt.q[r_ld][32 + h_ld * 16]);
+            xsc = (h_ld == 0) ? xt.sc[r_ld] : 0.0f;
+        } else {
+            xl = make_uint4(0, 0, 0, 0);
+            xh = make_uint4(0, 0, 0, 0);
+            xsc = 0.0f;
+        }
+    };
+
+    auto store_stage = [&](int buf, const uint4 & hdr, int p4, const uint4 & qv, const uint4 & xl, const uint4 & xh,
+                           float xsc) __attribute__((always_inline)) {
+        float d0, m0f, d1, m1f;
+        q4k_pair_scales_f32(hdr, p4, d0, m0f, d1, m1f);
+        const float w_amax = fmaxf(fmaxf(m0f, 15.0f * d0 - m0f), fmaxf(m1f, 15.0f * d1 - m1f));
+        const float inv_ws = fp8_inv_scale(w_amax);
+        uint4 wl, wh;
+        q4k_pair_to_fp8(qv, d0, m0f, d1, m1f, inv_ws, wl, wh);
+        *reinterpret_cast<uint4 *>(&w_sh[buf][r_ld][c_lo_off]) = wl;
+        *reinterpret_cast<uint4 *>(&w_sh[buf][r_ld][c_hi_off]) = wh;
+        *reinterpret_cast<uint4 *>(&x_sh[buf][r_ld][c_lo_off]) = xl;
+        *reinterpret_cast<uint4 *>(&x_sh[buf][r_ld][c_hi_off]) = xh;
+        if (h_ld == 0) {
+            x_sc_sh[buf][r_ld] = xsc;
+            w_sc_sh[buf][r_ld] = fp8_scale(w_amax);
+        }
+    };
+
+    auto run_stage = [&](int buf) __attribute__((always_inline)) {
+        const float ws0 = w_sc_sh[buf][b_row0];
+        const float ws1 = w_sc_sh[buf][b_row1];
+        int32x2_mg b0[4], b1[4];
+        #pragma unroll
+        for (int kh = 0; kh < 4; ++kh) {
+            const int k_off = (kh ^ r_rd_swz) * 16 + lane_h * 8;
+            b0[kh] = load_fp8x8_lds_mg(&w_sh[buf][b_row0][k_off]);
+            b1[kh] = load_fp8x8_lds_mg(&w_sh[buf][b_row1][k_off]);
+        }
+        #pragma unroll
+        for (int mi = 0; mi < 4; ++mi) {
+            const int rm = wm * 64 + mi * 16 + lane_i;
+            const int mb = wm * 64 + mi * 16 + lane_h * 8;
+            floatx8_t p0 = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+            floatx8_t p1 = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+            #pragma unroll
+            for (int kh = 0; kh < 4; ++kh) {
+                const int k_off = (kh ^ r_rd_swz) * 16 + lane_h * 8;
+                const int32x2_mg a = load_fp8x8_lds_mg(&x_sh[buf][rm][k_off]);
+                p0 = wmma_f32_16x16x16_fp8_mg(a, b0[kh], p0);
+                p1 = wmma_f32_16x16x16_fp8_mg(a, b1[kh], p1);
+            }
+            #pragma unroll
+            for (int l = 0; l < 8; ++l) {
+                const float xs = x_sc_sh[buf][mb + l];
+                acc[mi][0][l] += p0[l] * (ws0 * xs);
+                acc[mi][1][l] += p1[l] * (ws1 * xs);
+            }
+        }
+    };
+
+    uint4 hdr = w_row ? *reinterpret_cast<const uint4 *>(&w_row[0]) : make_uint4(0, 0, 0, 0);
+    {
+        const uint4 qv = w_row ? load_u128_unaligned(w_row[0].qs + h_ld * 16) : make_uint4(0, 0, 0, 0);
+        uint4 xl, xh;
+        float xsc;
+        load_x(0, xl, xh, xsc);
+        store_stage(0, hdr, 0, qv, xl, xh, xsc);
+    }
+    lds_barrier_mg();
+
+    #pragma nounroll
+    for (int p_idx = 0; p_idx < n_pairs; ++p_idx) {
+        const int buf = p_idx & 1;
+        const int np  = p_idx + 1;
+        uint4 nxl = make_uint4(0, 0, 0, 0), nxh = make_uint4(0, 0, 0, 0);
+        uint4 nhdr = hdr, nqv = make_uint4(0, 0, 0, 0);
+        float nxsc = 0.0f;
+        if (np < n_pairs) {
+            load_x(np, nxl, nxh, nxsc);
+            const int nib = np >> 2, np4 = np & 3;
+            if (w_row) {
+                if (np4 == 0) nhdr = *reinterpret_cast<const uint4 *>(&w_row[nib]);
+                nqv = load_u128_unaligned(w_row[nib].qs + np4 * 32 + h_ld * 16);
+            }
+        }
+        run_stage(buf);
+        if (np < n_pairs) {
+            hdr = nhdr;
+            store_stage(buf ^ 1, hdr, np & 3, nqv, nxl, nxh, nxsc);
+            lds_barrier_mg();
+        }
+    }
+
+    #pragma unroll
+    for (int ni = 0; ni < 2; ++ni) {
+        const int col_n = n0 + wn * 32 + ni * 16 + lane_i;
+        if (col_n >= N) continue;
+        #pragma unroll
+        for (int mi = 0; mi < 4; ++mi) {
+            const int mb = m0 + wm * 64 + mi * 16 + lane_h * 8;
+            #pragma unroll
+            for (int l = 0; l < 8; ++l)
+                if (mb + l < M) Y[static_cast<size_t>(mb + l) * N + col_n] = acc[mi][ni][l];
+        }
+    }
+}
+
+bool launch_gemm_fp8_q4k_multi(
+    hipStream_t stream,
+    const Q4KGemmSeg * segs,
+    int32_t n_segs,
+    const Fp8Tile256 * X,
+    int32_t M,
+    int32_t K) {
+    if (n_segs < 1 || n_segs > Q4KGemmSegs::kMax || !X || M <= 0 || K <= 0 || (K & 255) != 0) return false;
+    Q4KGemmSegs p{};
+    int32_t tiles = 0;
+    for (int32_t s = 0; s < n_segs; ++s) {
+        if (!segs[s].W || !segs[s].Y || segs[s].N <= 0) return false;
+        p.W[s] = segs[s].W;
+        p.Y[s] = segs[s].Y;
+        p.N[s] = segs[s].N;
+        tiles += (segs[s].N + 127) / 128;
+        p.tile_end[s] = tiles;
+    }
+    p.n_segs = n_segs;
+    k_gemm_fp8_b256_mg<false><<<dim3(tiles, (M + 127) / 128), dim3(256), 0, stream>>>(
+        p, nullptr, nullptr, nullptr, 0, X, M, K);
+    return true;
+}
+
+bool launch_gemm_fp8_q4k_gate_up_swiglu(
+    hipStream_t stream,
+    const void * W_gate_q4k,
+    const void * W_up_q4k,
+    const Fp8Tile256 * X,
+    Fp8Tile64 * H,
+    int32_t M,
+    int32_t N,
+    int32_t K) {
+    if (!W_gate_q4k || !W_up_q4k || !X || !H || M <= 0 || N <= 0 || (N & 63) != 0 || K <= 0 || (K & 255) != 0)
+        return false;
+    k_gemm_fp8_b256_mg<true><<<dim3(N / 64, (M + 127) / 128), dim3(256), 0, stream>>>(
+        Q4KGemmSegs{}, static_cast<const block_q4_K *>(W_gate_q4k), static_cast<const block_q4_K *>(W_up_q4k),
+        H, N, X, M, K);
+    return true;
+}
+
+bool launch_gemm_fp8_q4k_b64(
+    hipStream_t stream,
+    const void * W_q4k,
+    const Fp8Tile64 * X,
+    float * Y,
+    int32_t M,
+    int32_t N,
+    int32_t K) {
+    if (!W_q4k || !X || !Y || M <= 0 || N <= 0 || K <= 0 || (K & 255) != 0) return false;
+    k_gemm_fp8_b64_mg<<<dim3((N + 127) / 128, (M + 127) / 128), dim3(256), 0, stream>>>(
+        static_cast<const block_q4_K *>(W_q4k), X, Y, M, N, K);
+    return true;
+}
+
+
 #include "dflash_kernels.inl"
 
 } // namespace mg

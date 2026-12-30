@@ -251,13 +251,14 @@ class Server::Impl {
 public:
     Impl(ServerOptions options, Session& session, const Tokenizer& tokenizer, std::string model,
          std::size_t context, SpeculativeSession* spec)
-        : options_(std::move(options)), session_(session), spec_(spec),
+        : options_(std::move(options)), session_(&session), spec_(spec),
           telemetry_(model_info(options_.info, model, context, spec), std::move(options_.hardware_provider),
                      options_.hardware_cache),
           api_(tokenizer, std::move(model), context, std::move(options_.api_key)) {
         if (!options_.max_pending) throw std::invalid_argument("max_pending must be positive");
         api_.set_allowed_origins(std::move(options_.allowed_origins));
         api_.set_vision(options_.vision);
+        if (!options_.thinking.empty()) api_.set_thinking(options_.thinking);
         // Errors sent before a request is parsed carry the origin policy of a request without headers.
         unparsed_origin_ = api_.cors_origin({});
         api_.set_status_source([this] {
@@ -267,6 +268,22 @@ public:
                 pending = jobs_.size();
             }
             return telemetry_.snapshot(pending);
+        });
+    }
+
+    Impl(ServerOptions options, ModelKeeper& keeper)
+        : options_(std::move(options)), keeper_(&keeper), api_(keeper.model_name(), std::move(options_.api_key)) {
+        if (!options_.max_pending) throw std::invalid_argument("max_pending must be positive");
+        api_.set_allowed_origins(std::move(options_.allowed_origins));
+        unparsed_origin_ = api_.cors_origin({});
+        api_.set_context_source([this] { return keeper_->context(); });
+        api_.set_status_text([this] {
+            std::size_t pending;
+            {
+                std::lock_guard lock(mutex_);
+                pending = jobs_.size();
+            }
+            return keeper_->status(pending);
         });
     }
 
@@ -336,12 +353,15 @@ private:
     struct Job {
         std::unique_ptr<Connection> client;
         CompletionRequest request;
+        HttpRequest original; // Instead of the above with a ModelKeeper.
         std::string origin; // Access-Control-Allow-Origin for this client.
     };
 
     ServerOptions options_;
-    Session& session_;
-    SpeculativeSession* spec_;
+    // Either a session or a keeper.
+    Session* session_ = nullptr;
+    SpeculativeSession* spec_ = nullptr;
+    ModelKeeper* keeper_ = nullptr;
     ServerTelemetry telemetry_;
     OpenAiApi api_;
     std::string unparsed_origin_;
@@ -453,12 +473,16 @@ private:
             const auto socket = client->socket.id;
             std::string origin = unparsed_origin_;
             try {
-                auto read = read_request(socket, api_.max_body());
+                auto read = read_request(socket, keeper_ && options_.images ? http_max_image_body : api_.max_body());
                 if (auto* error = std::get_if<HttpResponse>(&read)) send_response(socket, *error, origin);
-                const auto* request = std::get_if<HttpRequest>(&read);
+                auto* request = std::get_if<HttpRequest>(&read);
                 if (!request || stopping_) continue;
                 origin = api_.cors_origin(*request);
-                auto prepared = api_.prepare(*request);
+                std::variant<HttpResponse, CompletionRequest> prepared{std::in_place_type<CompletionRequest>};
+                if (!keeper_) prepared = api_.prepare(*request);
+                else if (auto done = api_.answer(*request)) prepared = *std::move(done);
+                else if (request->path == "/v1/chat/tokenize" &&
+                         keeper_->pass(*request, [&](std::string_view data) { return send_all(socket, data); })) continue;
                 if (const auto* response = std::get_if<HttpResponse>(&prepared)) {
                     send_response(socket, *response, origin);
                     continue;
@@ -470,6 +494,7 @@ private:
                         // Allocate the queue entry before moving ownership of the socket under the lock.
                         auto& job = jobs_.emplace_back();
                         job.request = std::get<CompletionRequest>(std::move(prepared));
+                        if (keeper_) job.original = std::move(*request);
                         job.origin = origin;
                         job.client = std::move(client);
                     }
@@ -487,13 +512,26 @@ private:
             Job job;
             {
                 std::unique_lock lock(mutex_);
-                infer_ready_.wait(lock, [&] { return stopping_ || !jobs_.empty(); });
+                const auto called = [&] { return stopping_ || !jobs_.empty(); };
+                if (const auto end = keeper_ ? keeper_->deadline() : std::nullopt) {
+                    if (!infer_ready_.wait_until(lock, *end, called)) {
+                        lock.unlock();
+                        keeper_->unload();
+                        continue;
+                    }
+                } else infer_ready_.wait(lock, called);
                 if (stopping_) return;
                 job = std::move(jobs_.front());
                 jobs_.pop_front();
                 cancel_ = false;
             }
             const auto socket = job.client->socket.id;
+            if (keeper_) {
+                const auto pass_on = [&](std::string_view data) { return send_all(socket, data); };
+                if (const auto failure = keeper_->serve(job.original, pass_on, cancel_); failure && !cancel_)
+                    send_response(socket, *failure, job.origin);
+                continue;
+            }
             // Wait for any idle hardware sample before running the session on this worker.
             telemetry_.begin();
             ServerTurn turn;
@@ -510,10 +548,10 @@ private:
                         telemetry_.fail();
                         continue;
                     }
-                    api_.stream(session_, spec_, job.request, cancel_, send_chunk, &turn);
+                    api_.stream(*session_, spec_, job.request, cancel_, send_chunk, &turn);
                     produced = true;
                 } else {
-                    auto response = api_.complete(session_, spec_, job.request, cancel_, &turn);
+                    auto response = api_.complete(*session_, spec_, job.request, cancel_, &turn);
                     produced = true;
                     if (!cancel_) send_response(socket, response, job.origin);
                 }
@@ -535,6 +573,7 @@ private:
 Server::Server(ServerOptions options, Session& session, const Tokenizer& tokenizer, std::string model,
                std::size_t context, SpeculativeSession* spec)
     : impl_(std::make_unique<Impl>(std::move(options), session, tokenizer, std::move(model), context, spec)) {}
+Server::Server(ServerOptions options, ModelKeeper& keeper) : impl_(std::make_unique<Impl>(std::move(options), keeper)) {}
 Server::~Server() { impl_->stop(); }
 void Server::start(std::function<void()> initialize_worker) { impl_->start(std::move(initialize_worker)); }
 void Server::stop() { impl_->stop(); }

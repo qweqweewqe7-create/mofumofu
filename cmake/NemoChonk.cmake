@@ -2,6 +2,10 @@ set(nc backends/nemochonk)
 set(gpu_nc ${nc}/kernels.hip ${nc}/engine.hip)
 set_source_files_properties(${gpu_nc} PROPERTIES LANGUAGE CXX
   COMPILE_OPTIONS "-x;hip;${flags};-O3;-ffast-math;-fno-gpu-rdc")
+# The DFlash-2 drafter kernels and its host quantizers: no -ffast-math (exact RoPE angles at long positions, -INFINITY masks,
+# the rounding of the CPU references in dflash_policy.hpp).
+set_source_files_properties(${nc}/dflash_kernels.hip PROPERTIES LANGUAGE CXX
+  COMPILE_OPTIONS "-x;hip;${flags};-O3;-fno-gpu-rdc")
 
 add_library(nemochonk_cpu_mxfp4 STATIC
   ${nc}/mxfp4_cpu.cpp
@@ -15,10 +19,11 @@ set_source_files_properties(${nc}/mxfp4_cpu_avx512.cpp PROPERTIES
 target_compile_features(nemochonk_cpu_mxfp4 PUBLIC cxx_std_20)
 target_include_directories(nemochonk_cpu_mxfp4 PUBLIC ${nc})
 
-add_library(nemochonk_backend STATIC ${gpu_nc})
+add_library(nemochonk_backend STATIC ${gpu_nc} ${nc}/dflash_kernels.hip)
 target_compile_features(nemochonk_backend PUBLIC cxx_std_20)
 target_include_directories(nemochonk_backend PUBLIC ${nc})
-target_link_libraries(nemochonk_backend PUBLIC nemochonk_cpu_mxfp4 gemma_backend rdna4 hip::host)
+# generic_decoder_backend: the Q4_0 / Q8_0 GEMV of the DFlash-2 drafter (backends/generic/gemv.hip).
+target_link_libraries(nemochonk_backend PUBLIC nemochonk_cpu_mxfp4 generic_decoder_backend gemma_backend rdna4 hip::host)
 target_compile_definitions(nemochonk_backend PUBLIC
   __HIP_PLATFORM_AMD__ NOMINMAX _CRT_SECURE_NO_WARNINGS WIN32_LEAN_AND_MEAN)
 
@@ -32,4 +37,12 @@ if(BUILD_TESTING)
     set_tests_properties(nemochonk_cpu PROPERTIES
       ENVIRONMENT_MODIFICATION "${mofu_rocm_env}")
   endif()
+
+  add_executable(nemochonk_verify_gpu_test EXCLUDE_FROM_ALL tests/nemochonk_verify_gpu_test.cpp)
+  target_compile_features(nemochonk_verify_gpu_test PRIVATE cxx_std_20)
+  target_link_libraries(nemochonk_verify_gpu_test PRIVATE nemochonk_backend rdna_inference)
+
+  add_executable(nemochonk_df2_gpu_test EXCLUDE_FROM_ALL tests/nemochonk_df2_gpu_test.cpp)
+  target_compile_features(nemochonk_df2_gpu_test PRIVATE cxx_std_20)
+  target_link_libraries(nemochonk_df2_gpu_test PRIVATE nemochonk_backend rdna_inference)
 endif()

@@ -1,6 +1,7 @@
 #include <rdna4/tokenizer.hpp>
 #include <algorithm>
 #include <charconv>
+#include <cstdlib>
 #include <stdexcept>
 #include <utility>
 
@@ -8,7 +9,7 @@ namespace rdna4 {
 namespace {
 enum class Template { Gemma, Gemma4, ChatML, Llama3, DeepSeek, Mistral, Mistral15, Muse, Inkling2 };
 
-Template select(std::string_view jinja, std::string_view family) {
+std::optional<Template> find_template(std::string_view jinja, std::string_view family) {
     const auto has = [&](std::string_view marker) { return jinja.find(marker) != jinja.npos; };
     if (has("<|message_model|>") && has("<|content_text|>")) return Template::Inkling2;
     if (has("<|turn>")) return Template::Gemma4;
@@ -25,6 +26,11 @@ Template select(std::string_view jinja, std::string_view family) {
     if (family.starts_with("llama")) return Template::Llama3;
     if (family.starts_with("mistral") || family.starts_with("nemochonk") || family.starts_with("muse"))
         return Template::Mistral;
+    return {};
+}
+
+Template select(std::string_view jinja, std::string_view family) {
+    if (const auto found = find_template(jinja, family)) return *found;
     throw std::invalid_argument("unsupported chat template; use --no-chat-template for raw text");
 }
 
@@ -87,6 +93,13 @@ Conversation split_system(std::span<const ChatMessage> messages, std::string_vie
     }
     out.turns = messages;
     return out;
+}
+
+// The last message of the user, or turns.size().
+std::size_t last_question(std::span<const ChatMessage> turns) {
+    for (auto i = turns.size(); i--;)
+        if (turns[i].role == "user") return i;
+    return turns.size();
 }
 
 // Gemma writes schemas and arguments in a notation of its own: bare keys, strings between <|"|> marks.
@@ -193,12 +206,12 @@ std::string gemma_properties(const Object& properties) {
     return out;
 }
 
-std::string gemma_tools_chat(std::span<const ChatMessage> messages, std::span<const Value> tools,
-                             bool add_assistant, bool empty_thought, std::size_t* assistant_begin) {
+std::string gemma_tools_chat(std::span<const ChatMessage> messages, std::span<const Value> tools, std::string_view jinja,
+                             bool add_assistant, bool thinking, std::size_t* assistant_begin) {
     const auto [system, turns] = split_system(messages, "\n\n");
     std::string out = "<bos>";
-    if (!system.empty() || !tools.empty()) {
-        out += "<|turn>system\n" + system;
+    if (!system.empty() || !tools.empty() || thinking) {
+        out += "<|turn>system\n" + std::string(thinking ? "<|think|>\n" : "") + system;
         for (const auto& tool : tools) {
             const auto& function = function_of(tool);
             out += "<|tool>declaration:" + name_of(tool) + "{description:" + gemma_string(description_of(&function));
@@ -214,7 +227,8 @@ std::string gemma_tools_chat(std::span<const ChatMessage> messages, std::span<co
         }
         out += "<turn|>\n";
     }
-    // Calls, their answers and the text that follows make up one model turn.
+    // Calls, their answers and the text that follows make up one model turn. Its thoughts stay until the next question.
+    const auto question = last_question(turns);
     bool open = false;
     for (std::size_t i = 0; i < turns.size(); ++i) {
         const auto& m = turns[i];
@@ -227,6 +241,8 @@ std::string gemma_tools_chat(std::span<const ChatMessage> messages, std::span<co
             open = false;
         }
         if (!open) out += "<|turn>" + std::string(m.role == "assistant" ? "model" : m.role) + "\n";
+        if (m.reasoning && !m.reasoning->empty() && !m.calls.empty() && (question == turns.size() || i > question))
+            out += "<|channel>thought\n" + *m.reasoning + "\n<channel|>";
         out += trim(m.content);
         for (const auto& call : m.calls) out += "<|tool_call>call:" + call.name + gemma_value(arguments_of(call)) + "<tool_call|>";
         open = m.role == "assistant" && !m.calls.empty();
@@ -238,7 +254,9 @@ std::string gemma_tools_chat(std::span<const ChatMessage> messages, std::span<co
     if (assistant_begin) *assistant_begin = out.size();
     if (add_assistant && !open) {
         out += "<|turn>model\n";
-        if (empty_thought) out += "<|channel>thought\n<channel|>";
+        if (!thinking && jinja.find("<|channel>thought") != jinja.npos) out += "<|channel>thought\n<channel|>";
+    } else if (add_assistant && thinking && jinja.find("'tool_response' and enable_thinking") != jinja.npos) {
+        out += "<|channel>thought\n";
     }
     return out;
 }
@@ -273,6 +291,18 @@ bool qwen35_template(std::string_view jinja) {
            (has(qwen35_on) || has(qwen35_off)) && !has("<|im_start|>tool");
 }
 
+// What Qwen3.8 tells the model about its effort. Medium goes without a word.
+constexpr std::string_view qwen38_xhigh = "Reasoning effort is set to xhigh. Please think carefully through the task, validate key "
+    "assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.";
+constexpr std::string_view qwen38_low = "Reasoning effort is set to low. Keep your thinking brief and focused, moving directly "
+    "to the conclusion without unnecessary elaboration.";
+
+// Of the templates above, the one of Qwen3.8 also has levels and keeps the thoughts about earlier questions.
+bool qwen38_template(std::string_view jinja) {
+    const auto has = [&](std::string_view marker) { return jinja.find(marker) != jinja.npos; };
+    return has(qwen38_xhigh) && has(qwen38_low) && has("preserve_thinking is undefined or preserve_thinking is true");
+}
+
 // An argument as Jinja prints it: lists and objects as JSON, other values as Python writes them.
 std::string python_text(const Value& value) {
     if (const auto* flag = value.get_if<bool>()) return *flag ? "True" : "False";
@@ -280,14 +310,17 @@ std::string python_text(const Value& value) {
     return plain(value);
 }
 
-std::string qwen35_chat(std::span<const ChatMessage> messages, std::span<const Value> tools,
-                        bool add_assistant, bool thinking, std::size_t* assistant_begin) {
+std::string qwen35_chat(std::span<const ChatMessage> messages, std::span<const Value> tools, bool keep_thoughts,
+                        bool add_assistant, std::string_view level, std::size_t* assistant_begin) {
     const auto [system, turns] = split_system(messages, "\n");
+    const auto effort = level == "xhigh" ? qwen38_xhigh : level == "low" ? qwen38_low : std::string_view{};
     std::string out;
     if (!tools.empty()) {
         std::string list;
         for (const auto& tool : tools) list += json::serialize(tool, true) + "\n";
-        out = "<|im_start|>system\n" + xml_tools(list, system) + "<|im_end|>\n";
+        out = "<|im_start|>system\n" + std::string(effort) + (effort.empty() ? "" : "\n\n") + xml_tools(list, system) + "<|im_end|>\n";
+    } else if (!effort.empty()) {
+        out = "<|im_start|>system\n" + std::string(effort) + (system.empty() ? "" : "\n\n") + system + "<|im_end|>\n";
     } else if (turns.size() < messages.size()) out = "<|im_start|>system\n" + system + "<|im_end|>\n";
     // Thoughts are kept from the last question on, so while the model works on it with tools. Answers of tools that a client
     // sends as the user are no question.
@@ -316,7 +349,7 @@ std::string qwen35_chat(std::span<const ChatMessage> messages, std::span<const V
                 content.remove_prefix(std::min(content.find_first_not_of('\n'), content.size()));
             }
             out += "<|im_start|>assistant\n";
-            if (i > question) out.append("<think>\n").append(trim(reasoning)).append("\n</think>\n\n");
+            if (keep_thoughts || i > question) out.append("<think>\n").append(trim(reasoning)).append("\n</think>\n\n");
             out += content;
             for (const auto& call : m.calls) {
                 if (&call != &m.calls.front()) out += '\n';
@@ -333,7 +366,7 @@ std::string qwen35_chat(std::span<const ChatMessage> messages, std::span<const V
         } else throw std::invalid_argument("chat roles must be system, user, assistant or tool");
     }
     if (assistant_begin) *assistant_begin = out.size();
-    if (add_assistant) out += thinking ? "<|im_start|>assistant\n<think>\n" : "<|im_start|>assistant\n<think>\n\n</think>\n\n";
+    if (add_assistant) out += level != "off" ? "<|im_start|>assistant\n<think>\n" : "<|im_start|>assistant\n<think>\n\n</think>\n\n";
     return out;
 }
 
@@ -343,13 +376,16 @@ std::string hermes_call(const ToolCall& call) {
 }
 
 std::string chatml_tools_chat(std::span<const ChatMessage> messages, std::span<const Value> tools, std::string_view jinja,
-                              ReplyStyle style, bool add_assistant, std::size_t* assistant_begin) {
+                              ReplyStyle style, bool add_assistant, std::string_view level, std::size_t* assistant_begin) {
     // Qwen4 has a tool role and declares tools in front of the client's system message; others merge the two.
     const bool tool_role = jinja.find("<|im_start|>tool") != jinja.npos;
     const bool xml = style == ReplyStyle::QwenXml;
-    std::string thought;
-    if (jinja.find("<think>\\n\\n</think>") != jinja.npos) thought = "<think>\n\n</think>\n\n";
-    else if (jinja.find("'<think>'") != jinja.npos) thought = "<think></think>";
+    std::string_view open, close;
+    if (jinja.find("<think>\\n\\n</think>") != jinja.npos) open = "<think>\n", close = "\n</think>\n\n";
+    else if (jinja.find("'<think>'") != jinja.npos) open = "<think>", close = "</think>";
+    const auto thought = [&](const std::optional<std::string>& text) {
+        return std::string(open).append(open.empty() || !text ? std::string_view{} : trim(*text)).append(close);
+    };
     const auto [system, turns] = split_system(messages, "\n");
     std::string list;
     for (const auto& tool : tools) list += json::serialize(tool, true) + "\n";
@@ -358,7 +394,7 @@ std::string chatml_tools_chat(std::span<const ChatMessage> messages, std::span<c
         out.append("<|im_start|>").append(role).append("\n").append(content).append("<|im_end|>\n");
     };
     if (tool_role) {
-        std::string head = "Reasoning effort is set to off.";
+        std::string head = "Reasoning effort is set to " + std::string(level.empty() ? "off" : level) + ".";
         if (!tools.empty())
             head += "\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided "
                     "with function signatures within <tools></tools> XML tags:\n<tools>\n" + list +
@@ -391,21 +427,26 @@ std::string chatml_tools_chat(std::span<const ChatMessage> messages, std::span<c
                 if (!tool_role && (n || !body.empty())) body += n || !xml ? "\n" : "\n\n";
                 body += xml ? xml_call(m.calls[n]) : hermes_call(m.calls[n]);
             }
-            turn("assistant", thought + body);
+            turn("assistant", thought(m.reasoning) + body);
         } else turn(m.role, m.content);
     }
     if (assistant_begin) *assistant_begin = out.size();
-    if (add_assistant) out += "<|im_start|>assistant\n" + thought;
+    if (add_assistant) out.append("<|im_start|>assistant\n").append(open).append(level.empty() || level == "off" ? close : std::string_view{});
     return out;
 }
 
-std::string mistral_tools_chat(std::span<const ChatMessage> messages, std::span<const Value> tools) {
+// Mistral's settings, which stand in front of the conversation.
+std::string mistral_settings(std::string_view level) {
+    return R"([MODEL_SETTINGS]{"reasoning_effort": ")" + std::string(level.empty() ? "high" : level) + R"("}[/MODEL_SETTINGS])";
+}
+
+std::string mistral_tools_chat(std::span<const ChatMessage> messages, std::span<const Value> tools, std::string_view level) {
     const auto [system, turns] = split_system(messages, "\n\n");
     std::string out = "<s>";
     if (!system.empty()) out += "[SYSTEM_PROMPT]" + system + "[/SYSTEM_PROMPT]";
     if (!tools.empty())
         out += "[AVAILABLE_TOOLS]" + json::serialize(json::Array(tools.begin(), tools.end()), true) + "[/AVAILABLE_TOOLS]";
-    out += R"([MODEL_SETTINGS]{"reasoning_effort": "high"}[/MODEL_SETTINGS])";
+    out += mistral_settings(level);
     for (const auto& m : turns) {
         if (m.role == "tool") out += "[TOOL_RESULTS]" + m.content + "[/TOOL_RESULTS]";
         else if (m.role == "assistant") {
@@ -435,7 +476,12 @@ std::string muse_text(std::string_view text) {
     return out.append(text);
 }
 
-std::string muse_tools_chat(std::span<const ChatMessage> messages, std::span<const Value> tools, bool add_assistant) {
+// Off is not a level of the template: the prompt opens the answer, and the strength is that of low.
+constexpr std::pair<std::string_view, std::string_view> muse_strengths[] = {{"off", "8"}, {"low", "8"}, {"medium", "32"},
+                                                                          {"high", "256"}, {"xhigh", "512"}};
+
+std::string muse_tools_chat(std::span<const ChatMessage> messages, std::span<const Value> tools, bool add_assistant,
+                            std::string_view level, std::size_t* assistant_begin) {
     const auto [system, turns] = split_system(messages, "\n\n");
     std::string out = "<|begin_of_text|><|start|>system<|message|>You are an open source large language model trained by "
                       "Meta Superintelligence Labs\n\nKnowledge cutoff: 2026-02-28.\n\n";
@@ -471,9 +517,11 @@ std::string muse_tools_chat(std::span<const ChatMessage> messages, std::span<con
                "message. To invoke multiple tools in parallel, emit them across separate messages in the same assistant turn, "
                "one per message.\n\n";
     }
-    out += "Reasoning strength: 8.\n\nUse the appropriate recipient for each message:\n\n"
+    std::string_view strength = "8";
+    for (const auto& [name, value] : muse_strengths) if (level == name) strength = value;
+    out.append("Reasoning strength: ").append(strength).append(".\n\nUse the appropriate recipient for each message:\n\n"
            "- \"self\": private reasoning and tool planning.\n- \"commentary\": user-visible intermediate updates while the "
-           "assistant will continue working, including messages sent to the user before or between tool calls.\n";
+           "assistant will continue working, including messages sent to the user before or between tool calls.\n");
     std::vector<std::string> recipients{"\"self\"", "\"commentary\""};
     if (!tools.empty()) {
         out += "- \"tool\" or \"[tool name]\": the name of the tool to call.\n";
@@ -498,6 +546,8 @@ std::string muse_tools_chat(std::span<const ChatMessage> messages, std::span<con
     for (std::size_t i = 0; i < turns.size(); ++i) {
         const auto& m = turns[i];
         const auto content = muse_text(m.content);
+        if (m.role == "assistant" && m.reasoning && !m.reasoning->empty())
+            out += "<|start|>assistant to=self<|message|>" + muse_text(*m.reasoning) + "<|eom|>";
         if (m.role == "tool") {
             out += "<|start|>tool " + muse_text(m.name) + "<|message|><tool_output name=\"" + quoted(m.name) + "\">\n" +
                    content + "\n</tool_output><|eot|>";
@@ -513,19 +563,25 @@ std::string muse_tools_chat(std::span<const ChatMessage> messages, std::span<con
                 out += "</atem:invoke>\n</atem:function_calls>";
                 out += &call != &m.calls.back() || more ? "<|eom|>" : "<|eot|>";
             }
-        } else {
+        } else if (m.role != "assistant" || !content.empty() || !m.reasoning || m.reasoning->empty()) {
             out += "<|start|>" + m.role + (m.role == "assistant" ? " to=user" : "") + "<|message|>" + content + "<|eot|>";
         }
     }
+    if (assistant_begin) *assistant_begin = out.size();
     if (add_assistant) out += "<|start|>assistant";
     return out;
 }
 
 std::string deepseek_tools_chat(std::span<const ChatMessage> messages, std::span<const Value> tools, bool add_assistant,
-                               std::size_t* assistant_begin) {
+                               std::string_view level, std::size_t* assistant_begin) {
     const auto [system, turns] = split_system(messages, "\n\n");
+    const bool thinking = !level.empty() && level != "off";
     std::string out = "<｜begin▁of▁sentence｜>";
-    if (!system.empty() || !tools.empty()) out += "<｜System｜>" + system;
+    if (!system.empty() || !tools.empty() || thinking) out += "<｜System｜>";
+    if (thinking)
+        out += "Reasoning Effort: " + std::string(level == "low" ? "50" : level == "max" ? "100" : "75") +
+               " (range 1-100, the higher the value, the more thorough the reasoning)\n\n";
+    out += system;
     if (!tools.empty()) {
         out += "\n\n## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by "
                "writing a \"<｜DSML｜ calls>\" block like the following:\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"$TOOL_NAME\">\n"
@@ -539,10 +595,16 @@ std::string deepseek_tools_chat(std::span<const ChatMessage> messages, std::span
         for (const auto& tool : tools) out += json::serialize(function_of(tool), true) + (&tool == &tools.back() ? "" : "\n");
         out += "\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n";
     }
+    // Thoughts about earlier questions stay only beside tools.
+    std::size_t question = 0;
+    for (std::size_t i = 0; i < turns.size(); ++i)
+        if (turns[i].role == "user" || turns[i].role == "system") question = i;
     for (std::size_t i = 0; i < turns.size(); ++i) {
         const auto& m = turns[i];
         if (m.role == "assistant") {
-            out += "<｜Assistant｜></think>" + m.content;
+            out += "<｜Assistant｜>";
+            if (thinking && (!tools.empty() || i > question)) out += "<think>" + m.reasoning.value_or("");
+            out += "</think>" + m.content;
             if (!m.calls.empty()) {
                 out += "\n\n<｜DSML｜ calls>\n";
                 for (const auto& call : m.calls) {
@@ -564,9 +626,10 @@ std::string deepseek_tools_chat(std::span<const ChatMessage> messages, std::span
         out += m.role == "tool" ? "<tool_result>" + m.content + "</tool_result>" : m.content;
     }
     if (assistant_begin) *assistant_begin = out.size();
-    if (add_assistant) out += "<｜Assistant｜></think>";
+    if (add_assistant) out += thinking ? "<｜Assistant｜><think>" : "<｜Assistant｜></think>";
     return out;
 }
+
 // Keeps text from outside from spelling a control token: "<|name|>" becomes "< |name|>". Any other "<|" stays.
 std::string inkling_text(std::string_view text) {
     std::string out;
@@ -606,10 +669,9 @@ std::string effort_text(double effort) {
 }
 
 // The prompt ends with the last message: the model writes the header of its reply, with or without a thought.
-std::string inkling_chat(std::span<const ChatMessage> messages, std::span<const Value> tools, std::optional<double> effort,
+std::string inkling_chat(std::span<const ChatMessage> messages, std::span<const Value> tools, double level,
                          std::size_t* assistant_begin) {
     constexpr std::string_view end = "<|end_message|>";
-    const double level = effort.value_or(0.9);
     if (!(level >= 0 && level <= 0.99)) throw std::invalid_argument("reasoning_effort must be in [0.0, 0.99]");
     std::string out;
     if (!tools.empty()) {
@@ -657,6 +719,58 @@ double thinking_effort(std::string_view level) {
     throw std::invalid_argument("unknown reasoning_effort: " + std::string(level));
 }
 
+ThinkingLevels thinking_levels(std::string_view jinja, std::string_view family) {
+    const auto has = [&](std::string_view marker) { return jinja.find(marker) != jinja.npos; };
+    // Without a word about it Qwen3.8 thinks as much as at medium, though its template would ask for xhigh.
+    if (qwen35_template(jinja) && qwen38_template(jinja)) return {{"off", "low", "medium", "xhigh"}, "medium", "medium"};
+    if (qwen35_template(jinja)) return {{"off", "on"}, has(qwen35_off) ? "on" : "off", "on"};
+    const auto type = find_template(jinja, family);
+    if (!type || family == "qwen35" || family == "qwen35moe") return {}; // Raw prompts still work.
+    switch (*type) {
+    case Template::Inkling2: return {{"none", "minimal", "low", "medium", "high", "xhigh"}, "high", "high"};
+    case Template::Gemma4:
+        if (has("<|think|>") && has("enable_thinking")) return {{"off", "on"}, "off", "on"};
+        break;
+    case Template::ChatML:
+        if (has("('xhigh', 'high', 'low', 'off')") && has("'<think>'") && has("<|im_start|>tool"))
+            return {{"off", "low", "high", "xhigh"}, "off", "high"};
+        break;
+    case Template::Mistral15:
+        if (has("['low', 'high', 'max']")) return {{"low", "high", "max"}, "high", "high"};
+        break;
+    case Template::Muse:
+        if (has("{'low': 8, 'medium': 32, 'high': 256, 'xhigh': 512}")) return {{"off", "low", "medium", "high", "xhigh"}, "off", "xhigh"};
+        break;
+    case Template::DeepSeek:
+        if (has("thinking_mode") && has("DSML") && has("(range 1-100, the higher the value")) return {{"off", "low", "high", "max"}, "off", "high"};
+        break;
+    default: break;
+    }
+    return {};
+}
+
+std::string_view ThinkingLevels::nearest(std::string_view wish) const {
+    const auto rank = [](std::string_view name) {
+        constexpr std::string_view order[] = {"none", "minimal", "low", "medium", "high", "xhigh", "max"};
+        return int(std::ranges::find(order, name == "off" ? "none" : name) - std::begin(order));
+    };
+    if (names.empty()) return {};
+    if (const auto exact = std::ranges::find(names, wish); exact != names.end()) return *exact;
+    if (wish == "on") return on;
+    const int wanted = rank(wish);
+    if (wanted == 7) throw std::invalid_argument("unknown reasoning effort: " + std::string(wish));
+    if (!wanted) return names.front();
+    std::string_view best = on;
+    int distance = 99;
+    for (const auto name : names) {
+        const int there = rank(name);
+        if (!there || there == 7 || std::abs(there - wanted) > distance) continue;
+        distance = std::abs(there - wanted); // Of two that are equally far the higher one, as Qwen3.8 reads high as xhigh.
+        best = name;
+    }
+    return best;
+}
+
 ReplyStyle reply_style(std::string_view jinja, std::string_view family) {
     const auto has = [&](std::string_view marker) { return jinja.find(marker) != jinja.npos; };
     switch (select(jinja, family)) {
@@ -677,32 +791,51 @@ ReplyStyle reply_style(const Tokenizer& tokenizer) {
 
 std::string format_chat(std::span<const ChatMessage> messages, std::string_view jinja,
                         std::string_view family, bool add_assistant, std::span<const Value> tools,
-                        std::size_t* assistant_begin, std::optional<double> effort, std::optional<bool> thinking) {
+                        std::size_t* assistant_begin, std::optional<double> effort, std::string_view level) {
+    if (!level.empty()) {
+        const auto levels = thinking_levels(jinja, family);
+        if (std::ranges::find(levels.names, level) == levels.names.end())
+            throw std::invalid_argument("this model's chat template has no thinking level " + std::string(level));
+    }
     if (qwen35_template(jinja))
-        return qwen35_chat(messages, tools, add_assistant, thinking.value_or(jinja.find(qwen35_off) != jinja.npos), assistant_begin);
+        return qwen35_chat(messages, tools, qwen38_template(jinja), add_assistant,
+                           !level.empty() ? level : jinja.find(qwen35_off) != jinja.npos ? "on" : "off", assistant_begin);
     // Another template with this architecture would lose its rules for thoughts without a word.
     if (family == "qwen35" || family == "qwen35moe")
         throw std::invalid_argument("unsupported Qwen3.5 chat template; use --no-chat-template for raw text");
     const auto type = select(jinja, family);
-    if (type == Template::Inkling2) return inkling_chat(messages, tools, effort, assistant_begin);
+    if (type == Template::Inkling2) {
+        auto out = inkling_chat(messages, tools, effort ? *effort : thinking_effort(level.empty() ? "high" : level), assistant_begin);
+        // The model thinks even at effort 0. Opening its answer prevents that. With tools it has to be free to call one.
+        if (add_assistant && level == "none" && !(effort && *effort > 0) && tools.empty()) out += "<|message_model|><|content_text|>";
+        return out;
+    }
+    const bool thinking = !level.empty() && level != "off";
+    // Without tools and thoughts the prompt opens the message to the user, also behind the answer to an earlier call. Otherwise
+    // the model picks the recipient, and ReplyParser reads the header.
+    const auto muse_chat = [&] {
+        return muse_tools_chat(messages, tools, add_assistant, level, assistant_begin) +
+               (add_assistant && tools.empty() && !thinking ? " to=user<|message|>" : "");
+    };
     if (!tools.empty() || std::ranges::any_of(messages, [](const ChatMessage& m) { return m.role == "tool" || !m.calls.empty(); })) {
         switch (const auto style = reply_style(jinja, family)) {
         case ReplyStyle::Gemma:
-            return gemma_tools_chat(messages, tools, add_assistant, jinja.find("<|channel>thought") != jinja.npos, assistant_begin);
+            return gemma_tools_chat(messages, tools, jinja, add_assistant, thinking, assistant_begin);
         case ReplyStyle::QwenXml:
-        case ReplyStyle::HermesJson: return chatml_tools_chat(messages, tools, jinja, style, add_assistant, assistant_begin);
-        case ReplyStyle::Mistral: return mistral_tools_chat(messages, tools);
-        case ReplyStyle::Muse: return muse_tools_chat(messages, tools, add_assistant);
-        case ReplyStyle::DeepSeek: return deepseek_tools_chat(messages, tools, add_assistant, assistant_begin);
+        case ReplyStyle::HermesJson: return chatml_tools_chat(messages, tools, jinja, style, add_assistant, level, assistant_begin);
+        case ReplyStyle::Mistral: return mistral_tools_chat(messages, tools, level);
+        case ReplyStyle::Muse: return muse_chat();
+        case ReplyStyle::DeepSeek: return deepseek_tools_chat(messages, tools, add_assistant, level, assistant_begin);
         case ReplyStyle::Inkling2: break; // Returned above.
         case ReplyStyle::Plain: throw std::invalid_argument("this model's chat template has no tool calls");
         }
     }
     // These two always have a system message of their own. An answer of Muse starts behind its private reasoning.
     if (type == Template::ChatML && jinja.find("Reasoning effort is set to ") != jinja.npos)
-        return chatml_tools_chat(messages, tools, jinja, reply_style(jinja, family), add_assistant, assistant_begin);
-    if (type == Template::Muse) return muse_tools_chat(messages, tools, add_assistant) + (add_assistant ? " to=user<|message|>" : "");
-    const bool deepseek_chat = type == Template::DeepSeek && jinja.find("thinking_mode") != jinja.npos;
+        return chatml_tools_chat(messages, tools, jinja, reply_style(jinja, family), add_assistant, level, assistant_begin);
+    if (type == Template::Muse) return muse_chat();
+    if (type == Template::Gemma4 && thinking) return gemma_tools_chat(messages, tools, jinja, add_assistant, true, assistant_begin);
+    if (type == Template::DeepSeek && jinja.find("thinking_mode") != jinja.npos) return deepseek_tools_chat(messages, tools, add_assistant, level, assistant_begin);
     std::string out;
     std::string system;
     if (type == Template::Llama3) out = "<|begin_of_text|>";
@@ -715,7 +848,7 @@ std::string format_chat(std::span<const ChatMessage> messages, std::string_view 
             out += "[SYSTEM_PROMPT]" + messages.front().content + "[/SYSTEM_PROMPT]";
             messages = messages.subspan(1);
         }
-        out += R"([MODEL_SETTINGS]{"reasoning_effort": "high"}[/MODEL_SETTINGS])";
+        out += mistral_settings(level);
     }
     const auto header = [&](std::string_view role) {
         switch (type) {
@@ -737,10 +870,7 @@ std::string format_chat(std::span<const ChatMessage> messages, std::string_view 
             break;
         case Template::DeepSeek:
             if (role == "user") out += "<｜User｜>";
-            if (role == "assistant") {
-                out += "<｜Assistant｜>";
-                if (deepseek_chat) out += "</think>";
-            }
+            if (role == "assistant") out += "<｜Assistant｜>";
             break;
         default: break;
         }
@@ -801,7 +931,7 @@ std::string format_chat(std::span<const ChatMessage> messages, std::string_view 
 
 std::string format_chat(const Tokenizer& tokenizer, std::span<const ChatMessage> messages, bool add_assistant,
                         std::span<const Value> tools, std::size_t* assistant_begin, std::optional<double> effort,
-                        std::optional<bool> thinking) {
-    return format_chat(messages, tokenizer.chat_template(), tokenizer.architecture(), add_assistant, tools, assistant_begin, effort, thinking);
+                        std::string_view level) {
+    return format_chat(messages, tokenizer.chat_template(), tokenizer.architecture(), add_assistant, tools, assistant_begin, effort, level);
 }
 } // namespace rdna4

@@ -360,22 +360,38 @@ __global__ __launch_bounds__(256) void k_topk_batch(const float* __restrict__ lo
     if (m < M) choose(logits + std::size_t(m) * kExperts, bias, scale, ids + m * kActive, weights + m * kActive, nullptr);
 }
 
-// One workgroup lists the routes of each expert in order. Its 32 waves share the experts.
+// One workgroup lists the routes of each expert in order, 1024 routes at a time. The place of a route follows the routes of
+// its expert in the blocks before, in the waves before and in the lanes below.
 __global__ __launch_bounds__(1024) void k_route_build(const std::int32_t* __restrict__ ids, int M, std::int32_t* __restrict__ perm,
                                                       RouteTile* __restrict__ tiles, std::int32_t* __restrict__ n_tiles,
                                                       std::int32_t* __restrict__ counts) {
-    __shared__ int count[kExperts], offset[kExperts];
-    const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5, total = M * kActive;
-    for (int e = wave; e < kExperts; e += 32) {
-        int n = 0;
-        for (int base = 0; base < total; base += 32) {
-            const int r = base + lane;
-            n += __popc(std::uint32_t(__ballot(r < total && ids[r] == e)));
+    __shared__ int count[kExperts], offset[kExperts], in_block[kExperts];
+    __shared__ int before[32][kExperts]; // Routes of each expert in the waves before, in this block.
+    const int t = threadIdx.x, lane = t & 31, wave = t >> 5, total = M * kActive;
+    const std::uint32_t below = (1u << lane) - 1u;
+    // The route of this lane, and the lanes of the wave with the same expert.
+    const auto route = [&](int base, int& e, std::uint32_t& same) __attribute__((always_inline)) {
+        const int r = base + t;
+        e = r < total ? ids[r] : -1;
+        const bool valid = std::uint32_t(e) < std::uint32_t(kExperts); // Others never had a place.
+        same = std::uint32_t(__ballot(valid));
+#pragma unroll
+        for (int b = 0; b < 7; ++b) {
+            const bool bit = e >> b & 1;
+            const std::uint32_t set = std::uint32_t(__ballot(bit));
+            same &= bit ? set : ~set;
         }
-        if (!lane) count[e] = n;
+        return valid;
+    };
+    if (t < kExperts) count[t] = 0;
+    __syncthreads();
+    for (int base = 0; base < total; base += 1024) {
+        int e;
+        std::uint32_t same;
+        if (route(base, e, same) && !(same & below)) atomicAdd(&count[e], __popc(same));
     }
     __syncthreads();
-    if (!threadIdx.x) {
+    if (!t) {
         int sum = 0, used = 0;
         for (int e = 0; e < kExperts; ++e) {
             offset[e] = sum;
@@ -386,15 +402,27 @@ __global__ __launch_bounds__(1024) void k_route_build(const std::int32_t* __rest
         *n_tiles = used;
     }
     __syncthreads();
-    for (int e = wave; e < kExperts; e += 32) {
-        int at = offset[e];
-        for (int base = 0; base < total; base += 32) {
-            const int r = base + lane;
-            const bool hit = r < total && ids[r] == e;
-            const std::uint32_t mask = std::uint32_t(__ballot(hit));
-            if (hit) perm[at + __popc(mask & ((1u << lane) - 1u))] = r;
-            at += __popc(mask);
+    for (int base = 0; base < total; base += 1024) {
+        for (int i = t; i < 32 * kExperts; i += 1024) before[i / kExperts][i % kExperts] = 0;
+        __syncthreads();
+        int e;
+        std::uint32_t same;
+        const bool valid = route(base, e, same);
+        if (valid && !(same & below)) before[wave][e] = __popc(same);
+        __syncthreads();
+        if (t < kExperts) {
+            int sum = 0;
+            for (int w = 0; w < 32; ++w) {
+                const int n = before[w][t];
+                before[w][t] = sum;
+                sum += n;
+            }
+            in_block[t] = sum;
         }
+        __syncthreads();
+        if (valid) perm[offset[e] + before[wave][e] + __popc(same & below)] = base + t;
+        __syncthreads();
+        if (t < kExperts) offset[t] += in_block[t];
     }
 }
 

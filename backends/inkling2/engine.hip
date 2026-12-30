@@ -932,7 +932,7 @@ private:
             }
             routed_ += kActive;
         }
-        for (auto& cache : r.cache) if (cache) cache.settle();
+        for (auto& cache : r.cache) if (cache) cache.settle(r.stream);
     }
 
     void decode_visits(Rank& r, int position, bool logits, bool send) {
@@ -1096,7 +1096,8 @@ private:
     void read(std::span<float> logits) {
         auto& r = out();
         r.use();
-        check(hipMemcpyAsync(logits_host_.get(), r.logits, logits.size_bytes(), hipMemcpyDeviceToHost, r.stream), "read the logits");
+        // A kernel copies them: the DMA engine may still be busy with the experts of ExpertCache::fill().
+        check(runtime::copy_pinned(logits_host_.device(), r.logits, logits.size_bytes(), hipMemcpyDeviceToHost, r.stream), "read the logits");
         check(hipStreamSynchronize(r.stream), "read the logits");
         std::memcpy(logits.data(), logits_host_.get(), logits.size_bytes());
     }
@@ -1220,7 +1221,9 @@ private:
                 }
                 check(hipStreamSynchronize(r.copies), "move experts");
             }
-            cache.improve(std::exchange(free, {}));
+            // The lent slots fill while the answer starts. Without them the prompt was short, and some experts change places.
+            if (free.empty()) cache.improve({});
+            else cache.fill(std::exchange(free, {}));
             cache.publish(r.stream);
         }
     }
@@ -1234,14 +1237,33 @@ private:
         for (const bool nvfp4 : {true, false}) for (auto& slot : r.expert_slots[nvfp4 ? 0 : 1]) {
             if (slot.data + Model::slot_bytes(nvfp4) <= base) continue;
             if (r.own_cache) {
-                auto& slots = r.expert_slots[nvfp4 ? 0 : 1];
-                const int number = int(&slot - slots.data());
-                r.cache[nvfp4 ? 0 : 1].residency.vacate(number);
-                r.lent[nvfp4 ? 0 : 1].push_back(number);
+                r.lent[nvfp4 ? 0 : 1].push_back(int(&slot - r.expert_slots[nvfp4 ? 0 : 1].data()));
                 continue;
             }
             if (slot.layer >= 0) set_ref(r, slot.layer, slot.expert, {});
             slot.layer = slot.expert = -1;
+        }
+        // An expert of a lent slot without a copy in RAM takes the slot of the coldest one that has a copy. The copy in VRAM
+        // is done before the rows are written, and no expert has to come back from the file after the prompt.
+        for (int kind = 0; r.own_cache && kind < 2; ++kind) {
+            auto& cache = r.cache[kind];
+            auto& places = cache.residency;
+            if (r.lent[kind].empty()) continue;
+            std::vector<char> lent(std::size_t(places.slots()));
+            for (const int s : r.lent[kind]) lent[std::size_t(s)] = 1;
+            const auto order = places.coldest(places.slots());
+            auto next = order.begin();
+            for (const int s : r.lent[kind]) {
+                const int e = places.holder(s);
+                if (e >= 0 && places.record(e) < 0) {
+                    while (next != order.end() && (lent[std::size_t(*next)] || places.record(places.holder(*next)) < 0)) ++next;
+                    if (next != order.end()) {
+                        check(hipMemcpyAsync(cache.slot(*next), cache.slot(s), cache.bytes(), hipMemcpyDeviceToDevice, r.stream), "move an expert");
+                        places.put(e, *next++);
+                    }
+                }
+                places.vacate(s);
+            }
         }
         Model::lay_out_rows(r, lent, rows, base);
         static_cast<ChunkRows&>(r) = lent;
@@ -1337,11 +1359,12 @@ private:
             r.profile.mark(s, l.nvfp4 ? "expert down" : "expert down q8");
         };
         if (!l.resident) r.done.arm(s);
+        const auto sent = l.resident ? std::vector<int>{} : prefetch_experts(r, l, rows, launch);
         launch(l.refs);
         if (!l.resident) {
             r.done.submit(s);
             check(r.done.wait(s), "wait for the router");
-            stream_experts(r, l, rows, launch);
+            stream_experts(r, l, rows, launch, sent);
         }
         launch_reduce_routes(s, r.routes, r.route_weights, r.reduced, rows);
         StateArgs a;
@@ -1361,8 +1384,7 @@ private:
     }
 
     // Copies the experts of this chunk that are not in VRAM into two buffers in turn and runs them from there.
-    template<class Launch> void stream_experts(Rank& r, LayerWeights& l, int rows, const Launch& launch) {
-        constexpr Bytes table = DeviceMemory::round(kExperts * sizeof(ExpertRef));
+    template<class Launch> void stream_experts(Rank& r, LayerWeights& l, int rows, const Launch& launch, const std::vector<int>& sent) {
         const float weight = 1 - std::pow(1 - 1.f / 256, float(rows));
         auto* cache = l.cache_layer >= 0 ? &r.cache[l.nvfp4 ? 0 : 1] : nullptr;
         const auto index = [&](int e) { return l.cache_layer * kExperts + e; };
@@ -1374,49 +1396,74 @@ private:
             const int n = counts_[e];
             if (cache && n) cache->residency.used(index(e), float(n) * share);
             l.use[e] += weight * (float(n) / float(rows) - l.use[e]);
-            if (n && !l.host_refs[e].gate_up) missing.push_back(e);
+            if (n && !l.host_refs[e].gate_up && std::ranges::find(sent, e) == sent.end()) missing.push_back(e);
         }
-        const auto per_buffer = std::size_t((model_->stage_bytes() - table) / l.pair_bytes());
-        for (std::size_t i = 0; i < missing.size(); i += per_buffer) {
-            const int side = stream_side_ ^= 1;
-            copied_[side].wait();
-            auto* host = model_->staging[side].get();
-            const auto n = std::min(per_buffer, missing.size() - i);
-            auto* refs = reinterpret_cast<ExpertRef*>(host);
-            std::fill_n(refs, kExperts, ExpertRef{});
-            constexpr Bytes part = 256 << 10;
-            const auto up_parts = std::size_t((l.up_bytes() + part - 1) / part), down_parts = std::size_t((l.down_bytes() + part - 1) / part);
+        const auto most = per_buffer(l);
+        for (std::size_t i = 0; i < missing.size(); i += most) send_experts(r, l, std::span(missing).subspan(i, std::min(most, missing.size() - i)), launch);
+    }
+    // A long chunk needs nearly every expert. The most used of those outside VRAM go over PCIe while the GPU still works on
+    // the attention, and run right after the router: the copies of the others then overlap the experts in VRAM.
+    template<class Launch> std::vector<int> prefetch_experts(Rank& r, const LayerWeights& l, int rows, const Launch& launch) {
+        if (l.cache_layer < 0 || rows < kPrefetchRows) return {};
+        const auto& places = r.cache[l.nvfp4 ? 0 : 1].residency;
+        std::vector<int> outside;
+        for (int e = 0; e < kExperts; ++e) if (!l.host_refs[e].gate_up) outside.push_back(e);
+        const auto most = per_buffer(l), n = std::min(outside.size(), 2 * most);
+        std::ranges::partial_sort(outside, outside.begin() + std::ptrdiff_t(n), [&](int a, int b) {
+            const float x = places.use(l.cache_layer * kExperts + a), y = places.use(l.cache_layer * kExperts + b);
+            return x != y ? x > y : a < b;
+        });
+        outside.resize(n);
+        for (std::size_t i = 0; i < n; i += most) send_experts(r, l, std::span(outside).subspan(i, std::min(most, n - i)), launch);
+        return outside;
+    }
+    static constexpr int kPrefetchRows = 512;
+    static constexpr Bytes kTable = DeviceMemory::round(kExperts * sizeof(ExpertRef)); // In front of the experts of a buffer.
+    std::size_t per_buffer(const LayerWeights& l) const { return std::size_t((model_->stage_bytes() - kTable) / l.pair_bytes()); }
+    // One buffer: its table and experts go to the GPU, from pinned RAM or through the staging memory, and run there.
+    template<class Launch> void send_experts(Rank& r, const LayerWeights& l, std::span<const int> experts, const Launch& launch) {
+        constexpr Bytes table = kTable;
+        auto* cache = l.cache_layer >= 0 ? &r.cache[l.nvfp4 ? 0 : 1] : nullptr;
+        const int side = stream_side_ ^= 1;
+        copied_[side].wait();
+        auto* host = model_->staging[side].get();
+        const auto n = experts.size();
+        auto* refs = reinterpret_cast<ExpertRef*>(host);
+        std::fill_n(refs, kExperts, ExpertRef{});
+        constexpr Bytes part = 256 << 10;
+        const auto up_parts = std::size_t((l.up_bytes() + part - 1) / part), down_parts = std::size_t((l.down_bytes() + part - 1) / part);
+        for (std::size_t k = 0; k < n; ++k) {
+            const auto at = table + k * l.pair_bytes();
+            refs[experts[k]] = {r.stage[side] + at, r.stage[side] + at + l.up_bytes()};
+        }
+        const auto record = [&](std::size_t k) { return cache ? cache->residency.record(l.cache_layer * kExperts + experts[k]) : -1; };
+        bool from_file = false;
+        for (std::size_t k = 0; k < n; ++k) from_file |= record(k) < 0;
+        if (from_file) model_->workers->run(n * (up_parts + down_parts), [&](std::size_t j) {
+            const auto k = j / (up_parts + down_parts), p = j % (up_parts + down_parts);
+            const auto e = experts[k];
+            if (record(k) >= 0) return;
+            const bool down = p >= up_parts;
+            const auto at = (down ? p - up_parts : p) * part, bytes = std::min(part, (down ? l.down_bytes() : l.up_bytes()) - at);
+            std::memcpy(host + table + k * l.pair_bytes() + (down ? l.up_bytes() : 0) + at,
+                        (down ? l.down_file + e * l.down_bytes() : l.up_file + e * l.up_bytes()) + at, bytes);
+        });
+        r.stage_used[side].block(r.copies);
+        if (!cache) check(hipMemcpyAsync(r.stage[side], host, table + n * l.pair_bytes(), hipMemcpyHostToDevice, r.copies), "copy experts");
+        else {
+            check(hipMemcpyAsync(r.stage[side], host, table, hipMemcpyHostToDevice, r.copies), "copy experts");
             for (std::size_t k = 0; k < n; ++k) {
                 const auto at = table + k * l.pair_bytes();
-                refs[missing[i + k]] = {r.stage[side] + at, r.stage[side] + at + l.up_bytes()};
+                const auto* from = record(k) >= 0 ? cache->record(record(k)) : host + at;
+                check(hipMemcpyAsync(r.stage[side] + at, from, l.pair_bytes(), hipMemcpyHostToDevice, r.copies), "copy experts");
             }
-            const auto record = [&](std::size_t k) { return cache ? cache->residency.record(index(missing[i + k])) : -1; };
-            model_->workers->run(n * (up_parts + down_parts), [&](std::size_t j) {
-                const auto k = j / (up_parts + down_parts), p = j % (up_parts + down_parts);
-                const auto e = missing[i + k];
-                if (record(k) >= 0) return;
-                const bool down = p >= up_parts;
-                const auto at = (down ? p - up_parts : p) * part, bytes = std::min(part, (down ? l.down_bytes() : l.up_bytes()) - at);
-                std::memcpy(host + table + k * l.pair_bytes() + (down ? l.up_bytes() : 0) + at,
-                            (down ? l.down_file + e * l.down_bytes() : l.up_file + e * l.up_bytes()) + at, bytes);
-            });
-            r.stage_used[side].block(r.copies);
-            if (!cache) check(hipMemcpyAsync(r.stage[side], host, table + n * l.pair_bytes(), hipMemcpyHostToDevice, r.copies), "copy experts");
-            else {
-                check(hipMemcpyAsync(r.stage[side], host, table, hipMemcpyHostToDevice, r.copies), "copy experts");
-                for (std::size_t k = 0; k < n; ++k) {
-                    const auto at = table + k * l.pair_bytes();
-                    const auto* from = record(k) >= 0 ? cache->record(record(k)) : host + at;
-                    check(hipMemcpyAsync(r.stage[side] + at, from, l.pair_bytes(), hipMemcpyHostToDevice, r.copies), "copy experts");
-                }
-            }
-            copied_[side].record(r.copies);
-            copied_[side].block(r.stream);
-            launch(reinterpret_cast<const ExpertRef*>(r.stage[side]));
-            r.stage_used[side].record(r.stream);
-            (void)hipStreamQuery(r.stream);
-            streamed_ += n;
         }
+        copied_[side].record(r.copies);
+        copied_[side].block(r.stream);
+        launch(reinterpret_cast<const ExpertRef*>(r.stage[side]));
+        r.stage_used[side].record(r.stream);
+        (void)hipStreamQuery(r.stream);
+        streamed_ += n;
     }
 
     // ---- Which experts stay in VRAM ----

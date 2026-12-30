@@ -1,6 +1,8 @@
 // Compiled with -mavx2 -mfma only (safe on Intel Core Ultra 7 270K Plus & Zen 2/3/4/5)
 #include "mxfp4_cpu_simd.hpp"
 
+#include <cstdlib>
+
 namespace nc {
 namespace {
 
@@ -86,10 +88,52 @@ static void gemm_nt_avx2(const block_mxfp4* W, const Q8Block32* const* x, float*
     if (t < nt) gemv_avx2(W, x[t], y[t], rows, cols);
 }
 
+// The weights of a block are decoded once for all NT tokens. Each token keeps dot_row_avx2's expression and block order.
+template<int NT>
+void gemv_rows_avx2(const block_mxfp4* W, const Q8Block32* const* x, float* const* y, int32_t rows, int32_t cols) {
+    const int32_t nb = cols / QK_MXFP4;
+    const __m128i lut128 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kvalues_mxfp4_u12));
+    const __m256i lut = _mm256_broadcastsi128_si256(lut128);
+    const __m256i ones16 = _mm256_set1_epi16(1);
+    for (int32_t r = 0; r < rows; ++r) {
+        const block_mxfp4* row = W + static_cast<size_t>(r) * nb;
+        float acc[NT];
+        for (int t = 0; t < NT; ++t) acc[t] = 0.0f;
+        for (int32_t b = 0; b < nb; ++b) {
+            const __m256i uw = _mm256_shuffle_epi8(lut, simd::mxfp4_indices(row[b]));
+            const float scale = e8m0_to_fp32_half(row[b].e);
+            for (int t = 0; t < NT; ++t) {
+                const Q8Block32& q = x[t][b];
+                const __m256i p32 = _mm256_madd_epi16(_mm256_maddubs_epi16(uw, simd::load_q8(q)), ones16);
+                const int32_t isum = hsum_epi32(p32) - 12 * q.sum_q;
+                acc[t] += (scale * q.d) * static_cast<float>(isum);
+            }
+        }
+        for (int t = 0; t < NT; ++t) y[t][r] = acc[t];
+    }
+}
+
+static void gemvn_avx2(const block_mxfp4* W, const Q8Block32* const* x, float* const* y,
+                       int32_t nt, int32_t rows, int32_t cols) {
+    switch (nt) {
+    case 1: return gemv_rows_avx2<1>(W, x, y, rows, cols);
+    case 2: return gemv_rows_avx2<2>(W, x, y, rows, cols);
+    case 3: return gemv_rows_avx2<3>(W, x, y, rows, cols);
+    case 4: return gemv_rows_avx2<4>(W, x, y, rows, cols);
+    case 5: return gemv_rows_avx2<5>(W, x, y, rows, cols);
+    case 6: return gemv_rows_avx2<6>(W, x, y, rows, cols);
+    case 7: return gemv_rows_avx2<7>(W, x, y, rows, cols);
+    case 8: return gemv_rows_avx2<8>(W, x, y, rows, cols);
+    default: std::abort(); // Callers bound nt by kGemvnMax.
+    }
+}
+static_assert(kGemvnMax == 8);
+
 } // namespace
 
 const Mxfp4CpuOps & mxfp4_ops_avx2() {
-    static const Mxfp4CpuOps ops{CpuMxfp4Isa::Avx2, "avx2", &gemv_avx2, &gemv_add_avx2, &gemm_nt_avx2};
+    static const Mxfp4CpuOps ops{CpuMxfp4Isa::Avx2, "avx2", &gemv_avx2, &gemv_add_avx2, &gemm_nt_avx2, nullptr,
+                                 &gemvn_avx2};
     return ops;
 }
 

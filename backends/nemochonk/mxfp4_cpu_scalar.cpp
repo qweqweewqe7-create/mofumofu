@@ -96,6 +96,36 @@ static void gemm_nt_scalar(const block_mxfp4* W, const Q8Block32* const* x, floa
     for (int32_t t = 0; t < nt; ++t) gemv_scalar(W, x[t], y[t], rows, cols);
 }
 
+// The nibbles of a block are decoded once for all tokens. Each token keeps dot_row_scalar's integer sum and expression.
+static void gemvn_scalar(const block_mxfp4* W, const Q8Block32* const* x, float* const* y,
+                         int32_t nt, int32_t rows, int32_t cols) {
+    if (nt < 1 || nt > kGemvnMax) std::abort();
+    const int32_t nb = cols / QK_MXFP4;
+    for (int32_t r = 0; r < rows; ++r) {
+        const block_mxfp4* row = W + static_cast<size_t>(r) * nb;
+        float acc[kGemvnMax] = {};
+        for (int32_t b = 0; b < nb; ++b) {
+            int32_t w[QK_MXFP4];
+            for (int j = 0; j < 16; ++j) {
+                w[j] = kvalues_mxfp4[row[b].qs[j] & 0x0Fu];
+                w[j + 16] = kvalues_mxfp4[row[b].qs[j] >> 4];
+            }
+            const float scale = e8m0_to_fp32_half(row[b].e);
+            for (int32_t t = 0; t < nt; ++t) {
+                const Q8Block32& q = x[t][b];
+                int32_t isum = 0;
+                for (int j = 0; j < 16; ++j) {
+                    isum += w[j] * static_cast<int32_t>(q.qs[j]);
+                    isum += w[j + 16] * static_cast<int32_t>(q.qs[j + 16]);
+                }
+                const float d = scale * q.d;
+                acc[t] += d * static_cast<float>(isum);
+            }
+        }
+        for (int32_t t = 0; t < nt; ++t) y[t][r] = acc[t];
+    }
+}
+
 #if defined(__x86_64__) || defined(_M_X64)
 static void cpuid_ex(int leaf, int subleaf, int out[4]) {
 #ifdef _MSC_VER
@@ -119,7 +149,8 @@ static uint64_t xgetbv0() {
 } // namespace
 
 const Mxfp4CpuOps & mxfp4_ops_scalar() {
-    static const Mxfp4CpuOps ops{CpuMxfp4Isa::Scalar, "scalar", &gemv_scalar, &gemv_add_scalar, &gemm_nt_scalar};
+    static const Mxfp4CpuOps ops{CpuMxfp4Isa::Scalar, "scalar", &gemv_scalar, &gemv_add_scalar, &gemm_nt_scalar, nullptr,
+                                 &gemvn_scalar};
     return ops;
 }
 

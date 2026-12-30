@@ -3,6 +3,45 @@
 #include "kernels.hpp"
 
 namespace qx {
+// Kernels the batches use. fast: kernels that give the same results bit for bit, only faster (MOFU_QWEN4_FAST_PREFILL=0
+// turns them off).
+// fp8: products in eight bits at twice the FP16 rate (MOFU_QWEN4_FP8=0: all in FP16, as before). The mixers in FP8 E4M3,
+// the dense products (but those of the delta rule's gates, the router, keys, values and the indexer) in INT8 with the int8
+// weights as they are (int8; MOFU_QWEN4_INT8=0: in FP8, which rounds the weights again: faster, less exact). fp8_experts:
+// the routed and shared experts in FP8, in tiles of 128 routes (MOFU_QWEN4_FP8_EXPERTS=0: FP16).
+struct PrefillMode {
+    bool fast = true;
+    bool fp8 = true, int8 = true, fp8_experts = true;
+    bool eight() const { return fp8 || int8 || fp8_experts; }
+};
+PrefillMode prefill_mode_from_env(); // Read once per engine load.
+
+// Rows in FP8 E4M3 for the products at twice the FP16 rate: q [rows][stride] codes, scale [rows][k / 256], value = code *
+// scale. stride: a multiple of 16.
+struct Fp8Rows {
+    std::uint8_t* q = nullptr;
+    float* scale = nullptr;
+    int stride = 0, k = 0;
+};
+// out = the first out.k values of each of the M rows of x, x_stride values apart.
+void launch_fp8_rows(hipStream_t, const uint16_t* x, int x_stride, const Fp8Rows& out, int M);
+// y [M][stride] = w . x in FP32, as launch_gemm. parts > 1: part z of the rows of w and x (K values each) has its own y, z M
+// stride values later.
+void launch_gemm8(hipStream_t, Mat8 w, const Fp8Rows& x, float* y, int stride, int M, int K, int parts = 1);
+
+// The mixer with FP8 products: launch_wide_mix_in also writes n8 [M][4 E]; launch_wide_mix from n8, low8 [M][256] scratch.
+void launch_wide_mix_in8(hipStream_t, float* x, const float* b, const float* gamma, Mat8 inject, float* spread, float* next_spread, uint16_t* n,
+                         const Fp8Rows& n8, int M, int E, float eps);
+void launch_wide_mix8(hipStream_t, Mat8 down, Mat8 up, const Fp8Rows& n8, float* low, const Fp8Rows& low8, uint16_t* n, uint16_t* h, int M, int E);
+// The same with int8 rows, a scale for 32 values: scale [rows][k / 32].
+struct Int8Rows8 {
+    std::int8_t* q = nullptr;
+    float* scale = nullptr;
+    int stride = 0, k = 0;
+};
+void launch_i8_rows(hipStream_t, const uint16_t* x, int x_stride, const Int8Rows8& out, int M);
+void launch_gemm_i8(hipStream_t, Mat8 w, const Int8Rows8& x, float* y, int stride, int M, int K);
+
 // y[m][row] = w . x[m] in FP32, for FP16 rows x of width K.
 void launch_gemm(hipStream_t, Mat8 w, const uint16_t* x, float* y, int M, int K);
 // The same with FP16 weights.
@@ -20,7 +59,7 @@ void launch_wide_mix(hipStream_t, Mat8 down, Mat8 up, const uint16_t* n, float* 
 
 // Linear attention over M tokens that stay. convolved: [M rounded up to 16][channels + 128 heads] scratch.
 void launch_wide_linear(hipStream_t, const Linear&, const Step*, const float* qkvz, const float* gates, float* convolved, uint16_t* out,
-                        int M, int heads, int key_heads, float eps);
+                        int M, int heads, int key_heads, float eps, bool fast = true);
 // n-gram layer. key, value: products of the embeddings. rows: [M][4][E + 1] scratch.
 void launch_wide_ngram(hipStream_t, const Step*, float* x, const float* key, const float* value, const float* norm_key,
                        const float* norm_query, const float* norm_conv, const float* conv, float* rows, float* ring, int M, int E, float eps);
@@ -38,9 +77,16 @@ struct Tile {
     int first, count;
 };
 inline constexpr int kTileRows = 64;
+// Experts with FP8 products, for the formats that have them (fp8_experts). Tiles of tile_rows (64 or 128) routes; h8: FP8
+// rows of h; act8: FP8 rows of act [routes][ff].
+bool fp8_experts(const Experts&);
+// act8 rows [route][to.k] of the routes in tiles, from act [routes][to.k].
+void launch_fp8_routes(hipStream_t, const Tile* tiles, int count, const int* order, const uint16_t* act, const Fp8Rows& to);
+void launch_experts_up8(hipStream_t, const Experts&, const Tile* tiles, int count, int tile_rows, const int* order, const Fp8Rows& h8, uint16_t* act, int E);
+void launch_experts_down8(hipStream_t, const Experts&, const Tile* tiles, int count, int tile_rows, const int* order, const Fp8Rows& act8, uint16_t* rows, int E);
 // act[route] = silu(gate) * up in FP16, from the token's row of h.
 void launch_wide_experts_up(hipStream_t, const Experts&, const Tile* tiles, int count, const int* order, const uint16_t* h, uint16_t* act, int E);
 // rows[route] = down . act[route] in FP16, then out[m] = sum of the weighted rows of its routes.
 void launch_wide_experts_down(hipStream_t, const Experts&, const Tile* tiles, int count, const int* order, const uint16_t* act, uint16_t* rows, int E);
-void launch_wide_sum(hipStream_t, const uint16_t* rows, const float* weights, float* out, int M, int E, int routes);
+void launch_wide_sum(hipStream_t, const uint16_t* rows, const float* weights, float* out, int M, int E, int routes, bool fast = true);
 } // namespace qx

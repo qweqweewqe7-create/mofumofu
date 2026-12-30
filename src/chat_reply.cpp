@@ -208,7 +208,12 @@ std::string call_opening(ReplyStyle style, std::string_view name) {
 }
 
 ReplyEnvelope json_reply_envelope(ReplyStyle style, std::string_view assistant_header) {
-    if (style == ReplyStyle::Muse) return {};
+    if (style == ReplyStyle::Muse) {
+        if (assistant_header.empty() || assistant_header.ends_with(muse_body)) return {};
+        return {ReasoningStart::Optional, " to=self<|message|>", "<|eom|><|start|>assistant to=user<|message|>",
+                " to=user<|message|>", "<|eom|><|start|>assistant to=self<|message|>", muse_end};
+    }
+    if (style == ReplyStyle::Inkling2 && assistant_header.ends_with(ink_text)) return {ReasoningStart::Final, {}, {}, {}, {}, ink_end};
     if (style == ReplyStyle::Inkling2)
         return {ReasoningStart::Optional, "<|message_model|><|content_thinking|>", "<|end_message|><|message_model|><|content_text|>",
                 "<|message_model|><|content_text|>", "<|end_message|><|message_model|><|content_thinking|>", ink_end};
@@ -221,9 +226,9 @@ ReplyEnvelope json_reply_envelope(ReplyStyle style, std::string_view assistant_h
     return {opening == assistant_header.npos ? ReasoningStart::Optional : ReasoningStart::Open, open, close};
 }
 
-std::vector<std::string_view> ReplyParser::visible(ReplyStyle style, bool tools) {
-    if (style == ReplyStyle::Muse) return tools ? std::vector<std::string_view>{"<|start|>", muse_body, muse_end}
-                                                : std::vector<std::string_view>{};
+std::vector<std::string_view> ReplyParser::visible(ReplyStyle style, bool tools, bool headers) {
+    if (style == ReplyStyle::Muse) return tools || headers ? std::vector<std::string_view>{"<|start|>", muse_body, muse_end}
+                                                           : std::vector<std::string_view>{};
     if (style == ReplyStyle::Inkling2) return {ink_header, ink_think, ink_text, ink_call, ink_end};
     const auto m = markers(style);
     std::vector<std::string_view> out;
@@ -247,10 +252,10 @@ std::vector<std::string_view> ReplyParser::stop(ReplyStyle style, bool tools) {
     return {};
 }
 
-ReplyParser::ReplyParser(ReplyStyle style, std::span<const Value> tools, Sink sink)
+ReplyParser::ReplyParser(ReplyStyle style, std::span<const Value> tools, Sink sink, bool headers)
     : style_(style), tools_(tools), sink_(std::move(sink)) {
     if (style == ReplyStyle::Muse) {
-        if (tools.empty()) style_ = ReplyStyle::Plain; // The prompt opens the message to the user.
+        if (tools.empty() && !headers) style_ = ReplyStyle::Plain; // The prompt opens the message to the user.
         else state_ = State::Header;
     }
     if (style == ReplyStyle::Inkling2) state_ = State::Header;
@@ -310,7 +315,7 @@ bool ReplyParser::step(bool last) {
         const auto to = header.find("to=");
         recipient_ = to == header.npos ? "user" : std::string(trim(header.substr(to + 3)));
         pending_.erase(0, at + muse_body.size());
-        const bool prose = recipient_ == "user" || recipient_ == "commentary";
+        const bool prose = recipient_ == "user" || recipient_ == "commentary" || (tools_.empty() && recipient_ != "self");
         if (prose) {
             state_ = State::Text; // Keeps the blank line owed after an earlier message.
             return true;

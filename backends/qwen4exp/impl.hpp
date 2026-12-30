@@ -132,7 +132,7 @@ struct Layer {
 
 class EngineImpl final : public Engine {
 public:
-    EngineImpl(const rdna4::WeightIndex& index, const Options& o) : weights_(index), c_(weights_.config), opt_(o) {
+    EngineImpl(const rdna4::WeightIndex& index, const Options& o) : weights_(index), c_(weights_.config), opt_(o), prefill_mode_(prefill_mode_from_env()) {
         opt_.context = unsigned(align_up(opt_.context, kPool));
         ok(hipSetDevice(opt_.device), "device");
         for (const auto& f : weights_.files) files_.push_back(std::make_unique<File>(f));
@@ -265,6 +265,9 @@ private:
 
     void batch(std::span<const std::int32_t> tokens, std::size_t behind);
     void batch_mix(const Mixer& m, float* x, const float* b, int M);
+    // y = w . x for rows x of a batch, in FP8 or INT8 from x8 if the mode says so (x8 holds x then), else in FP16.
+    void batch_product(const Mat8& w, const uint16_t* x, float* y, int M, int K, bool eight);
+    void quantize_rows(const uint16_t* x, int M, int K, bool mid); // x into eight_.h (or mid): FP8 or INT8, as products need it
     void batch_attention(const Layer& y, int pos, int M);
     void batch_experts(int l, int M);
     void place_experts(bool wait = false);
@@ -386,8 +389,18 @@ private:
         Tile* tiles;
         float *x, *b, *spread[2], *low, *up, *wide, *gates, *convolved, *queries, *k, *v, *index_k, *index_q, *partial, *logits, *weights, *key, *value, *ngram;
         std::uint16_t *taps, *low16, *n, *h, *mid, *q, *act, *expert_rows, *rows16;
-        Bytes place(const Config&, int rows, int tap_width, std::uint8_t* base);
+        std::uint8_t *eight, *low8; // 8-bit rows if the mode has them (eight_rows)
+        Bytes place(const Config&, int rows, int tap_width, const PrefillMode&, std::uint8_t* base);
     } batch_{};
+    // Views of the 8-bit rows of a batch. n and h share the start of the space: n is read before h is written; mid and act
+    // follow h and are never needed at the same time.
+    struct EightRows {
+        Fp8Rows n, h, mid, act, low;
+        Int8Rows8 h_int8, mid_int8;
+    };
+    const PrefillMode prefill_mode_;
+    static Bytes eight_rows(const Config&, int rows, const PrefillMode&, std::uint8_t* base, std::uint8_t* low, EightRows* out);
+    EightRows eight_{};
     struct BatchHost {
         Pinned tokens, rope, steps, ids, order, tiles, ngram, images;
         std::vector<int> at;
@@ -414,7 +427,7 @@ private:
     };
     std::vector<Fill> ahead_; // For the next layer.
     static Bytes chunk_experts(int rows) { return Bytes(std::clamp(rows / 32, 8, 32)); }
-    Bytes batch_bytes(int rows) const { return Batch{}.place(c_, rows, blocks() ? block_.width() : 0, nullptr) + kChunks * chunk_experts(rows) * largest_record_; }
+    Bytes batch_bytes(int rows) const { return Batch{}.place(c_, rows, blocks() ? block_.width() : 0, prefill_mode_, nullptr) + kChunks * chunk_experts(rows) * largest_record_; }
     void borrow(int rows);
     void give_back();
     std::size_t per_chunk(int layer) const {

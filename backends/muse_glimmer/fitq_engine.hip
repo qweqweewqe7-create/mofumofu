@@ -150,6 +150,7 @@ __global__ __launch_bounds__(256) void k_bf16_to_f32(
 }
 
 // Fused post_norm(proj, post_w, post_eps) -> x += normed -> optional next_pre_norm(x, next_w, pre_eps) -> next_f32.
+// Register-caches proj and updated x for dim <= 8192 (eliminating 2 redundant global passes per norm!).
 __global__ __launch_bounds__(256) void k_post_norm_add_pre_norm_f32(
     float* __restrict__ x,
     const float* __restrict__ proj,
@@ -163,6 +164,55 @@ __global__ __launch_bounds__(256) void k_post_norm_add_pre_norm_f32(
     const int m = blockIdx.x, tid = threadIdx.x, wid = tid >> 5, lane = tid & 31;
     float* xrow = x + std::size_t(m) * dim;
     const float* prow = proj + std::size_t(m) * dim;
+
+    if (dim <= 8192) {
+        constexpr int kMaxReg = 32;
+        float rp[kMaxReg];
+        int cnt = 0;
+        float ss0 = 0.0f;
+        for (int i = tid; i < dim; i += 256) {
+            const float v = prow[i];
+            rp[cnt++] = v;
+            ss0 += v * v;
+        }
+        ss0 = warp_sum32(ss0);
+        if (lane == 0) s_warp[wid] = ss0;
+        __syncthreads();
+        if (wid == 0) {
+            float sum = (lane < 8) ? s_warp[lane] : 0.0f;
+            sum = warp_sum32(sum);
+            if (lane == 0) s_warp[0] = rsqrtf(sum / static_cast<float>(dim) + post_eps);
+        }
+        __syncthreads();
+        const float inv_post = s_warp[0];
+
+        float ss1 = 0.0f;
+        int j = 0;
+        for (int i = tid; i < dim; i += 256, ++j) {
+            const float nv = xrow[i] + rp[j] * inv_post * post_w[i];
+            xrow[i] = nv;
+            rp[j] = nv;
+            ss1 += nv * nv;
+        }
+        if (!next_pre_w || !next_f32) return;
+        ss1 = warp_sum32(ss1);
+        __syncthreads();
+        if (lane == 0) s_warp[wid] = ss1;
+        __syncthreads();
+        if (wid == 0) {
+            float sum = (lane < 8) ? s_warp[lane] : 0.0f;
+            sum = warp_sum32(sum);
+            if (lane == 0) s_warp[0] = rsqrtf(sum / static_cast<float>(dim) + pre_eps);
+        }
+        __syncthreads();
+        const float inv_pre = s_warp[0];
+        float* nrow = next_f32 + std::size_t(m) * dim;
+        j = 0;
+        for (int i = tid; i < dim; i += 256, ++j) {
+            nrow[i] = rp[j] * inv_pre * next_pre_w[i];
+        }
+        return;
+    }
 
     float ss0 = 0.0f;
     for (int i = tid; i < dim; i += 256) {
@@ -584,7 +634,7 @@ public:
         partial_ = target_slab_.take<float>(static_cast<size_t>(rows_cap_) * partial_row_floats_);
         embd_dev_ = target_slab_.take<std::uint16_t>(M * H);
         pos_dev_ = target_slab_.take<int32_t>(M);
-        argmax_scratch_ = target_slab_.take<ArgmaxScratch>(1);
+        argmax_scratch_ = target_slab_.take<ArgmaxScratch>(rows_cap_);
         decode_out_dev_ = target_slab_.take<rdna4::runtime::SingleTransferDecodeOut>(rows_cap_);
 
         // 3. Pinned host staging
@@ -874,10 +924,17 @@ private:
 
                 const auto act_qkv = rdna4::fitq::gpu::prepare(
                     stream_, norm_, M, H, lw.wq.rot_in, lw.wq.in_signs, act_slab_.data(), kFitqActivationSlab);
-                rdna4::fitq::gpu::linear_prepared(stream_, lw.wq, act_qkv, q_);
-                rdna4::fitq::gpu::linear_prepared(stream_, lw.wk, act_qkv, k_);
-                rdna4::fitq::gpu::linear_prepared(stream_, lw.wv, act_qkv, v_);
-                rdna4::fitq::gpu::linear_prepared(stream_, lw.wgate, act_qkv, gate_);
+                if (M <= 8 && lw.wq.bits == lw.wgate.bits && lw.wk.bits == lw.wv.bits) {
+                    const rdna4::fitq::gpu::OutputPart qg_parts[2] = {{lw.wq, q_}, {lw.wgate, gate_}};
+                    const rdna4::fitq::gpu::OutputPart kv_parts[2] = {{lw.wk, k_}, {lw.wv, v_}};
+                    rdna4::fitq::gpu::linear_prepared_multi(stream_, qg_parts, 2, act_qkv);
+                    rdna4::fitq::gpu::linear_prepared_multi(stream_, kv_parts, 2, act_qkv);
+                } else {
+                    rdna4::fitq::gpu::linear_prepared(stream_, lw.wq, act_qkv, q_);
+                    rdna4::fitq::gpu::linear_prepared(stream_, lw.wk, act_qkv, k_);
+                    rdna4::fitq::gpu::linear_prepared(stream_, lw.wv, act_qkv, v_);
+                    rdna4::fitq::gpu::linear_prepared(stream_, lw.wgate, act_qkv, gate_);
+                }
                 if (prof_) prof_->mark(stream_, FitqProfile::kQkv);
 
                 rdna4::fitq::gpu::interleave_heads_128(stream_, q_, M, cfg.n_head);
@@ -889,13 +946,15 @@ private:
                     M, cfg.n_head, cfg.n_head_kv, cfg.head_dim, kv_caps_[il],
                     is_swa, cfg.uses_rope(il), cfg.rms_eps, cfg.rope_freq_base);
 
+                // One token: the output projection reads the Q8_1 rows of the attention itself.
+                const bool wo_q8 = M == 1 && rdna4::fitq::gpu::prepare_q8_1_fits(M, Q, lw.wo.rot_in);
                 if (M == 1) {
                     auto* tmp_q8 = reinterpret_cast<g4::block_q8_1*>(attn_tmp_);
                     launch_flash_decode_d128_gated_q8(
                         stream_, q_, gate_, k_cache_[il], v_cache_[il], model_->kv_q8, pos_dev_,
                         partial_, tmp_q8, 0, cfg.n_head, cfg.n_head, cfg.n_head_kv,
                         kv_caps_[il], is_swa ? cfg.swa_window : 0, is_swa ? swa_splits : glb_splits);
-                    k_q8_1_to_f32<<<(Q + 255) / 256, 256, 0, stream_>>>(tmp_q8, attn_out_, Q);
+                    if (!wo_q8) k_q8_1_to_f32<<<(Q + 255) / 256, 256, 0, stream_>>>(tmp_q8, attn_out_, Q);
                 } else {
                     auto* tmp_f16 = reinterpret_cast<std::uint16_t*>(attn_tmp_);
                     launch_flash_prefill_d128_gated_f16(
@@ -907,7 +966,11 @@ private:
                 }
                 if (prof_) prof_->mark(stream_, FitqProfile::kAttn);
 
-                rdna4::fitq::gpu::linear(stream_, lw.wo, attn_out_, proj_, M, act_slab_.data(), kFitqActivationSlab);
+                if (wo_q8) {
+                    const auto act_o = rdna4::fitq::gpu::prepare_q8_1(
+                        stream_, attn_tmp_, M, Q, lw.wo.rot_in, lw.wo.in_signs, act_slab_.data(), kFitqActivationSlab);
+                    rdna4::fitq::gpu::linear_prepared(stream_, lw.wo, act_o, proj_);
+                } else rdna4::fitq::gpu::linear(stream_, lw.wo, attn_out_, proj_, M, act_slab_.data(), kFitqActivationSlab);
                 if (prof_) prof_->mark(stream_, FitqProfile::kWo);
 
                 k_post_norm_add_pre_norm_f32<<<dim3(M), dim3(256), 0, stream_>>>(
@@ -916,10 +979,15 @@ private:
 
                 const auto act_ffn = rdna4::fitq::gpu::prepare(
                     stream_, norm_, M, H, lw.ffn_gate.rot_in, lw.ffn_gate.in_signs, act_slab_.data(), kFitqActivationSlab);
-                rdna4::fitq::gpu::linear_prepared(stream_, lw.ffn_gate, act_ffn, ff_gate_);
-                rdna4::fitq::gpu::linear_prepared(stream_, lw.ffn_up, act_ffn, ff_up_);
-                const std::int64_t ff_elems = std::int64_t(M) * FF;
-                k_swiglu_f32_inplace<<<static_cast<unsigned>((ff_elems + 255) / 256), 256, 0, stream_>>>(ff_gate_, ff_up_, ff_elems);
+                if (lw.ffn_gate.bits == lw.ffn_up.bits && lw.ffn_gate.rot_out == lw.ffn_up.rot_out &&
+                    lw.ffn_gate.bits != 8) {
+                    rdna4::fitq::gpu::linear_swiglu_prepared(stream_, lw.ffn_gate, lw.ffn_up, act_ffn, ff_gate_, ff_up_);
+                } else {
+                    rdna4::fitq::gpu::linear_prepared(stream_, lw.ffn_gate, act_ffn, ff_gate_);
+                    rdna4::fitq::gpu::linear_prepared(stream_, lw.ffn_up, act_ffn, ff_up_);
+                    const std::int64_t ff_elems = std::int64_t(M) * FF;
+                    k_swiglu_f32_inplace<<<static_cast<unsigned>((ff_elems + 255) / 256), 256, 0, stream_>>>(ff_gate_, ff_up_, ff_elems);
+                }
                 if (prof_) prof_->mark(stream_, FitqProfile::kFfnGateUp);
 
                 rdna4::fitq::gpu::linear(stream_, lw.ffn_down, ff_gate_, proj_, M, act_slab_.data(), kFitqActivationSlab);
@@ -1022,10 +1090,17 @@ private:
 
                 const auto act_qkv = rdna4::fitq::gpu::prepare(
                     stream_, norm_, M, H, lw.wq.rot_in, lw.wq.in_signs, act_slab_.data(), kFitqActivationSlab);
-                rdna4::fitq::gpu::linear_prepared(stream_, lw.wq, act_qkv, q_);
-                rdna4::fitq::gpu::linear_prepared(stream_, lw.wk, act_qkv, k_);
-                rdna4::fitq::gpu::linear_prepared(stream_, lw.wv, act_qkv, v_);
-                rdna4::fitq::gpu::linear_prepared(stream_, lw.wgate, act_qkv, gate_);
+                if (M <= 8 && lw.wq.bits == lw.wgate.bits && lw.wk.bits == lw.wv.bits) {
+                    const rdna4::fitq::gpu::OutputPart qg_parts[2] = {{lw.wq, q_}, {lw.wgate, gate_}};
+                    const rdna4::fitq::gpu::OutputPart kv_parts[2] = {{lw.wk, k_}, {lw.wv, v_}};
+                    rdna4::fitq::gpu::linear_prepared_multi(stream_, qg_parts, 2, act_qkv);
+                    rdna4::fitq::gpu::linear_prepared_multi(stream_, kv_parts, 2, act_qkv);
+                } else {
+                    rdna4::fitq::gpu::linear_prepared(stream_, lw.wq, act_qkv, q_);
+                    rdna4::fitq::gpu::linear_prepared(stream_, lw.wk, act_qkv, k_);
+                    rdna4::fitq::gpu::linear_prepared(stream_, lw.wv, act_qkv, v_);
+                    rdna4::fitq::gpu::linear_prepared(stream_, lw.wgate, act_qkv, gate_);
+                }
                 if (prof_) prof_->mark(stream_, FitqProfile::kQkv);
 
                 rdna4::fitq::gpu::interleave_heads_128(stream_, q_, M, cfg.n_head);
@@ -1042,11 +1117,18 @@ private:
                     partial_, partial_row_floats_, tmp_q8, M, is_swa ? swa : glb,
                     0, cfg.n_head, cfg.n_head, cfg.n_head_kv,
                     kv_caps_[il], is_swa ? cfg.swa_window : 0);
-                k_q8_1_to_f32<<<static_cast<unsigned>((std::int64_t(M) * Q + 255) / 256), 256, 0, stream_>>>(
-                    tmp_q8, attn_out_, M * Q);
+                // The output projection reads the Q8_1 rows of the attention itself.
+                const bool wo_q8 = rdna4::fitq::gpu::prepare_q8_1_fits(M, Q, lw.wo.rot_in);
+                if (!wo_q8)
+                    k_q8_1_to_f32<<<static_cast<unsigned>((std::int64_t(M) * Q + 255) / 256), 256, 0, stream_>>>(
+                        tmp_q8, attn_out_, M * Q);
                 if (prof_) prof_->mark(stream_, FitqProfile::kAttn);
 
-                rdna4::fitq::gpu::linear(stream_, lw.wo, attn_out_, proj_, M, act_slab_.data(), kFitqActivationSlab);
+                if (wo_q8) {
+                    const auto act_o = rdna4::fitq::gpu::prepare_q8_1(
+                        stream_, tmp_q8, M, Q, lw.wo.rot_in, lw.wo.in_signs, act_slab_.data(), kFitqActivationSlab);
+                    rdna4::fitq::gpu::linear_prepared(stream_, lw.wo, act_o, proj_);
+                } else rdna4::fitq::gpu::linear(stream_, lw.wo, attn_out_, proj_, M, act_slab_.data(), kFitqActivationSlab);
                 if (prof_) prof_->mark(stream_, FitqProfile::kWo);
 
                 k_post_norm_add_pre_norm_f32<<<dim3(M), dim3(256), 0, stream_>>>(
@@ -1055,10 +1137,15 @@ private:
 
                 const auto act_ffn = rdna4::fitq::gpu::prepare(
                     stream_, norm_, M, H, lw.ffn_gate.rot_in, lw.ffn_gate.in_signs, act_slab_.data(), kFitqActivationSlab);
-                rdna4::fitq::gpu::linear_prepared(stream_, lw.ffn_gate, act_ffn, ff_gate_);
-                rdna4::fitq::gpu::linear_prepared(stream_, lw.ffn_up, act_ffn, ff_up_);
-                const std::int64_t ff_elems = std::int64_t(M) * FF;
-                k_swiglu_f32_inplace<<<static_cast<unsigned>((ff_elems + 255) / 256), 256, 0, stream_>>>(ff_gate_, ff_up_, ff_elems);
+                if (lw.ffn_gate.bits == lw.ffn_up.bits && lw.ffn_gate.rot_out == lw.ffn_up.rot_out &&
+                    lw.ffn_gate.bits != 8) {
+                    rdna4::fitq::gpu::linear_swiglu_prepared(stream_, lw.ffn_gate, lw.ffn_up, act_ffn, ff_gate_, ff_up_);
+                } else {
+                    rdna4::fitq::gpu::linear_prepared(stream_, lw.ffn_gate, act_ffn, ff_gate_);
+                    rdna4::fitq::gpu::linear_prepared(stream_, lw.ffn_up, act_ffn, ff_up_);
+                    const std::int64_t ff_elems = std::int64_t(M) * FF;
+                    k_swiglu_f32_inplace<<<static_cast<unsigned>((ff_elems + 255) / 256), 256, 0, stream_>>>(ff_gate_, ff_up_, ff_elems);
+                }
                 if (prof_) prof_->mark(stream_, FitqProfile::kFfnGateUp);
 
                 rdna4::fitq::gpu::linear(stream_, lw.ffn_down, ff_gate_, proj_, M, act_slab_.data(), kFitqActivationSlab);
@@ -1075,14 +1162,11 @@ private:
                 }
             }
 
-            // LM head for all M rows in ONE weight pass, then per-row scale + softcap + argmax
+            // LM head for all M rows in ONE weight pass, then batched scale + softcap + argmax (2 launches total!)
             rdna4::fitq::gpu::linear(stream_, model_->head, norm_, logits_, M, act_slab_.data(), kFitqActivationSlab);
-            for (int32_t m = 0; m < M; ++m) {
-                launch_scale_softcap_argmax(
-                    stream_, logits_ + static_cast<size_t>(m) * V, V, 0,
-                    cfg.logit_scale, cfg.final_logit_softcap,
-                    argmax_scratch_, decode_out_dev_ + m);
-            }
+            launch_scale_softcap_argmax_rows(
+                stream_, logits_, V, 0, cfg.logit_scale, cfg.final_logit_softcap,
+                argmax_scratch_, decode_out_dev_, M);
         };
         // Positions live on device, but RowSplits is passed by value. The split
         // counts are monotone: run boundary-crossing windows eagerly.
@@ -1315,9 +1399,8 @@ private:
                 if (same_rot_in(L.wq, L.wk) && same_rot_in(L.wq, L.wv)) {
                     const auto act = rdna4::fitq::gpu::prepare(
                         stream_, d.xc_f32, B, H, L.wq.rot_in, L.wq.in_signs, act_slab_.data(), kFitqActivationSlab);
-                    rdna4::fitq::gpu::linear_prepared(stream_, L.wq, act, d.q);
-                    rdna4::fitq::gpu::linear_prepared(stream_, L.wk, act, d.k);
-                    rdna4::fitq::gpu::linear_prepared(stream_, L.wv, act, d.v);
+                    const rdna4::fitq::gpu::OutputPart qkv_parts[3] = {{L.wq, d.q}, {L.wk, d.k}, {L.wv, d.v}};
+                    rdna4::fitq::gpu::linear_prepared_multi(stream_, qkv_parts, 3, act);
                 } else {
                     rdna4::fitq::gpu::linear(stream_, L.wq, d.xc_f32, d.q, B, act_slab_.data(), kFitqActivationSlab);
                     rdna4::fitq::gpu::linear(stream_, L.wk, d.xc_f32, d.k, B, act_slab_.data(), kFitqActivationSlab);
@@ -1351,18 +1434,25 @@ private:
             if (dm.is_fitq) {
                 rdna4::fitq::gpu::linear(stream_, L.ffn_conv_proj, d.xn, d.dyn, B, act_slab_.data(), kFitqActivationSlab);
                 launch_dfl_conv(stream_, d.xn, d.dyn, cpr, L.ffn_conv_base, 0, nullptr, d.xc_f32, nullptr, B, H, c.conv_group);
-                if (same_rot_in(L.gate, L.up)) {
+                if (same_rot_in(L.gate, L.up) && L.gate.bits == L.up.bits && L.gate.rot_out == L.up.rot_out &&
+                    L.gate.bits != 8) {
                     const auto act = rdna4::fitq::gpu::prepare(
                         stream_, d.xc_f32, B, H, L.gate.rot_in, L.gate.in_signs, act_slab_.data(), kFitqActivationSlab);
-                    rdna4::fitq::gpu::linear_prepared(stream_, L.gate, act, d.ff_gate);
-                    rdna4::fitq::gpu::linear_prepared(stream_, L.up, act, d.ff_up);
+                    rdna4::fitq::gpu::linear_swiglu_prepared(stream_, L.gate, L.up, act, d.ff_gate, d.ff_up);
                 } else {
-                    rdna4::fitq::gpu::linear(stream_, L.gate, d.xc_f32, d.ff_gate, B, act_slab_.data(), kFitqActivationSlab);
-                    rdna4::fitq::gpu::linear(stream_, L.up, d.xc_f32, d.ff_up, B, act_slab_.data(), kFitqActivationSlab);
+                    if (same_rot_in(L.gate, L.up)) {
+                        const auto act = rdna4::fitq::gpu::prepare(
+                            stream_, d.xc_f32, B, H, L.gate.rot_in, L.gate.in_signs, act_slab_.data(), kFitqActivationSlab);
+                        rdna4::fitq::gpu::linear_prepared(stream_, L.gate, act, d.ff_gate);
+                        rdna4::fitq::gpu::linear_prepared(stream_, L.up, act, d.ff_up);
+                    } else {
+                        rdna4::fitq::gpu::linear(stream_, L.gate, d.xc_f32, d.ff_gate, B, act_slab_.data(), kFitqActivationSlab);
+                        rdna4::fitq::gpu::linear(stream_, L.up, d.xc_f32, d.ff_up, B, act_slab_.data(), kFitqActivationSlab);
+                    }
+                    const std::int64_t ff_elems = std::int64_t(B) * ff;
+                    k_swiglu_f32_inplace<<<static_cast<unsigned>((ff_elems + 255) / 256), 256, 0, stream_>>>(
+                        d.ff_gate, d.ff_up, ff_elems);
                 }
-                const std::int64_t ff_elems = std::int64_t(B) * ff;
-                k_swiglu_f32_inplace<<<static_cast<unsigned>((ff_elems + 255) / 256), 256, 0, stream_>>>(
-                    d.ff_gate, d.ff_up, ff_elems);
                 rdna4::fitq::gpu::linear(stream_, L.down, d.ff_gate, d.o, B, act_slab_.data(), kFitqActivationSlab);
             } else {
                 require(launch_dfl_gemv_bf16(stream_, L.ffn_conv_proj_bf16, d.xn, d.dyn, B, cpr, H),
@@ -1768,6 +1858,7 @@ public:
                 d.centre = 128.0f;
             } else {
                 require(t.code != nullptr, "packed matrix missing code: " + t.name);
+                require(t.code->kS % 8 == 0 || t.code->kS == 20, "unsupported FITQ code " + std::string(t.code->name) + ": " + t.name);
                 d.bits = static_cast<int>(t.code->kS / 4);
                 d.unit = t.unit;
                 d.centre = t.code->centre();

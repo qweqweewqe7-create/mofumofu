@@ -207,6 +207,21 @@ every expert in VRAM. If Windows does not give the pinned RAM, those experts run
 `MOFU_G4MOE_CACHE=0` turns the cache off for Gemma, `MOFU_G4MOE_STATS=1` and `MOFU_INKLING_STATS=1` print hit rates.
 Code: `rdna4/runtime/expert_cache.hpp` and `expert_residency.hpp`. Tests: `gemma4moe_cpu`, `planner`, `inkling2_plan_chat`.
 
+### Thinking levels and unloading
+
+`thinking_levels()` names the levels a chat template offers; `format_chat()` takes one of them. Its prompts were compared with
+the published templates rendered by Jinja: 204 cases (ten templates, every level, with and without tools), all equal.
+
+With `--keep-alive` the server that owns the port never touches a GPU. `ModelKeeper` starts `mofu serve` once more with the same
+options on a free loopback port (`launch_model_process()`), passes the requests on as they came and ends that process when the
+time is up. Destroying the engine in the same process was tried first: HIP kept 2.2 GiB of VRAM, a second load of
+Qwen4 failed with `unspecified launch failure`, and Gemma had room for fewer experts. A pipe tells the process to end, also if
+the server crashes. Without `--keep-alive` there is one process, as before.
+
+RX 9070 XT, 16K context: VRAM in use after unloading is 0.15 GiB, the idle level, for every model; answers at temperature 0 and speeds
+are the same after each load. The first reply after unloading takes 3 s (Qwen3.5 9B), 6 s (Gemma 4 26B), 9 s (Qwen4, Muse FITQ), 8 s
+(Inkling) and 20 s (Qwen3.8), with the model file in the Windows file cache.
+
 ### JSON replies
 
 A reply with `response_format` may only use tokens that the grammar allows. Listing them walks the whole vocabulary: 14-27 ms a

@@ -8,8 +8,27 @@
 
 namespace mg {
 
+// ---- Prefill FP8 E4M3 activations (MOFU_MUSE_FP8) ----
+// Row-tiled block-scaled layout for the FP8 WMMA GEMMs: an [M, K] matrix is a grid of 128-row tiles; tile (mt, kb)
+// sits at index mt * (K / B) + kb and holds E4M3 codes of rows [128 mt, 128 mt + 128) x K [B kb, B kb + B) plus one
+// FP32 scale per row (value = code * sc[row], sc = block amax / 448). B = 256 for the GEMM inputs written by the
+// norms and the attention (Fp8Tile256: 4 slices of 64 K, one 16-byte load per lane and K step), B = 64 for the FFN
+// hidden state written by the gate/up kernel (Fp8Tile64). Rows past M inside the last tile are never read.
+struct alignas(16) Fp8Tile256 {
+    uint8_t q[4][128][64];
+    float sc[128];
+};
+struct alignas(16) Fp8Tile64 {
+    uint8_t q[128][64];
+    float sc[128];
+};
+static_assert(sizeof(Fp8Tile256) == 33280 && sizeof(Fp8Tile64) == 8704, "FP8 tile layout");
+inline size_t fp8_tiles256_bytes(size_t M, size_t K) { return (M + 127) / 128 * (K / 256) * sizeof(Fp8Tile256); }
+inline size_t fp8_tiles64_bytes(size_t M, size_t K) { return (M + 127) / 128 * (K / 64) * sizeof(Fp8Tile64); }
+
 // Lookup token_embd[tokens[m]] (Q4_K), apply weightless RMSNorm(eps), store into x_out[M, dim],
-// and fuse layer-0 pre-attn RMSNorm(attn_norm_w, eps) -> q8_out (decode) or f16_out (prefill).
+// and fuse layer-0 pre-attn RMSNorm(attn_norm_w, eps) -> q8_out (decode) or f16_out / fp8_out (prefill).
+// fp8_out: rows m land in tile rows fp8_row0 + m (image cells start anywhere inside a chunk).
 void launch_embd_rms_norm_q4k(
     hipStream_t stream,
     const void * tok_embd_q4k,
@@ -20,7 +39,9 @@ void launch_embd_rms_norm_q4k(
     uint16_t * f16_out,
     int32_t M,
     int32_t dim,
-    float eps);
+    float eps,
+    Fp8Tile256 * fp8_out = nullptr,
+    int32_t fp8_row0 = 0);
 
 // QK-Norm (eps=1e-5) + optional LLAMA_ROPE_TYPE_NORM (adjacent pairs 2i, 2i+1; SWA layers only, NoPE on global)
 // + KV cache store into head-major [n_kv_heads, cap, head_dim]: FP16, or Q8_0 (kv_q8.hpp, cells = n_kv_heads * cap)
@@ -101,7 +122,9 @@ void launch_flash_decode_d128_gated_q8(
     int32_t swa_window,
     int32_t n_splits);
 
-// Prefill FlashAttention for D=128 over the FP16 / Q8_0 KV cache, fusing sigmoid(gate) * attn_out -> FP16.
+// Prefill FlashAttention for D=128 over the FP16 / Q8_0 KV cache, fusing sigmoid(gate) * attn_out -> FP16, or with
+// out_fp8 != nullptr -> FP8 tiles [M, q_head_count * 128] (one scale per row and head pair; q_head_start and
+// q_head_count even) instead of out_f16.
 void launch_flash_prefill_d128_gated_f16(
     hipStream_t stream,
     const float * Q,               // [M, q_head_count, 128]
@@ -117,10 +140,11 @@ void launch_flash_prefill_d128_gated_f16(
     int32_t total_q_heads,
     int32_t n_kv_heads,
     int32_t cache_cap,
-    int32_t swa_window);
+    int32_t swa_window,
+    Fp8Tile256 * out_fp8 = nullptr);
 
 // Fused post_norm(proj, post_w, post_eps=1e-8) -> x += normed -> optional next_pre_norm(x, next_w, pre_eps=1e-5)
-// -> q8_out / f16_out.
+// -> q8_out / f16_out / fp8_out (rows m -> tile rows fp8_row0 + m).
 void launch_post_norm_add_pre_norm_mg(
     hipStream_t stream,
     float * x,
@@ -132,7 +156,9 @@ void launch_post_norm_add_pre_norm_mg(
     int32_t M,
     int32_t dim,
     float post_eps,
-    float pre_eps);
+    float pre_eps,
+    Fp8Tile256 * next_fp8_out = nullptr,
+    int32_t fp8_row0 = 0);
 
 // Fused FFN gate + up Q4_K sdot4 GEMV + SiLU(gate) * up + Q8_1 quantization in ONE launch.
 // M = 1..kMaxGateUpRows (16) token rows (X_q8 [M, K/32], q8_out [M, N/32]); every weight block is read ONCE for all
@@ -267,6 +293,40 @@ bool launch_gemm_wmma_q4k_gate_up_swiglu_f16(
     const void * W_up_q4k,
     const uint16_t * X_f16,
     uint16_t * H_f16,
+    int32_t M,
+    int32_t N,
+    int32_t K);
+
+// ---- Prefill FP8 E4M3 WMMA GEMMs over Q4_K weights (2x the FP16 WMMA rate) ----
+// Weights are dequantized per Q4_K superblock row and re-encoded as E4M3 with one scale per row and superblock (B256
+// kernels) or per row and 64-K pair (B64), so the FP32 partial sums are rescaled once per 256 / 64 K. X tile rows start
+// at the first row of X (callers pass X + first_tile * (K / B)). Returns false for unsupported shapes.
+// MULTI: Y_s[M, N_s] = X[M, K] * W_s^T for up to 4 segments sharing X (Q | K | V | attn-gate, or one segment).
+bool launch_gemm_fp8_q4k_multi(
+    hipStream_t stream,
+    const Q4KGemmSeg * segs,
+    int32_t n_segs,
+    const Fp8Tile256 * X,
+    int32_t M,
+    int32_t K);
+
+// Fused FFN: H[M, N] = FP8 tiles of SiLU(X * W_gate^T) * (X * W_up^T) (N % 64 == 0), no FP32 [M, N] scratch.
+bool launch_gemm_fp8_q4k_gate_up_swiglu(
+    hipStream_t stream,
+    const void * W_gate_q4k,
+    const void * W_up_q4k,
+    const Fp8Tile256 * X,
+    Fp8Tile64 * H,
+    int32_t M,
+    int32_t N,
+    int32_t K);
+
+// Y[M, N] = X[M, K] * W^T over 64-blocked FP8 X (ffn_down).
+bool launch_gemm_fp8_q4k_b64(
+    hipStream_t stream,
+    const void * W_q4k,
+    const Fp8Tile64 * X,
+    float * Y,
     int32_t M,
     int32_t N,
     int32_t K);

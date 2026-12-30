@@ -169,6 +169,41 @@ void expert_tests() {
     }
 }
 
+// The routes of a batch by expert: the same lists as a stable sort on the CPU, for every size of a prefill chunk.
+void route_tests() {
+    using namespace gpu;
+    std::mt19937 draw(20261229); // Its own: the prompts of the model tests stay the same.
+    for (const int M : {1, 3, 77, 128, 1000, 2048, 4096}) {
+        std::vector<std::int32_t> ids(std::size_t(M) * kActive);
+        for (int m = 0; m < M; ++m) { // Eight different experts per token, some of them much more often than others.
+            std::vector<int> all(kExperts);
+            for (int e = 0; e < kExperts; ++e) all[std::size_t(e)] = e;
+            for (int k = 0; k < kActive; ++k) {
+                const int pick = draw() % 2 ? k + int(draw() % 12) : k + int(draw() % std::uint32_t(kExperts - k));
+                std::swap(all[std::size_t(k)], all[std::size_t(pick)]);
+                ids[std::size_t(m) * kActive + std::size_t(k)] = all[std::size_t(k)];
+            }
+        }
+        std::vector<std::int32_t> perm, counts(kExperts);
+        std::vector<RouteTile> tiles;
+        for (int e = 0; e < kExperts; ++e) {
+            const int first = int(perm.size());
+            for (std::size_t r = 0; r < ids.size(); ++r) if (ids[r] == e) perm.push_back(std::int32_t(r));
+            counts[std::size_t(e)] = int(perm.size()) - first;
+            for (int r = 0; r < counts[std::size_t(e)]; r += kTileRows) tiles.push_back({e, first + r, std::min(kTileRows, counts[std::size_t(e)] - r), 0});
+        }
+        const Buffer<std::int32_t> ids_gpu(ids);
+        Buffer<std::int32_t> perm_gpu(ids.size()), n_tiles(1), counts_gpu(kExperts);
+        Buffer<RouteTile> tiles_gpu(max_route_tiles(M));
+        launch_route_build(nullptr, ids_gpu.data, M, perm_gpu.data, tiles_gpu.data, n_tiles.data, counts_gpu.data);
+        REQUIRE(perm_gpu.read() == perm);
+        REQUIRE(counts_gpu.read() == counts);
+        REQUIRE(n_tiles.read()[0] == int(tiles.size()));
+        const auto got = tiles_gpu.read();
+        REQUIRE(!std::memcmp(got.data(), tiles.data(), tiles.size() * sizeof(RouteTile)));
+    }
+}
+
 void matrix_tests() {
     using namespace gpu;
     // Every weight format and width, decode and prefill.
@@ -555,6 +590,7 @@ int main() try {
     const int primary = setting("MOFU_INKLING_TEST_GPU", count > 1 ? 1 : 0);
     check(hipSetDevice(primary), "select the GPU");
     expert_tests();
+    route_tests();
     matrix_tests();
     cache_tests();
     attention_tests();

@@ -1,3 +1,4 @@
+#include <rdna4/context_choice.hpp>
 #include <rdna4/plan.hpp>
 #include <rdna4/speculative.hpp>
 
@@ -830,6 +831,32 @@ int main() try {
         const auto d32 = make_plan(h32, nullptr, qwen4(), {});
         REQUIRE(inside(d32, small) && d32.budget.host_pinned <= 13 * GiB && d32.budget.host_weights <= 28 * GiB);
         REQUIRE(!make_plan(h64, nullptr, qwen4(10), {}).runnable); // No kernel for these experts.
+        {   // A limit for pinned RAM moves experts to ordinary RAM, and drops none.
+            UserRequest r;
+            r.pin_limit = 4 * GiB;
+            const auto p = make_plan(h64, nullptr, qwen4(), r);
+            REQUIRE(inside(p, small) && std::get<Qwen4ExpPlan>(p.backend).host_pinned_bytes == 4 * GiB);
+            REQUIRE(nemo_pins(h192, r) == 4 * GiB);
+            r.pin_limit = 100 * GiB;
+            REQUIRE(std::get<Qwen4ExpPlan>(make_plan(h64, nullptr, qwen4(), r).backend).host_pinned_bytes ==
+                    std::get<Qwen4ExpPlan>(d64.backend).host_pinned_bytes);
+        }
+        // Files that the engines cannot read are refused by name, not after loading (#7).
+        const auto refused = [&](WeightIndex w, std::uint32_t good, std::uint32_t bad, std::string name) {
+            auto one = host(192, 16, 2, 170);
+            one.gpus = {gpu(0, true, false)};
+            w.tensors.push_back({"output_norm.weight", 0, 0, {4096}, 0, 16384});
+            w.tensors.push_back({name, good, 0, {4096, 256}, 0, MiB});
+            const auto said = [&](const PlacementPlan& p) {
+                return std::ranges::any_of(p.rationale, [&](const std::string& s) { return s.find("cannot read the format of " + name) != s.npos; });
+            };
+            const bool before = said(make_plan(one, nullptr, w, {}));
+            w.tensors.back().type = bad;
+            const auto p = make_plan(one, nullptr, w, {});
+            return !before && !p.runnable && p.shortfall && said(p);
+        };
+        REQUIRE(refused(nemochonk(), 30, 12, "output.weight") && refused(nemochonk(), 39, 12, "blk.3.ffn_up_exps.weight"));
+        REQUIRE(refused(muse_release(), 12, 19, "blk.0.ffn_up.weight"));
         h64.gpus[0].wddm_shared_usage = 14 * GiB; // Another program holds shared memory.
         REQUIRE(inside(make_plan(h64, nullptr, qwen4(), {}), small));
 
@@ -869,6 +896,88 @@ int main() try {
         bool rejected = false;
         try { make_plan(h128, nullptr, flash_next(), with_draft); } catch (const std::invalid_argument&) { rejected = true; }
         REQUIRE(rejected);
+    }
+
+    { // The context to offer without --ctx.
+        const auto fake = [](Bytes weights, Bytes kv_per_1k, bool cache, unsigned crowded = ~0u) {
+            return [=](unsigned context) {
+                PlacementPlan p;
+                const auto kv = kv_per_1k * (context / 1024);
+                p.budget.gpu_kv = {kv};
+                p.budget.gpu_weights = {cache ? std::min(weights, 14 * GiB - std::min(kv, 14 * GiB)) : weights};
+                p.runnable = cache ? kv < 12 * GiB : weights + kv <= 14 * GiB;
+                p.crowds_others = context >= crowded;
+                return p;
+            };
+        };
+        const auto standard = [](const ContextChoices& c) { return c.fit.at(c.standard).context / 1024; };
+        const auto dense = context_choices(1048576, fake(10 * GiB, 8 * MiB, false)); // 512K would fill the card exactly.
+        REQUIRE(dense.fit.size() == 6 && dense.fit.front().context == 16384 && dense.fit.back().context == 524288);
+        REQUIRE(standard(dense) == 128 && dense.fit[3].kv == GiB && dense.fit[3].lost == 0);
+        const auto moe = context_choices(262144, fake(20 * GiB, 24 * MiB, true));
+        REQUIRE(standard(moe) == 64 && moe.fit.size() == 5 && moe.fit.back().lost > 0.4);
+        // 32K is worth more than the experts it displaces, but nothing that does not fit is offered.
+        REQUIRE(standard(context_choices(262144, fake(20 * GiB, 100 * MiB, true))) == 32);
+        REQUIRE(standard(context_choices(262144, fake(13824 * MiB, 24 * MiB, false))) == 16);
+        const auto tight = context_choices(262144, fake(14 * GiB - 200 * MiB, 24 * MiB, false));
+        REQUIRE(tight.fit.size() == 2 && standard(tight) == 8 && tight.fit.front().context == 4096);
+        REQUIRE(context_choices(262144, fake(15 * GiB, 24 * MiB, false)).fit.empty());
+        // The model's own limit comes last, whatever it is.
+        const auto odd = context_choices(40960, fake(GiB, MiB, false));
+        REQUIRE(odd.fit.size() == 3 && odd.fit.back().context == 40960 && standard(odd) == 40);
+        const auto tiny = context_choices(2048, fake(GiB, MiB, false));
+        REQUIRE(tiny.fit.size() == 1 && tiny.fit.front().context == 2048);
+        // Other programs keep their VRAM unless the model needs it in any case.
+        REQUIRE(standard(context_choices(262144, fake(GiB, MiB, false, 65536))) == 32);
+        REQUIRE(standard(context_choices(262144, fake(GiB, MiB, false, 1))) == 128);
+
+        REQUIRE(parse_context("65536") == 65536 && parse_context("64K") == 65536 && parse_context("1m") == 1048576);
+        REQUIRE(context_text(65536) == "64K" && context_text(1048576) == "1M" && context_text(5000) == "5000");
+        const auto fails = [](auto&& f) {
+            try { f(); } catch (const std::invalid_argument&) { return true; }
+            return false;
+        };
+        for (const auto* bad : {"", "K", "-1", "64 K", "64KB", "1.5K", "4194304K", "99999999999999999999"})
+            REQUIRE(fails([&] { (void)parse_context(bad); }));
+        REQUIRE(context_answer(moe, "") == 65536 && context_answer(moe, " 1 ") == 16384 && context_answer(moe, "5") == 262144);
+        REQUIRE(context_answer(moe, "100k") == 102400 && context_answer(moe, "50000") == 50000);
+        for (const auto* bad : {"0", "6", "64", "1M", "yes"}) REQUIRE(fails([&] { (void)context_answer(moe, bad); }));
+        const auto question = context_question(dense, 20);
+        REQUIRE(question.find("4)  128K   1.00 GiB of VRAM  <- default\n") != question.npos);
+        const auto slower = context_question(moe, 20); // Only what costs more than the default says so.
+        REQUIRE(slower.find("3)   64K   1.50 GiB of VRAM  <- default\n") != slower.npos);
+        REQUIRE(slower.find("4)  128K   3.00 GiB of VRAM, may be slower: ") != slower.npos);
+        REQUIRE(question.find("up to 1M, but that does not fit here") != question.npos);
+
+        auto h = host(64, 8, 1, 8);
+        h.gpus = {gpu(0, true, false)};
+        const auto real = context_choices(262144, [&](unsigned context) {
+            UserRequest r;
+            r.context = context;
+            return make_plan(h, nullptr, qwen4(), r);
+        });
+        REQUIRE(real.fit.size() >= 4 && standard(real) >= 32 && standard(real) <= 128);
+
+        // Non-binding --vram-limit and WDDM-budget exceedance notes (#7 follow-up).
+        {
+            auto h_note = host(64, 8, 1, 8);
+            h_note.gpus = {gpu(0, true, false)};
+            h_note.gpus[0].wddm_known = true;
+            h_note.gpus[0].wddm_budget = 14 * GiB;
+            h_note.gpus[0].wddm_usage = 0;
+            h_note.gpus[0].vram_others_known = true;
+            h_note.gpus[0].vram_others = 2 * GiB;
+            UserRequest r;
+            r.gpu_limit = 24 * GiB;
+            const auto pn = make_plan(h_note, nullptr, qwen4(), r);
+            REQUIRE(pn.runnable);
+            const auto has_msg = [&](const char* sub) {
+                return std::any_of(pn.rationale.begin(), pn.rationale.end(),
+                                   [&](const std::string& s) { return s.find(sub) != std::string::npos; });
+            };
+            REQUIRE(has_msg("did not bind"));
+            REQUIRE(has_msg("exceeds Windows WDDM budget"));
+        }
     }
 
     const std::int32_t draft[]{4, 5}, none[]{7, 5}, one[]{4, 7}, both[]{4, 5};

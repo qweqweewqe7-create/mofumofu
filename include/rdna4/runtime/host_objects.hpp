@@ -96,7 +96,8 @@ private:
 };
 
 // Threads that spin between tasks and then sleep. To wake them takes longer than a short task,
-// such as one expert.
+// such as one expert. run() waits for the tasks, not for the threads: one that the system wakes late
+// finds nothing left to do.
 class Workers {
 public:
     Workers(unsigned threads, std::vector<std::uint32_t> cpus) : cpus_(std::move(cpus)) {
@@ -122,14 +123,18 @@ public:
         self_ = const_cast<void*>(static_cast<const void*>(&f));
         count_ = count;
         next_.store(0, std::memory_order_relaxed);
-        busy_.store(unsigned(threads_.size()), std::memory_order_relaxed);
+        done_.store(0, std::memory_order_relaxed);
+        open_.store(true, std::memory_order_seq_cst);
         round_.fetch_add(1, std::memory_order_seq_cst);
         if (asleep_.load(std::memory_order_seq_cst)) {
             { std::lock_guard lock(mutex_); }
             wake_.notify_all();
         }
         work();
-        while (busy_.load(std::memory_order_acquire)) _mm_pause();
+        while (done_.load(std::memory_order_acquire) < count) _mm_pause();
+        // f and the counters belong to this call: a thread on its way in now sees the round closed.
+        open_.store(false, std::memory_order_seq_cst);
+        while (inside_.load(std::memory_order_seq_cst)) _mm_pause();
     }
 
     void copy(void* dst, const void* src, std::size_t bytes) {
@@ -143,7 +148,10 @@ public:
 private:
     static constexpr std::uint64_t kSpinTicks = 40'000'000; // About 10 ms, the time of a token.
     void work() {
-        for (std::size_t i; (i = next_.fetch_add(1, std::memory_order_relaxed)) < count_;) call_(self_, i);
+        for (std::size_t i; (i = next_.fetch_add(1, std::memory_order_relaxed)) < count_;) {
+            call_(self_, i);
+            done_.fetch_add(1, std::memory_order_release);
+        }
     }
     void loop(unsigned index) {
         if (index < cpus_.size()) {
@@ -166,16 +174,17 @@ private:
         for (;;) {
             const auto since = __rdtsc();
             while (round_.load(std::memory_order_acquire) == seen && !stop_ && __rdtsc() - since < kSpinTicks) _mm_pause();
-            if (round_.load(std::memory_order_acquire) == seen) {
+            if (round_.load(std::memory_order_acquire) == seen && !stop_) {
                 std::unique_lock lock(mutex_);
                 asleep_.fetch_add(1, std::memory_order_seq_cst);
                 wake_.wait(lock, [&] { return stop_ || round_.load(std::memory_order_seq_cst) != seen; });
                 asleep_.fetch_sub(1, std::memory_order_relaxed);
             }
             if (stop_) return;
-            ++seen; // run() waits for every thread, so none skips a round.
-            work();
-            busy_.fetch_sub(1, std::memory_order_release);
+            seen = round_.load(std::memory_order_acquire); // Rounds that ended meanwhile are skipped.
+            inside_.fetch_add(1, std::memory_order_seq_cst);
+            if (open_.load(std::memory_order_seq_cst)) work();
+            inside_.fetch_sub(1, std::memory_order_release);
         }
     }
 
@@ -185,8 +194,9 @@ private:
     std::condition_variable wake_;
     std::atomic<bool> stop_{false};
     std::atomic<std::uint64_t> round_{0};
-    std::atomic<unsigned> asleep_{0}, busy_{0};
-    std::atomic<std::size_t> next_{0};
+    std::atomic<bool> open_{false};
+    std::atomic<unsigned> asleep_{0}, inside_{0};
+    std::atomic<std::size_t> next_{0}, done_{0};
     std::size_t count_ = 0;
     void (*call_)(void*, std::size_t) = nullptr;
     void* self_ = nullptr;

@@ -15,6 +15,7 @@
 //   MOFU_NEMO_PEER_RTT_US      round-trip floor used by the cost model (default 150 us; 0 = legacy static model)
 // Without host backing GPU1 stays the only executor of its routes and is always offloaded.
 #include "prefill_policy.hpp"
+#include "verify_policy.hpp"
 
 #include <algorithm>
 #include <array>
@@ -221,21 +222,44 @@ struct MtpProfile {
     std::uint64_t gpu0_routes = 0, gpu1_routes = 0, cpu_routes = 0;
 };
 
+// DFlash-2 rounds (MOFU_NEMO_PROFILE=1): drafts, their width, acceptance and the arm of each round.
+struct Df2Profile {
+    double flush_ms = 0, draft_ms = 0, verify_ms = 0, round_ms = 0;
+    std::uint64_t flushed_rows = 0, drafts = 0, rounds = 0, skipped = 0, drafted = 0, accepted = 0, committed = 0;
+    std::array<std::uint64_t, kVerifyMax + 1> width{}; // rounds by verified rows
+    std::array<std::uint64_t, 3> arm{};               // rounds by arm: plain, MTP, DFlash-2
+};
+
 class NemoProfiler {
 public:
-    enum Class { Decode = 0, Verify = 1, Prefill = 2, kClasses = 3 };
+    // One class per forward kind, and one per verification width: Verify is the two-row class (native MTP), Verify + M - 2 the
+    // M-row one.
+    enum Class { Decode = 0, Prefill = 1, Replay = 2, Verify = 3, kClasses = Verify + kVerifyMax - 1 };
 
     void init(int n_layers) {
         for (auto& c : cls_) c.layers.assign(std::size_t(n_layers), {});
     }
-    static constexpr Class classify(int M) noexcept {
-        return M == 1 ? Decode : M == 2 ? Verify : Prefill;
+    static constexpr Class verify(int M) noexcept { return Class(Verify + std::clamp(M, 2, kVerifyMax) - 2); }
+    static constexpr Class classify(ForwardKind kind, int M) noexcept {
+        switch (kind) {
+        case ForwardKind::Decode: return Decode;
+        case ForwardKind::Verify: return verify(M);
+        case ForwardKind::Prefill: return Prefill;
+        case ForwardKind::Replay: break;
+        }
+        return Replay;
+    }
+    static constexpr const char* name(int c) noexcept {
+        constexpr const char* names[kClasses] = {"decode", "prefill", "replay", "verify2", "verify3", "verify4",
+                                                 "verify5", "verify6", "verify7", "verify8"};
+        return c >= 0 && c < kClasses ? names[c] : "?";
     }
     ClassProfile& at(Class c) { return cls_[c]; }
     MtpProfile& mtp() { return mtp_; }
+    Df2Profile& df2() { return df2_; }
     bool empty() const {
         for (const auto& c : cls_) if (c.forwards) return false;
-        return mtp_.calls == 0;
+        return mtp_.calls == 0 && df2_.drafts == 0 && df2_.rounds == 0;
     }
     static void clear(ClassProfile& c) {
         auto layers = std::move(c.layers);
@@ -246,6 +270,7 @@ public:
     void clear() {
         for (auto& c : cls_) clear(c);
         mtp_ = {};
+        df2_ = {};
     }
 
     void add(Class cls, const ClassProfile& sample) {
@@ -263,7 +288,7 @@ public:
     }
 
     void print(std::FILE* f, const char* tag) const {
-        static constexpr const char* names[kClasses] = {"decode", "verify", "prefill"};
+        const auto names = [](int c) { return name(c); };
         for (int ci = 0; ci < kClasses; ++ci) {
             const auto& c = cls_[ci];
             if (!c.forwards) continue;
@@ -273,11 +298,11 @@ public:
             using enum LayerProfile::Lane;
             std::fprintf(f, "[mofu] nemochonk profile (%s) %s: forwards=%llu tokens=%llu total=%.3f ms/fwd "
                             "ms/tok=%.3f gpu1_rtt=%.1f us (%llu samples)\n",
-                         tag, names[ci], count(c.forwards), count(c.tokens), c.total_ms * per,
+                         tag, names(ci), count(c.forwards), count(c.tokens), c.total_ms * per,
                          average(c.total_ms, c.tokens), average(sum.rtt_us_sum, sum.rtt_samples), count(sum.rtt_samples));
             const auto& crit = sum.critical;
             if (c.detailed) {
-                std::fprintf(f, "[mofu]   %s GPU0 ms/fwd:", names[ci]);
+                std::fprintf(f, "[mofu]   %s GPU0 ms/fwd:", names(ci));
                 constexpr const char* labels[] = {"hc_norm_ms", "proj_qkv_ms", "ssm_conv_gdp_ms", "mqa_attn_ms",
                     "shared_dense_ffn_ms", "latent_up_ms", "router_handoff_ms", "gpu0_moe_ms",
                     "indexer_scores_ms", "indexer_select_ms"};
@@ -323,7 +348,7 @@ public:
             std::fprintf(f, "[mofu]   %s ms/fwd: embed_ms=%.3f non_moe_dense_ms=%.3f moe_gpu0_wait_ms=%.3f "
                             "moe_cpu_ms=%.3f moe_gpu1_wait_ms=%.3f lm_head_sync_ms=%.3f "
                             "crit_cpu=%llu crit_gpu1=%llu crit_gpu0=%llu\n",
-                         names[ci], c.embed_ms * per, c.dense_ms * per, (sum.gpu0_ms + sum.gpu0_residual_ms) * per,
+                         names(ci), c.embed_ms * per, c.dense_ms * per, (sum.gpu0_ms + sum.gpu0_residual_ms) * per,
                          sum.cpu_ms * per, sum.gpu1_wait_ms * per, c.lm_head_sync_ms * per,
                          count(crit[Cpu]), count(crit[Gpu1]), count(crit[Gpu0]));
             std::fprintf(f, "[mofu]   layer  calls   gpu0_ms gpu1_wait_ms   cpu_ms reduce_ms  gpu0_hits gpu1_hits "
@@ -344,6 +369,7 @@ public:
             row("sum", sum);
         }
 
+        print_df2(f, tag);
         const auto& m = mtp_;
         if (!m.calls) return;
         std::fprintf(f, "[mofu] nemochonk profile (%s) mtp blk.40: mtp_calls=%llu mtp_accepted=%llu "
@@ -363,6 +389,26 @@ public:
                      count(m.m2_rounds), count(m.rollbacks), count(m.committed_tokens),
                      average(m.verify_ms, m.m2_rounds), average(m.rollback_ms, m.rollbacks),
                      average(m.round_total_ms, m.m2_rounds), average(m.round_total_ms, m.committed_tokens));
+        if (cls_[Decode].tokens)
+            std::fprintf(f, " vs M=1 ms/tok=%.3f", average(cls_[Decode].total_ms, cls_[Decode].tokens));
+        std::fputc('\n', f);
+    }
+
+    void print_df2(std::FILE* f, const char* tag) const {
+        const auto& d = df2_;
+        if (!d.drafts && !d.rounds) return;
+        std::fprintf(f, "[mofu] nemochonk profile (%s) dflash2: arms plain=%llu mtp=%llu df2=%llu drafts=%llu skipped=%llu "
+                        "draft_ms=%.3f flush_ms/row=%.4f flushed_rows=%llu (ms/draft)\n",
+                     tag, count(d.arm[0]), count(d.arm[1]), count(d.arm[2]), count(d.drafts), count(d.skipped),
+                     average(d.draft_ms, d.drafts), average(d.flush_ms, d.flushed_rows), count(d.flushed_rows));
+        if (!d.rounds) return;
+        std::fprintf(f, "[mofu]   df2 rounds=%llu drafted=%llu accepted=%llu accept_rate=%.2f%% tok/round=%.3f "
+                        "verify_ms=%.3f round_ms=%.3f ms/tok=%.3f widths",
+                     count(d.rounds), count(d.drafted), count(d.accepted), average(100.0 * double(d.accepted), d.drafted),
+                     average(double(d.committed), d.rounds), average(d.verify_ms, d.rounds), average(d.round_ms, d.rounds),
+                     average(d.round_ms, d.committed));
+        for (std::size_t m = 2; m < d.width.size(); ++m)
+            if (d.width[m]) std::fprintf(f, " M%zu=%llu", m, count(d.width[m]));
         if (cls_[Decode].tokens)
             std::fprintf(f, " vs M=1 ms/tok=%.3f", average(cls_[Decode].total_ms, cls_[Decode].tokens));
         std::fputc('\n', f);
@@ -403,6 +449,7 @@ private:
 
     std::array<ClassProfile, kClasses> cls_;
     MtpProfile mtp_;
+    Df2Profile df2_;
 };
 
 } // namespace nc

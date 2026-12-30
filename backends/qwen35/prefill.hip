@@ -213,6 +213,7 @@ struct GemmArgs {
     GemmPart part[kGemmParts]; // GateUp: the gate, then the up projection. They share the first y.
     int end[kGemmParts];
     int M, cols;
+    bool x_tiled, y_tiled, swizzle;
     float scale;
     const _Float16* x;
     std::size_t row; // Bytes of a row of weights.
@@ -230,19 +231,37 @@ template<QType T, Mode kMode> __global__ __launch_bounds__(128) void k_gemm(cons
     __shared__ std::int32_t routes[kExpert ? kTileRows : 1];
     const int t = threadIdx.x, lane = t & 31, wave = t >> 5, li = lane & 15, lh = lane >> 4, row = t >> 1, side = t & 1;
 
-    int rows, from = 0, n0, outputs, stride = 0;
+    int rows, from = 0, m_tile = 0, n0, outputs, stride = 0;
     const std::uint8_t *w, *up = nullptr;
     void* y = a.y;
     bool half = true;
     if constexpr (!kExpert) {
+        int n_tile = 0;
+        if (a.swizzle) {
+            // Group 8 N-tiles across M-tiles so weights stay hot in L2 while X tiles reuse across 8 N-tiles.
+            constexpr std::uint64_t kGrp = 8;
+            const std::uint64_t gx = gridDim.x, gy = gridDim.y;
+            const std::uint64_t flat = std::uint64_t(blockIdx.y) * gx + std::uint64_t(blockIdx.x);
+            const std::uint64_t g_stride = kGrp * gy;
+            const std::uint64_t g_id = flat / g_stride;
+            const std::uint64_t rem = flat - g_id * g_stride;
+            const std::uint64_t n0g = g_id * kGrp;
+            const std::uint64_t gw = gx - n0g < kGrp ? gx - n0g : kGrp;
+            const std::uint64_t mt = rem / gw;
+            m_tile = int(mt);
+            n_tile = int(n0g + (rem - mt * gw));
+        } else {
+            m_tile = int(blockIdx.x);
+            n_tile = int(blockIdx.y);
+        }
         int p = 0;
-        if constexpr (kPair) n0 = blockIdx.y * 64, up = a.part[1].m.w;
+        if constexpr (kPair) n0 = n_tile * 64, up = a.part[1].m.w;
         else {
-            while (int(blockIdx.y) >= a.end[p]) ++p;
-            n0 = (blockIdx.y - (p ? a.end[p - 1] : 0)) * 128;
+            while (n_tile >= a.end[p]) ++p;
+            n0 = (n_tile - (p ? a.end[p - 1] : 0)) * 128;
         }
         const auto& part = a.part[p];
-        from = blockIdx.x * kTileRows;
+        from = m_tile * kTileRows;
         rows = min(kTileRows, a.M - from);
         outputs = part.m.rows, w = part.m.w, y = part.y, half = part.half, stride = part.stride;
     } else {
@@ -259,10 +278,19 @@ template<QType T, Mode kMode> __global__ __launch_bounds__(128) void k_gemm(cons
         __syncthreads();
     }
 
+    const int steps = a.cols / 32;
     const _Float16* x_row = nullptr;
+    const std::size_t x_step = (!kExpert && a.x_tiled) ? std::size_t(kTileRows * 32) : std::size_t(32);
     if (row < rows) {
-        const int r = !kExpert ? from + row : kPair ? routes[row] / a.expert.experts.top : routes[row];
-        x_row = a.x + std::size_t(r) * a.cols;
+        if constexpr (!kExpert) {
+            if (a.x_tiled)
+                x_row = a.x + (std::size_t(m_tile) * std::size_t(steps)) * std::size_t(kTileRows * 32) + std::size_t(row) * 32;
+            else
+                x_row = a.x + std::size_t(from + row) * std::size_t(a.cols);
+        } else {
+            const int r = kPair ? routes[row] / a.expert.experts.top : routes[row];
+            x_row = a.x + std::size_t(r) * std::size_t(a.cols);
+        }
     }
     const std::uint8_t* w_row[2];
 #pragma unroll
@@ -270,7 +298,6 @@ template<QType T, Mode kMode> __global__ __launch_bounds__(128) void k_gemm(cons
         const int r = kPair ? n0 + row : n0 + row + i * 64;
         w_row[i] = r < outputs ? (kPair && i ? up : w) + std::size_t(r) * a.row : nullptr;
     }
-    const int steps = a.cols / 32;
     // Lanes read rows with a stride of 64 bytes. Swapping groups of eight columns by row spreads them over the banks.
     const int c0 = ((2 * side) ^ (row & 3)) * 8, c1 = ((2 * side + 1) ^ (row & 3)) * 8;
 
@@ -278,7 +305,7 @@ template<QType T, Mode kMode> __global__ __launch_bounds__(128) void k_gemm(cons
     Weights<T> w_next[2] = {};
     const auto fetch = [&](int step) __attribute__((always_inline)) {
         if (x_row) {
-            const auto* p = reinterpret_cast<const uint4*>(x_row + 32 * step + 16 * side);
+            const auto* p = reinterpret_cast<const uint4*>(x_row + std::size_t(step) * x_step + 16 * side);
             x_next[0] = p[0], x_next[1] = p[1];
         }
 #pragma unroll
@@ -347,8 +374,18 @@ template<QType T, Mode kMode> __global__ __launch_bounds__(128) void k_gemm(cons
             if constexpr (kPair) {
                 const int c = n0 + strip[0] + li;
                 if (c >= outputs) continue;
-                const std::size_t to = kExpert ? std::size_t(routes[r]) : std::size_t(from + r);
-                static_cast<_Float16*>(y)[to * outputs + c] = static_cast<_Float16>(silu(acc[i][0][l] * scale) * (acc[i][1][l] * scale * kHiddenScale));
+                const _Float16 val = static_cast<_Float16>(silu(acc[i][0][l] * scale) * (acc[i][1][l] * scale * kHiddenScale));
+                if constexpr (!kExpert) {
+                    if (a.y_tiled) {
+                        const std::size_t idx = (std::size_t(m_tile) * std::size_t(outputs >> 5) + std::size_t(c >> 5)) * std::size_t(kTileRows * 32)
+                                              + std::size_t(r) * 32 + std::size_t(c & 31);
+                        static_cast<_Float16*>(y)[idx] = val;
+                    } else {
+                        static_cast<_Float16*>(y)[std::size_t(from + r) * stride + c] = val;
+                    }
+                } else {
+                    static_cast<_Float16*>(y)[std::size_t(routes[r]) * outputs + c] = val;
+                }
             } else
 #pragma unroll
                 for (int n = 0; n < 2; ++n) {
@@ -378,6 +415,398 @@ template<Mode kMode> void launch_products(hipStream_t s, QType type, const dim3&
     launched("matrix products");
 }
 
+// ---- Matrix products in FP8 E4M3 ----
+//
+// v_wmma_f32_16x16x16_fp8_fp8 runs at twice the FP16 rate. X comes as tiles of 128 rows x 256 columns with one scale per row
+// (amax / 448); a workgroup expands the weights of 128 rows (or 64 gate and 64 up rows) 64 columns at a time into E4M3, with
+// one scale per row and 256 columns that the block headers bound. So nothing changes in VRAM and nothing is scaled at load
+// time. The four stages of 256 columns sum up unscaled; their sum is scaled once. FP8 keeps three bits of mantissa wherever
+// a value is in range, so a coarse scale costs little.
+// Eight waves of 64 x 32 outputs. Lanes store 16-byte chunks of a 64-byte row of local memory at chunk ^ ((row >> 1) & 3).
+constexpr float kFp8Max = 448.f;      // The largest finite E4M3 value. Larger ones saturate to it.
+constexpr float kFp8MinAmax = 1e-30f; // Below it a block counts as zero: kFp8Max / amax stays finite.
+__device__ __forceinline__ float fp8_inv_scale(float a) { return a > kFp8MinAmax ? kFp8Max / a : 0.f; }
+__device__ __forceinline__ float fp8_scale(float a) { return a > kFp8MinAmax ? a / kFp8Max : 0.f; }
+__device__ __forceinline__ std::uint32_t fp8x4(float a, float b, float c, float d) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    const int low = __builtin_amdgcn_cvt_pk_fp8_f32(a, b, 0, false);
+    return std::uint32_t(__builtin_amdgcn_cvt_pk_fp8_f32(c, d, low, true));
+#else
+    (void)a, (void)b, (void)c, (void)d;
+    return 0;
+#endif
+}
+// Four bytes u as E4M3 codes of u * ds + off.
+__device__ __forceinline__ std::uint32_t fp8_of_bytes(std::uint32_t u, float ds, float off) {
+    return fp8x4(float(u & 255) * ds + off, float(u >> 8 & 255) * ds + off, float(u >> 16 & 255) * ds + off, float(u >> 24) * ds + off);
+}
+__device__ __forceinline__ uint4 fp8_of_bytes(const uint4& u, float ds, float off) {
+    return make_uint4(fp8_of_bytes(u.x, ds, off), fp8_of_bytes(u.y, ds, off), fp8_of_bytes(u.z, ds, off), fp8_of_bytes(u.w, ds, off));
+}
+template<class F> __device__ __forceinline__ uint4 map4(const uint4& v, F f) { return make_uint4(f(v.x), f(v.y), f(v.z), f(v.w)); }
+
+using Fp8Pair = __attribute__((__vector_size__(2 * sizeof(int)))) int;
+__device__ __forceinline__ Float8 wmma8(Fp8Pair a, Fp8Pair b, const Float8& c) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    return __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(a, b, c);
+#else
+    (void)a, (void)b;
+    return c;
+#endif
+}
+__device__ __forceinline__ Fp8Pair load_fp8(const std::uint8_t* p) {
+    Fp8Pair v;
+    __builtin_memcpy(&v, p, 8);
+    return v;
+}
+
+struct Fp8Tile {
+    std::uint8_t q[4][128][64]; // [64 columns][row][column]
+    float sc[128];
+};
+static_assert(sizeof(Fp8Tile) == kFp8TileBytes, "FP8 tiles");
+
+// X of M rows (FP16, plain or in tiles of 64 x 32) as FP8 tiles. A wave for 256 columns of a row, eight values a lane.
+__global__ __launch_bounds__(256) void k_fp8_rows(const _Float16* __restrict__ x, Fp8Tile* __restrict__ out, int M, int cols, bool x_tiled) {
+    const int lane = threadIdx.x & 31, blocks = cols / 256;
+    const std::size_t id = std::size_t(blockIdx.x) * 8u + std::size_t(threadIdx.x >> 5);
+    const std::size_t r = id / std::size_t(blocks), kb = id % std::size_t(blocks);
+    if (r >= std::size_t(M)) return;
+    const int c = int(kb) * 256 + lane * 8;
+    const std::size_t at = x_tiled ? ((r >> 6) * std::size_t(cols >> 5) + std::size_t(c >> 5)) * std::size_t(kTileRows * 32)
+                                         + (r & 63u) * 32u + std::size_t(c & 31)
+                                   : r * std::size_t(cols) + std::size_t(c);
+    const Half8 h = load8(x + at);
+    float v[8], amax = 0.f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) v[i] = float(h[i]), amax = fmaxf(amax, fabsf(v[i]));
+    amax = wave_max(amax);
+    const float inv = fp8_inv_scale(amax);
+    Fp8Tile& t = out[(r >> 7) * std::size_t(blocks) + kb];
+    *reinterpret_cast<uint2*>(&t.q[lane >> 3][r & 127u][(lane & 7) * 8]) =
+        make_uint2(fp8x4(v[0] * inv, v[1] * inv, v[2] * inv, v[3] * inv), fp8x4(v[4] * inv, v[5] * inv, v[6] * inv, v[7] * inv));
+    if (!lane) t.sc[r & 127u] = fp8_scale(amax);
+}
+
+// Weights of a format, 256 a block. Head: what a block shares, read at its start; amax bounds its values. Codes: what stage
+// p (columns 64p..64p+63) needs of lane `side`: columns 16 side + {0..15} ("low") and 32 + 16 side + {0..15} ("high").
+template<QType T> struct W8;
+
+template<bool Fifth> struct W8K45 {
+    static constexpr int kBytes = Fifth ? 176 : 144;
+    struct Head { uint4 h; };
+    struct Codes { uint4 q, top; };
+    static __device__ __forceinline__ Head head(const std::uint8_t* b) { return {*reinterpret_cast<const uint4*>(b)}; }
+    // Scale and minimum of sub-block j, times d and dmin.
+    static __device__ __forceinline__ void scales(const uint4& h, int j, float& d, float& m) {
+        const int k = 8 * (j & 3);
+        const std::uint32_t sc = j < 4 ? bits(h.y, k, 6) : bits(h.w, k, 4) | bits(h.y, k + 6, 2) << 4;
+        const std::uint32_t mn = j < 4 ? bits(h.z, k, 6) : bits(h.w, k + 4, 4) | bits(h.z, k + 6, 2) << 4;
+        d = kvq8::fp16_decode(std::uint16_t(h.x)) * float(sc), m = kvq8::fp16_decode(std::uint16_t(h.x >> 16)) * float(mn);
+    }
+    static __device__ __forceinline__ float amax(const Head& h) {
+        constexpr float top = Fifth ? 31.f : 15.f;
+        float a = 0.f;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            float d, m;
+            scales(h.h, j, d, m);
+            a = fmaxf(a, fmaxf(fabsf(m), fabsf(top * d - m)));
+        }
+        return a;
+    }
+    static __device__ __forceinline__ Codes codes(const std::uint8_t* b, int p, int side) {
+        Codes c;
+        c.q = *reinterpret_cast<const uint4*>(b + (Fifth ? 48 : 16) + 32 * p + 16 * side);
+        if constexpr (Fifth) c.top = *reinterpret_cast<const uint4*>(b + 16 + 16 * side);
+        return c;
+    }
+    static __device__ __forceinline__ void convert(const Head& h, const Codes& c, int p, int, float inv, uint4& lo, uint4& hi) {
+        uint4 a = map4(c.q, [](std::uint32_t v) { return v & each_byte(15); }), b = map4(c.q, [](std::uint32_t v) { return v >> 4 & each_byte(15); });
+        if constexpr (Fifth) {
+            const int j = 2 * p;
+            const uint4 f0 = map4(c.top, [j](std::uint32_t v) { return (v >> j & each_byte(1)) << 4; });
+            const uint4 f1 = map4(c.top, [j](std::uint32_t v) { return (v >> (j + 1) & each_byte(1)) << 4; });
+            a = make_uint4(a.x | f0.x, a.y | f0.y, a.z | f0.z, a.w | f0.w);
+            b = make_uint4(b.x | f1.x, b.y | f1.y, b.z | f1.z, b.w | f1.w);
+        }
+        float d0, m0, d1, m1;
+        scales(h.h, 2 * p, d0, m0);
+        scales(h.h, 2 * p + 1, d1, m1);
+        lo = fp8_of_bytes(a, d0 * inv, -m0 * inv);
+        hi = fp8_of_bytes(b, d1 * inv, -m1 * inv);
+    }
+};
+template<> struct W8<QType::Q4_K> : W8K45<false> {};
+template<> struct W8<QType::Q5_K> : W8K45<true> {};
+
+template<> struct W8<QType::Q6_K> {
+    static constexpr int kBytes = 210;
+    struct Head { uint4 sc; float d; };
+    struct Codes { uint4 low, high, top; };
+    static __device__ __forceinline__ Head head(const std::uint8_t* b) { return {load16(b + 192), slices::half_at(b + 208)}; }
+    static __device__ __forceinline__ float amax(const Head& h) {
+        std::uint32_t s[4];
+        to_words(h.sc, s);
+        int most = 0;
+#pragma unroll
+        for (int i = 0; i < 16; ++i) most = max(most, abs(int(std::int8_t(s[i >> 2] >> 8 * (i & 3)))));
+        return fabsf(h.d) * float(32 * most);
+    }
+    static __device__ __forceinline__ Codes codes(const std::uint8_t* b, int p, int side) {
+        const int half = p >> 1;
+        return {load16(b + 64 * half + 16 * side), load16(b + 64 * half + 32 + 16 * side), load16(b + 128 + 32 * half + 16 * side)};
+    }
+    static __device__ __forceinline__ float scale(const Head& h, int i) {
+        std::uint32_t s[4];
+        to_words(h.sc, s);
+        return h.d * float(std::int8_t(s[i >> 2] >> 8 * (i & 3)));
+    }
+    static __device__ __forceinline__ void convert(const Head& h, const Codes& c, int p, int side, float inv, uint4& lo, uint4& hi) {
+        const int run = 4 * (p & 1);
+        const auto nibble = [run](std::uint32_t v) { return v >> run & each_byte(15); };
+        const uint4 a = map4(c.low, nibble), b = map4(c.high, nibble);
+        const uint4 ta = map4(c.top, [run](std::uint32_t v) { return (v >> run & each_byte(3)) << 4; });
+        const uint4 tb = map4(c.top, [run](std::uint32_t v) { return (v >> (run + 2) & each_byte(3)) << 4; });
+        const float s0 = scale(h, 4 * p + side) * inv, s1 = scale(h, 4 * p + 2 + side) * inv;
+        lo = fp8_of_bytes(make_uint4(a.x | ta.x, a.y | ta.y, a.z | ta.z, a.w | ta.w), s0, -32.f * s0);
+        hi = fp8_of_bytes(make_uint4(b.x | tb.x, b.y | tb.y, b.z | tb.z, b.w | tb.w), s1, -32.f * s1);
+    }
+};
+
+// Blocks of 32: FP16 scale, then the codes. Stage p is blocks 2p and 2p + 1.
+template<int kBlock, bool Eight> struct W8Q32 {
+    static constexpr int kBytes = 8 * kBlock;
+    struct Head { float most; };
+    struct Codes { uint4 q[2]; float d[2]; };
+    static __device__ __forceinline__ Head head(const std::uint8_t* b) {
+        float a = 0.f;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) a = fmaxf(a, fabsf(slices::half_at(b + j * kBlock)));
+        return {a * (Eight ? 128.f : 8.f)};
+    }
+    static __device__ __forceinline__ float amax(const Head& h) { return h.most; }
+    static __device__ __forceinline__ Codes codes(const std::uint8_t* b, int p, int side) {
+        Codes c;
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const auto* block = b + (2 * p + i) * kBlock;
+            c.q[i] = load16(block + 2 + (Eight ? 16 * side : 0));
+            c.d[i] = slices::half_at(block);
+        }
+        return c;
+    }
+    static __device__ __forceinline__ void convert(const Head&, const Codes& c, int, int side, float inv, uint4& lo, uint4& hi) {
+        uint4* out[2] = {&lo, &hi};
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const float ds = c.d[i] * inv;
+            const int shift = 4 * side;
+            *out[i] = Eight ? fp8_of_bytes(map4(c.q[i], [](std::uint32_t v) { return v ^ 0x80808080u; }), ds, -128.f * ds)
+                            : fp8_of_bytes(map4(c.q[i], [shift](std::uint32_t v) { return v >> shift & each_byte(15); }), ds, -8.f * ds);
+        }
+    }
+};
+template<> struct W8<QType::Q8_0> : W8Q32<34, true> {};
+template<> struct W8<QType::Q4_0> : W8Q32<18, false> {};
+
+template<> struct W8<QType::IQ4_XS> {
+    static constexpr int kBytes = 136;
+    struct Head { uint2 h; };
+    struct Codes { uint4 q[2]; };
+    static __device__ __forceinline__ Head head(const std::uint8_t* b) { return {*reinterpret_cast<const uint2*>(b)}; }
+    static __device__ __forceinline__ float scale(const uint2& h, int j) {
+        return kvq8::fp16_decode(std::uint16_t(h.x)) * float(int(bits(h.y, 4 * j, 4) | bits(h.x, 16 + 2 * j, 2) << 4) - 32);
+    }
+    static __device__ __forceinline__ float amax(const Head& h) {
+        float a = 0.f;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) a = fmaxf(a, fabsf(scale(h.h, j)));
+        return a * 127.f;
+    }
+    static __device__ __forceinline__ Codes codes(const std::uint8_t* b, int p, int) { return {{load16(b + 8 + 32 * p), load16(b + 24 + 32 * p)}}; }
+    static __device__ __forceinline__ void convert(const Head& h, const Codes& c, int p, int side, float inv, uint4& lo, uint4& hi) {
+        const float s0 = scale(h.h, 2 * p) * inv, s1 = scale(h.h, 2 * p + 1) * inv;
+        const int shift = 4 * side;
+        const auto value = [shift](std::uint32_t v) { return slices::IQ4_XS::values(v >> shift & each_byte(15)) ^ 0x80808080u; };
+        lo = fp8_of_bytes(map4(c.q[0], value), s0, -128.f * s0);
+        hi = fp8_of_bytes(map4(c.q[1], value), s1, -128.f * s1);
+    }
+};
+
+constexpr bool fp8_format(QType t) {
+    return t == QType::Q4_K || t == QType::Q5_K || t == QType::Q6_K || t == QType::Q8_0 || t == QType::Q4_0 || t == QType::IQ4_XS;
+}
+
+// Dense: 128 rows of X times 128 rows of W, the parts of a launch side by side. kPair: times 64 rows of the gate and the same
+// 64 of the up projection, y = silu(gate) * up * kHiddenScale. Tiles run in groups of 8 along N over all of M.
+template<QType T, bool kPair> __global__ __launch_bounds__(256) void k_gemm8(const GemmArgs a, const Fp8Tile* __restrict__ xt) {
+    using F = W8<T>;
+    __shared__ __align__(16) std::uint8_t xs[2][128][64], ws[2][128][64];
+    __shared__ float x_sc[2][128], w_sc[2][128];
+    const int t = threadIdx.x, lane = t & 31, wave = t >> 5, li = lane & 15, lh = lane >> 4, wm = wave >> 2, wn = wave & 3;
+    const int row = t >> 1, side = t & 1;
+
+    int m_tile, n_tile;
+    {
+        constexpr std::uint64_t kGroup = 8;
+        const std::uint64_t gx = gridDim.x, gy = gridDim.y, flat = std::uint64_t(blockIdx.y) * gx + blockIdx.x, group = flat / (kGroup * gy);
+        const std::uint64_t rest = flat - group * kGroup * gy, first = group * kGroup, width = gx - first < kGroup ? gx - first : kGroup;
+        m_tile = int(rest / width), n_tile = int(first + rest % width);
+    }
+    int p = 0;
+    if constexpr (!kPair)
+        while (n_tile >= a.end[p]) ++p;
+    const auto& part = a.part[p];
+    const int n0 = kPair ? n_tile * 64 : (n_tile - (p ? a.end[p - 1] : 0)) * 128, outputs = part.m.rows, from = m_tile * 128;
+    const int rows = min(128, a.M - from), blocks = a.cols / 256;
+    const int r = kPair ? n0 + (row & 63) : n0 + row;
+    const std::uint8_t* w_row = r < outputs ? (kPair && row >= 64 ? a.part[1].m.w : part.m.w) + std::size_t(r) * a.row : nullptr;
+    const Fp8Tile* x_tiles = xt + std::size_t(m_tile) * std::size_t(blocks);
+    const bool x_ok = row < rows;
+
+    const int swz = (row >> 1) & 3, c_lo = (side ^ swz) * 16, c_hi = ((2 + side) ^ swz) * 16, rd = (li >> 1) & 3;
+    const int b0 = kPair ? wn * 16 + li : wn * 32 + li, b1 = kPair ? 64 + wn * 16 + li : wn * 32 + 16 + li;
+
+    typename F::Head head{};
+    typename F::Codes codes{};
+    uint4 x_lo = {}, x_hi = {};
+    float inv = 0.f;
+    const auto fetch = [&](int block, int stage) __attribute__((always_inline)) {
+        if (x_ok) {
+            const Fp8Tile& tile = x_tiles[block];
+            x_lo = *reinterpret_cast<const uint4*>(&tile.q[stage][row][16 * side]);
+            x_hi = *reinterpret_cast<const uint4*>(&tile.q[stage][row][32 + 16 * side]);
+        }
+        if (w_row) codes = F::codes(w_row + std::size_t(block) * F::kBytes, stage, side);
+    };
+    // At the start of a block: its scales, into buffer `sb`.
+    const auto begin = [&](int block, int sb) __attribute__((always_inline)) {
+        if (w_row) head = F::head(w_row + std::size_t(block) * F::kBytes);
+        const float amax = F::amax(head);
+        inv = fp8_inv_scale(amax);
+        if (!side) {
+            w_sc[sb][row] = fp8_scale(amax);
+            x_sc[sb][row] = x_ok ? x_tiles[block].sc[row] : 0.f;
+        }
+    };
+    const auto put = [&](int buffer, int stage) __attribute__((always_inline)) {
+        uint4 lo = {}, hi = {};
+        if (w_row) F::convert(head, codes, stage, side, inv, lo, hi);
+        *reinterpret_cast<uint4*>(&ws[buffer][row][c_lo]) = lo;
+        *reinterpret_cast<uint4*>(&ws[buffer][row][c_hi]) = hi;
+        *reinterpret_cast<uint4*>(&xs[buffer][row][c_lo]) = x_lo;
+        *reinterpret_cast<uint4*>(&xs[buffer][row][c_hi]) = x_hi;
+    };
+
+    Float8 acc[4][2];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) acc[i][0] = acc[i][1] = zero8();
+    const bool busy = wm * 64 < rows; // Waves without rows only help to load.
+    begin(0, 0);
+    fetch(0, 0);
+    put(0, 0);
+    meet();
+#pragma nounroll
+    for (int block = 0; block < blocks; ++block) {
+        const int sb = block & 1;
+        Float8 sum[4][2];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) sum[i][0] = sum[i][1] = zero8();
+#pragma nounroll
+        for (int stage = 0; stage < 4; ++stage) {
+            const int buffer = stage & 1, next_block = stage == 3 ? block + 1 : block, next_stage = (stage + 1) & 3;
+            const bool more = next_block < blocks;
+            if (more) {
+                if (!next_stage && w_row) head = F::head(w_row + std::size_t(next_block) * F::kBytes);
+                fetch(next_block, next_stage);
+            }
+            if (busy)
+#pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    const int c = ((k ^ rd) * 16) + lh * 8;
+                    Fp8Pair af[4];
+                    const Fp8Pair bf[2] = {load_fp8(&ws[buffer][b0][c]), load_fp8(&ws[buffer][b1][c])};
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) af[i] = load_fp8(&xs[buffer][wm * 64 + i * 16 + li][c]);
+#pragma unroll
+                    for (int i = 0; i < 4; ++i)
+#pragma unroll
+                        for (int n = 0; n < 2; ++n) sum[i][n] = wmma8(af[i], bf[n], sum[i][n]);
+                }
+            if (more) {
+                if (!next_stage) {
+                    const float amax = F::amax(head);
+                    inv = fp8_inv_scale(amax);
+                    if (!side) {
+                        w_sc[sb ^ 1][row] = fp8_scale(amax);
+                        x_sc[sb ^ 1][row] = x_ok ? x_tiles[next_block].sc[row] : 0.f;
+                    }
+                }
+                put(buffer ^ 1, next_stage);
+                meet();
+            }
+        }
+        const float s0 = w_sc[sb][b0], s1 = w_sc[sb][b1];
+#pragma unroll
+        for (int i = 0; i < 4; ++i)
+#pragma unroll
+            for (int l = 0; l < 8; ++l) {
+                const float x = x_sc[sb][wm * 64 + i * 16 + lh * 8 + l];
+                acc[i][0][l] += sum[i][0][l] * (s0 * x);
+                acc[i][1][l] += sum[i][1][l] * (s1 * x);
+            }
+    }
+
+    void* y = part.y;
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+#pragma unroll
+        for (int l = 0; l < 8; ++l) {
+            const int m = wm * 64 + i * 16 + lh * 8 + l;
+            if (m >= rows) continue;
+            if constexpr (kPair) {
+                const int c = n0 + wn * 16 + li;
+                if (c >= outputs) continue;
+                const _Float16 val = static_cast<_Float16>(silu(acc[i][0][l]) * (acc[i][1][l] * kHiddenScale));
+                if (a.y_tiled) {
+                    const int mt = (from + m) >> 6, mr = (from + m) & 63;
+                    static_cast<_Float16*>(y)[(std::size_t(mt) * std::size_t(outputs >> 5) + std::size_t(c >> 5)) * std::size_t(kTileRows * 32)
+                                              + std::size_t(mr) * 32 + std::size_t(c & 31)] = val;
+                } else static_cast<_Float16*>(y)[std::size_t(from + m) * part.stride + c] = val;
+            } else
+#pragma unroll
+                for (int n = 0; n < 2; ++n) {
+                    const int c = n0 + wn * 32 + n * 16 + li;
+                    if (c >= outputs) continue;
+                    const float v = acc[i][n][l] * a.scale;
+                    if (part.half) static_cast<_Float16*>(y)[std::size_t(from + m) * part.stride + c] = static_cast<_Float16>(v);
+                    else static_cast<float*>(y)[std::size_t(from + m) * part.stride + c] = v;
+                }
+        }
+}
+
+template<bool kPair> void launch_fp8(hipStream_t s, QType type, const dim3& grid, const GemmArgs& a, const Fp8Tile* x) {
+    switch (type) {
+    case QType::Q4_0: k_gemm8<QType::Q4_0, kPair><<<grid, 256, 0, s>>>(a, x); break;
+    case QType::Q8_0: k_gemm8<QType::Q8_0, kPair><<<grid, 256, 0, s>>>(a, x); break;
+    case QType::Q4_K: k_gemm8<QType::Q4_K, kPair><<<grid, 256, 0, s>>>(a, x); break;
+    case QType::Q5_K: k_gemm8<QType::Q5_K, kPair><<<grid, 256, 0, s>>>(a, x); break;
+    case QType::Q6_K: k_gemm8<QType::Q6_K, kPair><<<grid, 256, 0, s>>>(a, x); break;
+    case QType::IQ4_XS: k_gemm8<QType::IQ4_XS, kPair><<<grid, 256, 0, s>>>(a, x); break;
+    default: throw std::invalid_argument("qwen35: FP8 weight format");
+    }
+    launched("matrix products");
+}
+// X in FP8 if the products may use it: null if not.
+const Fp8Tile* fp8_input(hipStream_t s, const Fp8Room& room, const _Float16* x, int M, int cols, bool x_tiled) {
+    if (!room.data || (reinterpret_cast<std::uintptr_t>(room.data) & 15u) != 0 || M <= 16 || cols % 256 || fp8_bytes(M, cols) > room.bytes) return nullptr;
+    auto* out = reinterpret_cast<Fp8Tile*>(room.data);
+    k_fp8_rows<<<int((std::size_t(M) * std::size_t(cols / 256) + 7u) / 8u), 256, 0, s>>>(x, out, M, cols, x_tiled);
+    launched("FP8 input");
+    return out;
+}
+
 // y = silu(gate) * up * kHiddenScale from [M][gate rows, up rows]
 __global__ __launch_bounds__(256) void k_join(const float* __restrict__ both, _Float16* __restrict__ y, int M, int rows) {
     const std::size_t i = std::size_t(blockIdx.x) * 256 + threadIdx.x;
@@ -387,7 +816,7 @@ __global__ __launch_bounds__(256) void k_join(const float* __restrict__ both, _F
 }
 
 __global__ __launch_bounds__(256) void k_add_norm(float* __restrict__ x, const float* __restrict__ y, const float* __restrict__ gamma,
-                                                  _Float16* __restrict__ n, float* __restrict__ n32, int E, float eps) {
+                                                  _Float16* __restrict__ n, float* __restrict__ n32, int E, float eps, bool n_tiled) {
     __shared__ float shared[8];
     const std::size_t row = std::size_t(blockIdx.x) * E;
     float sum = 0.f;
@@ -396,9 +825,14 @@ __global__ __launch_bounds__(256) void k_add_norm(float* __restrict__ x, const f
     if (!gamma) return;
     for (int i = threadIdx.x; i < E; i += 256) sum += x[row + i] * x[row + i];
     const float scale = rsqrtf(group_sum(sum, shared) / float(E) + eps);
+    const std::size_t tile_base = n_tiled ? (std::size_t(blockIdx.x >> 6) * std::size_t(E >> 5) * std::size_t(kTileRows * 32)
+                                           + std::size_t(blockIdx.x & 63) * 32) : 0;
     for (int i = threadIdx.x; i < E; i += 256) {
         const float v = x[row + i] * scale * gamma[i];
-        if (n) n[row + i] = static_cast<_Float16>(v);
+        if (n) {
+            if (n_tiled) n[tile_base + std::size_t(i >> 5) * std::size_t(kTileRows * 32) + std::size_t(i & 31)] = static_cast<_Float16>(v);
+            else n[row + i] = static_cast<_Float16>(v);
+        }
         if (n32) n32[row + i] = v;
     }
 }
@@ -558,10 +992,11 @@ __global__ __launch_bounds__(256) void k_delta_batch(const Delta d, const Convol
 }
 // One wave a head and token: norm and output gate.
 __global__ __launch_bounds__(256) void k_delta_out(const Delta d, const float* __restrict__ raw, const float* __restrict__ qkvz, _Float16* __restrict__ out,
-                                                   int M) {
+                                                   int M, bool out_tiled) {
     const int lane = threadIdx.x & 31, id = blockIdx.x * 8 + (threadIdx.x >> 5), inputs = d.channels(), width = inputs + d.heads * kState;
     if (id >= M * d.heads) return;
-    const float* g = qkvz + std::size_t(id / d.heads) * width + inputs + id % d.heads * kState + lane;
+    const int m = id / d.heads, h = id % d.heads;
+    const float* g = qkvz + std::size_t(m) * width + inputs + h * kState + lane;
     float v[4], sum = 0.f;
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
@@ -569,8 +1004,15 @@ __global__ __launch_bounds__(256) void k_delta_out(const Delta d, const float* _
         sum = fmaf(v[i], v[i], sum);
     }
     const float scale = rsqrtf(wave_sum(sum) * (1.f / kState) + d.eps);
+    const std::size_t k_steps = std::size_t(d.heads) * (kState / 32);
+    const std::size_t tile_base = out_tiled ? ((std::size_t(m >> 6) * k_steps + std::size_t(h) * (kState / 32)) * std::size_t(kTileRows * 32)
+                                             + std::size_t(m & 63) * 32 + lane) : 0;
 #pragma unroll
-    for (int i = 0; i < 4; ++i) out[std::size_t(id) * kState + i * 32 + lane] = static_cast<_Float16>(v[i] * scale * d.norm[i * 32 + lane] * silu(g[i * 32]));
+    for (int i = 0; i < 4; ++i) {
+        const _Float16 val = static_cast<_Float16>(v[i] * scale * d.norm[i * 32 + lane] * silu(g[i * 32]));
+        if (out_tiled) out[tile_base + std::size_t(i) * std::size_t(kTileRows * 32)] = val;
+        else out[std::size_t(id) * kState + i * 32 + lane] = val;
+    }
 }
 // Leaves the last rows of a batch in the ring.
 __global__ __launch_bounds__(256) void k_history(const Delta d, const float* __restrict__ qkvz, int M, int position) {
@@ -583,7 +1025,7 @@ __global__ __launch_bounds__(256) void k_history(const Delta d, const float* __r
 // Grid (16 tokens, H heads of one KV head). Every step takes 128 cells. A wave first scores 16 of them, then, once the waves
 // have agreed on the maximum of each row, sums up 32 dimensions of the values of all 128. Steps start at multiples of 128
 // positions, so that a token's result does not depend on its batch.
-template<bool Q8, int H> __global__ __launch_bounds__(256) void k_attention_batch(const Attention a, _Float16* __restrict__ out, int M) {
+template<bool Q8, int H> __global__ __launch_bounds__(256) void k_attention_batch(const Attention a, _Float16* __restrict__ out, int M, bool out_tiled) {
     __shared__ uint4 qs[H][16][32], ps[H][8][32];
     __shared__ float most[H][16][8];
     const int t = threadIdx.x, lane = t & 31, wave = t >> 5, line = lane & 15, half = lane >> 4;
@@ -700,6 +1142,9 @@ template<bool Q8, int H> __global__ __launch_bounds__(256) void k_attention_batc
         for (int i = 0; i < 8; ++i) sum += most[h][line][i];
         const float inverse = 1.f / sum;
         const std::size_t head = std::size_t(m) * a.heads + h0 + h;
+        const std::size_t k_steps = std::size_t(a.heads) * (kHeadDim / 32);
+        const std::size_t tile_head = out_tiled ? ((std::size_t(m >> 6) * k_steps + std::size_t(h0 + h) * (kHeadDim / 32) + std::size_t(wave))
+                                                 * std::size_t(kTileRows * 32) + std::size_t(m & 63) * 32) : 0;
 #pragma unroll
         for (int c = 0; c < 2; ++c) {
             const int at = wave * 32 + c * 16 + half * 8;
@@ -709,7 +1154,8 @@ template<bool Q8, int H> __global__ __launch_bounds__(256) void k_attention_batc
             Half8 o;
 #pragma unroll
             for (int i = 0; i < 8; ++i) o[i] = static_cast<_Float16>(y[h][c][i] * inverse * sigmoid(gate[i]));
-            store8(out + head * kHeadDim + at, o);
+            if (out_tiled) store8(out + tile_head + c * 16 + half * 8, o);
+            else store8(out + head * kHeadDim + at, o);
         }
     }
 }
@@ -845,11 +1291,15 @@ GemmArgs expert_args(const ExpertBatch& b, const _Float16* x, _Float16* y, QType
 }
 } // namespace
 
-void launch_add_norm(hipStream_t s, float* x, const float* y, const float* gamma, _Float16* n, float* n32, int M, int E, float eps) {
-    k_add_norm<<<M, 256, 0, s>>>(x, y, gamma, n, n32, E, eps);
+void launch_add_norm(hipStream_t s, float* x, const float* y, const float* gamma, _Float16* n, float* n32, int M, int E, float eps,
+                     bool n_tiled) {
+    k_add_norm<<<M, 256, 0, s>>>(x, y, gamma, n, n32, E, eps, n_tiled && (E % 32 == 0));
     launched("norm");
 }
-void launch_gemm(hipStream_t s, const GemmPart* parts, int count, const _Float16* x, int M, int cols, float scale) {
+void launch_gemm(hipStream_t s, const GemmPart* parts, int count, const _Float16* x, int M, int cols, float scale,
+                 bool x_tiled, bool swizzle, Fp8Room fp8) {
+    const Fp8Tile* x8 = nullptr;
+    bool tried = false;
     for (int first = 0, next; first < count; first = next) { // Parts of one format share a launch.
         GemmArgs a{};
         int all = 0;
@@ -858,15 +1308,23 @@ void launch_gemm(hipStream_t s, const GemmPart* parts, int count, const _Float16
             if (!part.stride) part.stride = part.m.rows;
             a.end[next - first] = all += groups(part.m.rows, 128);
         }
-        a.M = M, a.cols = cols, a.scale = scale, a.x = x;
-        a.row = rdna4::kernels::row_bytes(parts[first].m.type, cols);
-        launch_products<Mode::Dense>(s, parts[first].m.type, dim3(groups(M, kTileRows), all), a);
+        a.M = M, a.cols = cols, a.x_tiled = x_tiled && (cols % 32 == 0), a.swizzle = swizzle, a.scale = scale, a.x = x;
+        const QType type = parts[first].m.type;
+        a.row = rdna4::kernels::row_bytes(type, cols);
+        if (fp8_format(type) && !tried) x8 = fp8_input(s, fp8, x, M, cols, a.x_tiled), tried = true;
+        if (fp8_format(type) && x8) {
+            launch_fp8<false>(s, type, dim3(all, groups(M, 128)), a, x8);
+            continue;
+        }
+        const dim3 g = swizzle ? dim3(all, groups(M, kTileRows)) : dim3(groups(M, kTileRows), all);
+        launch_products<Mode::Dense>(s, type, g, a);
     }
 }
-void launch_swiglu_batch(hipStream_t s, const Matrix& gate, const Matrix& up, const _Float16* x, _Float16* y, float* scratch, int M, int cols) {
+void launch_swiglu_batch(hipStream_t s, const Matrix& gate, const Matrix& up, const _Float16* x, _Float16* y, float* scratch, int M, int cols,
+                         bool x_tiled, bool y_tiled, bool swizzle, Fp8Room fp8) {
     if (gate.type != up.type) {
         const GemmPart parts[2] = {{gate, scratch, 2 * gate.rows}, {up, scratch + gate.rows, 2 * gate.rows}};
-        launch_gemm(s, parts, 2, x, M, cols);
+        launch_gemm(s, parts, 2, x, M, cols, 1.f, x_tiled, swizzle, fp8);
         k_join<<<int((std::size_t(M) * gate.rows + 255) / 256), 256, 0, s>>>(scratch, y, M, gate.rows);
         launched("feed-forward block");
         return;
@@ -874,16 +1332,24 @@ void launch_swiglu_batch(hipStream_t s, const Matrix& gate, const Matrix& up, co
     GemmArgs a{};
     a.part[0] = {gate, y, gate.rows, true};
     a.part[1] = {up};
-    a.M = M, a.cols = cols, a.x = x;
+    a.M = M, a.cols = cols, a.x_tiled = x_tiled && (cols % 32 == 0), a.y_tiled = y_tiled && (gate.rows % 32 == 0), a.swizzle = swizzle, a.x = x;
     a.row = rdna4::kernels::row_bytes(gate.type, cols);
-    launch_products<Mode::GateUp>(s, gate.type, dim3(groups(M, kTileRows), groups(gate.rows, 64)), a);
+    if (fp8_format(gate.type))
+        if (const Fp8Tile* x8 = fp8_input(s, fp8, x, M, cols, a.x_tiled)) {
+            launch_fp8<true>(s, gate.type, dim3(groups(gate.rows, 64), groups(M, 128)), a, x8);
+            return;
+        }
+    const int mt = groups(M, kTileRows), nt = groups(gate.rows, 64);
+    const dim3 g = swizzle ? dim3(nt, mt) : dim3(mt, nt);
+    launch_products<Mode::GateUp>(s, gate.type, g, a);
 }
 
 std::size_t delta_scratch(int heads, int key_heads, int M) {
     const std::size_t padded = std::size_t(groups(M, kBlock)) * kBlock, keys = std::size_t(key_heads) * kState, values = std::size_t(heads) * kState;
     return padded * ((2 * keys + keys + values) * sizeof(_Float16) + heads * sizeof(float2) + values * sizeof(float));
 }
-void launch_delta_batch(hipStream_t s, const Delta& d, const float* qkvz, const float* ab, void* scratch, _Float16* out, int M, int position) {
+void launch_delta_batch(hipStream_t s, const Delta& d, const float* qkvz, const float* ab, void* scratch, _Float16* out, int M, int position,
+                        bool out_tiled) {
     const int padded = groups(M, kBlock) * kBlock, keys = d.key_heads * kState, values = d.heads * kState, inputs = d.channels();
     Convolved c;
     c.raw = static_cast<float*>(scratch);
@@ -893,16 +1359,16 @@ void launch_delta_batch(hipStream_t s, const Delta& d, const float* qkvz, const 
     k_delta_gates<<<groups(padded * d.heads, 256), 256, 0, s>>>(d, ab, c.gates, M, padded);
     k_convolve<<<dim3(inputs / 256, padded), 256, 0, s>>>(d, qkvz, c, M, position);
     k_delta_batch<<<d.heads, 256, 0, s>>>(d, c, M);
-    k_delta_out<<<groups(M * d.heads, 8), 256, 0, s>>>(d, c.raw, qkvz, out, M);
+    k_delta_out<<<groups(M * d.heads, 8), 256, 0, s>>>(d, c.raw, qkvz, out, M, out_tiled);
     k_history<<<dim3(inputs / 256, std::min(M, kHistory)), 256, 0, s>>>(d, qkvz, M, position);
     launched("linear attention");
 }
-void launch_attention_batch(hipStream_t s, const Attention& a, _Float16* out, int M) {
+void launch_attention_batch(hipStream_t s, const Attention& a, _Float16* out, int M, bool out_tiled) {
     const int share = a.heads / a.cache.kv_heads, H = share % 4 == 0 ? 4 : share % 2 == 0 ? 2 : 1;
     const dim3 grid(groups(M, 16), a.heads / H);
     const auto run = [&]<int N>(std::integral_constant<int, N>) {
-        if (a.cache.q8) k_attention_batch<true, N><<<grid, 256, 0, s>>>(a, out, M);
-        else k_attention_batch<false, N><<<grid, 256, 0, s>>>(a, out, M);
+        if (a.cache.q8) k_attention_batch<true, N><<<grid, 256, 0, s>>>(a, out, M, out_tiled);
+        else k_attention_batch<false, N><<<grid, 256, 0, s>>>(a, out, M, out_tiled);
     };
     if (H == 4) run(std::integral_constant<int, 4>{});
     else if (H == 2) run(std::integral_constant<int, 2>{});

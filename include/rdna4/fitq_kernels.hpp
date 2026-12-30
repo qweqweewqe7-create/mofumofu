@@ -49,9 +49,31 @@ inline constexpr std::size_t scratch_bytes(int M, int K) {
 PreparedActivation prepare(hipStream_t stream, const float* x, int M, int K, int rot_in,
                            const std::uint8_t* in_signs, void* scratch, std::size_t scratch_size);
 
+// prepare() for activations stored as Q8_1 blocks of 32 values (48 bytes: FP32 d, FP32 d * sum, 8 unused bytes, 32 int8
+// codes; the attention output of Muse decode and verify). Only where prepare_q8_1_fits(): one workgroup then decodes, rotates
+// and quantizes a row, with the same bits as prepare() on the decoded FP32 rows.
+bool prepare_q8_1_fits(int M, int K, int rot_in);
+PreparedActivation prepare_q8_1(hipStream_t stream, const void* x, int M, int K, int rot_in,
+                                const std::uint8_t* in_signs, void* scratch, std::size_t scratch_size);
+
 // Multiplies matrix W [N, K] by already-prepared activations -> y [M, N] FP32, then applies output Hadamard + signs
 // if W.rot_out == 128. Requires act.cols == W.cols, act.rot_in == W.rot_in, act.in_signs == W.in_signs.
 void linear_prepared(hipStream_t stream, const MatrixDesc& W, const PreparedActivation& act, float* y);
+
+struct OutputPart {
+    MatrixDesc w;
+    float* y{};
+};
+
+// Multiplies up to 4 matrices sharing (cols, bits, rot_in, in_signs) against one PreparedActivation.
+// Fuses matmuls into a single kernel launch for M <= 8 (packed t2/t4/t5/t6), and batches rot_out == 128 Hadamards.
+void linear_prepared_multi(hipStream_t stream, const OutputPart* parts, int count, const PreparedActivation& act);
+
+// Fused SwiGLU: y[M, N] = SiLU(gate * x) * (up * x) in a single pass over prepared activations, supporting both
+// rot_out == 1 and rot_out == 128. Requires matching rows, cols, bits, rot_in, in_signs, rot_out (packed t2/t4/t5/t6).
+// When rot_out == 128, up_tmp must point to caller-owned [M, N] FP32 scratch; unused otherwise.
+void linear_swiglu_prepared(hipStream_t stream, const MatrixDesc& gate, const MatrixDesc& up,
+                            const PreparedActivation& act, float* y, float* up_tmp = nullptr);
 
 // Convenience: prepare(x) + linear_prepared(W, act, y).
 void linear(hipStream_t stream, const MatrixDesc& W, const float* x, float* y, int M,

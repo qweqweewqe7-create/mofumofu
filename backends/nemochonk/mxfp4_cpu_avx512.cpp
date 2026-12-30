@@ -2,6 +2,7 @@
 #include "mxfp4_cpu_simd.hpp"
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 
 namespace nc {
@@ -345,11 +346,28 @@ static void gemm_nt_avx512(const block_mxfp4* W, const Q8Block32* const* x, floa
     if (t < nt) gemv_avx512(W, x[t], y[t], rows, cols);
 }
 
+// dot_4rows_avx512 decodes a weight block pair once for all NT tokens and keeps one accumulator chain per token in gemv's order.
+static void gemvn_avx512(const block_mxfp4* W, const Q8Block32* const* x, float* const* y,
+                         int32_t nt, int32_t rows, int32_t cols) {
+    switch (nt) {
+    case 1: return gemv_rows_avx512<1>(W, x, y, rows, cols);
+    case 2: return gemv_rows_avx512<2>(W, x, y, rows, cols);
+    case 3: return gemv_rows_avx512<3>(W, x, y, rows, cols);
+    case 4: return gemv_rows_avx512<4>(W, x, y, rows, cols);
+    case 5: return gemv_rows_avx512<5>(W, x, y, rows, cols);
+    case 6: return gemv_rows_avx512<6>(W, x, y, rows, cols);
+    case 7: return gemv_rows_avx512<7>(W, x, y, rows, cols);
+    case 8: return gemv_rows_avx512<8>(W, x, y, rows, cols);
+    default: std::abort(); // Callers bound nt by kGemvnMax.
+    }
+}
+static_assert(kGemvnMax == 8);
+
 } // namespace
 
 const Mxfp4CpuOps & mxfp4_ops_avx512() {
     static const Mxfp4CpuOps ops{CpuMxfp4Isa::Avx512Vnni, "avx512-vnni", &gemv_avx512, &gemv_add_avx512,
-                                 &gemm_nt_avx512, &gemv_rows_avx512<2>};
+                                 &gemm_nt_avx512, &gemv_rows_avx512<2>, &gemvn_avx512};
     return ops;
 }
 

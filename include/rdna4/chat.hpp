@@ -24,15 +24,26 @@ struct ChatMessage {
 enum class ReplyStyle { Plain, Gemma, QwenXml, HermesJson, Mistral, Muse, DeepSeek, Inkling2 };
 ReplyStyle reply_style(std::string_view gguf_template, std::string_view family);
 
+// How much the model may think before it answers, from least to most and named as in its chat template. "off" (Inkling:
+// "none") asks for no thought at all. No names: the template has no such setting.
+struct ThinkingLevels {
+    std::vector<std::string_view> names;
+    std::string_view standard; // Unless told.
+    std::string_view on;       // For enable_thinking without a level.
+    // The level that comes closest to off, on or an OpenAI reasoning_effort (none, minimal, low, medium, high, xhigh, max).
+    // Thinking is never read as off. Throws std::invalid_argument for other words.
+    std::string_view nearest(std::string_view wish) const;
+};
+ThinkingLevels thinking_levels(std::string_view gguf_template, std::string_view family);
+
 // Tools are OpenAI function tools: {"type":"function","function":{"name":...,"description":...,"parameters":...}}.
 // Tool messages follow the assistant message whose calls they answer.
-// `effort` is the thinking effort from 0 to 0.99, 0.9 if absent (Inkling).
-// `thinking` asks for a reply with or without thoughts where the template has that switch (Qwen3.5), instead of its default.
+// `level` is one of thinking_levels(); empty: the default. `effort` is Inkling's from 0 to 0.99, instead of a level.
 // Throws std::invalid_argument for a template without a known form for the request.
 std::string format_chat(std::span<const ChatMessage> messages, std::string_view gguf_template,
                         std::string_view family, bool add_assistant = true, std::span<const json::Value> tools = {},
                         std::size_t* assistant_begin = nullptr, std::optional<double> effort = {},
-                        std::optional<bool> thinking = {});
+                        std::string_view level = {});
 // The effort behind OpenAI's reasoning_effort (none, minimal, low, medium, high, xhigh, max). Throws std::invalid_argument.
 double thinking_effort(std::string_view level);
 
@@ -46,10 +57,11 @@ public:
         std::function<void(std::string_view)> text, reasoning;
         std::function<void(ToolCall)> call; // Without an id.
     };
-    // Without tools, calls stay part of the text.
-    ReplyParser(ReplyStyle style, std::span<const json::Value> tools, Sink sink);
+    // Without tools, calls stay part of the text. `headers`: a reply of Muse opens with a header even without tools,
+    // which is so when it may think.
+    ReplyParser(ReplyStyle style, std::span<const json::Value> tools, Sink sink, bool headers = false);
     // Special tokens of the style: `visible` ones belong into the text given to push(), `stop` ones end the reply.
-    static std::vector<std::string_view> visible(ReplyStyle style, bool tools);
+    static std::vector<std::string_view> visible(ReplyStyle style, bool tools, bool headers = false);
     static std::vector<std::string_view> stop(ReplyStyle style, bool tools);
     void push(std::string_view text);
     // The reply is over. An unfinished or unreadable call is passed on as text.

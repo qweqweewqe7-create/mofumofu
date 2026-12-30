@@ -272,6 +272,15 @@ void framing(const Tokenizer& tokenizer) {
         CHECK(framed.advance(std::string(other.opener) + "why" + std::string(other.closer) + "{}", &pieces));
         CHECK(framed.sealed() && pieces.content == "{}" && pieces.reasoning == "why");
     }
+    // Muse says who a message is for: the thought to itself, then the answer to the user.
+    CHECK(json_reply_envelope(ReplyStyle::Muse, "<|start|>assistant to=user<|message|>").reasoning == ReasoningStart::Final);
+    for (const std::string_view reply : {" to=user<|message|>{}", " to=self<|message|>why<|eom|><|start|>assistant to=user<|message|>{}"}) {
+        JsonDecodeState framed(compile_json_object(), json_reply_envelope(ReplyStyle::Muse, "<|start|>assistant"));
+        ReplyChunks pieces;
+        CHECK(framed.advance(reply, &pieces) && framed.sealed() && pieces.content == "{}");
+        CHECK(pieces.reasoning == (reply.starts_with(" to=self") ? "why" : ""));
+    }
+    CHECK(!JsonDecodeState(compile_json_object(), json_reply_envelope(ReplyStyle::Muse, "<|start|>assistant")).advance(" to=f<|message|>"));
     const auto collision = index.classify(std::array<Id, 2>{eos, think}, std::array<Id, 1>{think});
     CHECK(collision[eos] == JsonTokenIndex::Kind::FramingEnd && collision[think] == JsonTokenIndex::Kind::End);
     ConstrainedDecode shared_eos{index, collision, JsonDecodeState(grammar(R"({"type":"number"})"),

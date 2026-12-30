@@ -29,7 +29,7 @@ matchMedia("(prefers-color-scheme:dark)").addEventListener("change",paintTheme);
 paintTheme();
 document.querySelectorAll("[data-art]").forEach(i=>i.src=ART[i.dataset.art]);
 // The mascot shows what the engine is doing: reading the prompt, typing the answer, asleep when unreachable.
-const POSE={ready:"hello",load:"read",prefill:"read",gen:"type",busy:"type",cancel:"hello",err:"sleep",off:"sleep",lock:"sleep"};
+const POSE={ready:"hello",load:"read",prefill:"read",gen:"type",busy:"type",cancel:"hello",err:"sleep",off:"sleep",rest:"sleep",lock:"sleep"};
 function paintPose(cls){const p=POSE[cls]||"hello",i=$("#pose");if(i.dataset.p!==p){i.dataset.p=p;i.src=ART[p]}}
 // The empty chat already shows a large mascot, so the small one steps aside there.
 function paintGreeting(){document.body.classList.toggle("greeting",!msgs.length&&!$("#view-chat").hidden)}
@@ -53,7 +53,9 @@ function setConn(){
   const c=$("#conn"),t=$("#connText");
   let cls="ready",txt="Idle",tip="Ready for a new request";
   const queued=status&&status.metrics.pending_requests>0;
-  if(phase==="loading"){cls="load";txt=queued?"Queued":"Loading";tip="Request sent, waiting for the server"}
+  const state=status&&status.model.state;
+  if(phase==="loading"&&state==="loading"){cls="load";txt="Loading model";tip="The model was unloaded; it is being loaded again"}
+  else if(phase==="loading"){cls="load";txt=queued?"Queued":"Loading";tip="Request sent, waiting for the server"}
   else if(phase==="prefill"){cls="prefill";txt="Prefilling";tip="Reading the prompt; the first token follows"}
   else if(phase==="gen"){cls="gen";txt="Generating";tip="Streaming the answer"}
   else if(phase==="cancel"){cls="cancel";txt="Cancelled";tip="The last request was stopped"}
@@ -62,6 +64,8 @@ function setConn(){
   else if(blocked){cls="err";txt="Blocked";tip=blocked}
   else if(authOn&&!status){cls="lock";txt="Key required";tip="Set the API key"}
   else if(!status){cls="load";txt="Connecting";tip="Waiting for /api/status"}
+  else if(state==="loading"){cls="load";txt="Loading model";tip="The model is being loaded again"}
+  else if(state==="unloaded"){cls="rest";txt="Unloaded";tip="The model left the memory while idle. The next message loads it again"}
   else if(status.metrics.busy){cls="busy";txt="Busy";tip="Another client is generating"}
   c.className="conn "+cls;t.textContent=txt;c.title=tip;paintPose(cls);
 }
@@ -73,7 +77,7 @@ function setPhase(p){
 function phaseLine(){
   const s=((performance.now()-phaseAt)/1000).toFixed(1)+" s";
   const q=status&&status.metrics.pending_requests>0;
-  const txt=phase==="loading"?(q?"Queued behind another request":"Sending request")+" · "+s:phase==="prefill"?"Prefilling prompt · "+s:"Starting";
+  const txt=phase==="loading"&&status&&status.model.state==="loading"?"Loading the model again · "+s:phase==="loading"?(q?"Queued behind another request":"Sending request")+" · "+s:phase==="prefill"?"Prefilling prompt · "+s:"Starting";
   return `<p class="phase${phase==="gen"?" gen":""}"><span class="spin" aria-hidden="true"></span>${esc(txt)}</p>`;
 }
 function paintPhase(){
@@ -121,7 +125,7 @@ function renderTop(){
   else $("#sVram").textContent="—";
   $("#sTg").textContent=status.metrics.last_tg_tok_s>0?fx(status.metrics.last_tg_tok_s)+" tok/s":"—";
   $("#sTtft").textContent=status.metrics.last_ttft_ms>0?fint(status.metrics.last_ttft_ms)+" ms":"—";
-  updateSpecNote();
+  updateSpecNote();paintModelSettings();paintContext();
 }
 function loop(){setTimeout(async()=>{await poll();loop()},1500)}
 /* ---------- dashboard ---------- */
@@ -152,13 +156,13 @@ function renderDash(){
       meter("Dedicated VRAM",g.vram_total-g.vram_free,g.vram_total)+
       meter("WDDM local budget",g.wddm_usage,g.wddm_budget,g.wddm_known)+
       meter("WDDM non-local (pinned host)",g.wddm_nonlocal_usage,g.wddm_nonlocal_budget,g.wddm_nonlocal_known)+"</div>";
-  }).join(""):`<div class="card"><div class="nodata">${s.hardware.known?"No RDNA 4 GPU reported by HIP.":"Hardware telemetry is not available on this server."}</div></div>`;
+  }).join(""):`<div class="card"><div class="nodata">${s.hardware.known?"No RDNA 4 GPU reported by HIP.":s.model.state&&s.model.state!=="ready"?"The model is unloaded, so its memory is free. The figures return with the next request.":"Hardware telemetry is not available on this server."}</div></div>`;
   const h=s.hardware.host;
   $("#host").innerHTML=`<dl class="kv"><dt>CPU ISA</dt><dd>${esc(m.cpu_isa||"—")}</dd><dt>Worker threads</dt><dd>${fint(m.threads)}${h.logical_threads?" of "+fint(h.logical_threads)+" logical":""}</dd></dl>`+
     meter("System RAM in use",h.ram_total-h.ram_available,h.ram_total,!!h.ram_total," · "+fb(h.ram_available)+" free")+
     meter("Commit charge",h.commit_limit-h.commit_available,h.commit_limit,!!h.commit_limit," · "+fb(h.commit_available)+" available");
   const rat=(m.rationale||[]).length?`<details><summary>Planner rationale (${m.rationale.length})</summary><ul>${m.rationale.map(r=>"<li>"+esc(r)+"</li>").join("")}</ul></details>`:"";
-  $("#placement").innerHTML=`<dl class="kv"><dt>Model</dt><dd>${esc(m.file||m.name)}</dd>${m.file&&m.file!==m.name?`<dt>Name in the API</dt><dd>${esc(m.name)}</dd>`:""}<dt>Family</dt><dd>${esc(m.family||"—")}</dd><dt>Mode</dt><dd>${esc(m.mode)} · GPU ${m.gpu_ids.map(esc).join(" + ")||"—"}</dd><dt>Context</dt><dd>${fint(m.context)} tokens</dd><dt>Prefill batch</dt><dd>${fint(m.max_batch)}</dd><dt>Vocabulary</dt><dd>${fint(m.vocab_size)}</dd><dt>Draft</dt><dd>${m.speculative_active?esc(m.draft_model||"active"):"none"}</dd><dt>Images</dt><dd>${m.vision_model?esc(m.vision_model):"off"}</dd></dl>`+rat;
+  $("#placement").innerHTML=`<dl class="kv"><dt>Model</dt><dd>${esc(m.file||m.name)}</dd>${m.file&&m.file!==m.name?`<dt>Name in the API</dt><dd>${esc(m.name)}</dd>`:""}<dt>Family</dt><dd>${esc(m.family||"—")}</dd><dt>Mode</dt><dd>${esc(m.mode)} · GPU ${m.gpu_ids.map(esc).join(" + ")||"—"}</dd><dt>Context</dt><dd>${fint(m.context)} tokens</dd><dt>Prefill batch</dt><dd>${fint(m.max_batch)}</dd><dt>Vocabulary</dt><dd>${fint(m.vocab_size)}</dd><dt>Draft</dt><dd>${m.speculative_active?esc(m.draft_model||"active"):"none"}</dd><dt>Images</dt><dd>${m.vision_model?esc(m.vision_model):"off"}</dd>${m.state?`<dt>In memory</dt><dd>${m.state==="unloaded"?"no, unloaded while idle":m.state==="loading"?"loading":"yes"}</dd>`:""}</dl>`+rat;
   chart("#chTg",s.history,"tg_tok_s","Generation speed",1,720,230);
   chart("#chPp",s.history,"pp_tok_s","Prompt reading speed",0,560,190);
   table(s.history);
@@ -206,7 +210,7 @@ function table(hist){
 /* ---------- API tab ---------- */
 function renderApi(){
   const o=location.origin,model=status?status.model.name:"model",auth=authOn;
-  const EP=[["GET","/health","liveness and model id"],["GET","/v1/models","OpenAI model list"],["POST","/v1/chat/completions","chat, streaming with \"stream\": true"],["POST","/v1/completions","raw text completion"],["GET","/api/status","live hardware, metrics and recent turns (this dashboard)"]];
+  const EP=[["GET","/health","liveness and model id"],["GET","/v1/models","OpenAI model list"],["POST","/v1/chat/completions","chat, streaming with \"stream\": true"],["POST","/v1/completions","raw text completion"],["GET","/api/status","live hardware, metrics and recent turns (this dashboard)"],...(contexts().length?[["POST","/api/context","load the model again with another context length: {\"context\": 131072}"]]:[])];
   $("#eps").innerHTML=EP.map(([m,p,d])=>`<span class="m${m==="GET"?"":" p"}">${m}</span><div><code>${esc(o+p)}</code><br><span>${esc(d)}</span></div>`).join("");
   const body=JSON.stringify({model,stream:true,messages:[{role:"user",content:"Hello"}]});
   const ah=auth?' `\n  -H "Authorization: Bearer $env:MOFU_API_KEY"':"";
@@ -300,7 +304,7 @@ function updateSpecNote(){
   if(!loaded){n.hidden=true;return}
   let cls="warn",txt,pill="Draft model on standby";
   if(t&&t.speculative&&t.draft_steps>0){cls="ok";txt="Draft model ran on the last turn: "+specText(t)+".";pill="Draft model active"}
-  else if(t){txt="Draft model did not run on the last turn. JSON responses use target-only decoding.";pill="Draft model idle"}
+  else if(t){txt="Draft model did not run on the last turn.";pill="Draft model idle"}
   else{cls="";txt="Draft model ready. It speeds up generation without changing the sampling distribution. Each answer shows its acceptance rate.";pill="Draft model ready"}
   n.className="note "+cls;n.textContent=txt;n.hidden=false;
   p.textContent=pill;
@@ -315,6 +319,62 @@ const sysEl=$("#sys");sysEl.value=store.get("system","");sysEl.oninput=()=>store
 const formatEl=$("#responseFormat");
 formatEl.value=store.get("responseFormat","text")==="json_object"?"json_object":"text";
 formatEl.onchange=()=>store.set("responseFormat",formatEl.value);
+// Both lists depend on the server: the levels come from the model's chat template, the defaults from its options.
+const LEVELS={off:"Off",none:"None",on:"On",minimal:"Minimal",low:"Low",medium:"Medium",high:"High",xhigh:"Extra high",max:"Max"};
+const thinkEl=$("#thinking"),keepEl=$("#keepAlive");
+let thinkPick=store.get("thinking",""),keepPick=store.get("keepAlive","");
+const levels=()=>status&&status.model.thinking||[];
+const span=s=>s==null?"Never":s<=0?"After every reply":"After "+(s%3600===0?s/3600+" h":s%60===0?s/60+" min":fx(s,0)+" s");
+function setOptions(el,list,pick){
+  const html=list.map(([v,t])=>`<option value="${esc(v)}">${esc(t)}</option>`).join("");
+  if(el.dataset.html!==html){el.dataset.html=html;el.innerHTML=html}
+  if(document.activeElement!==el)el.value=list.some(([v])=>v===pick)?pick:"";
+}
+function paintModelSettings(){
+  const m=status.model,name=l=>LEVELS[l]||l;
+  $("#thinkRow").hidden=!levels().length;
+  setOptions(thinkEl,[["",name(m.thinking_default)+" (default)"],...levels().filter(l=>l!==m.thinking_default).map(l=>[l,name(l)])],thinkPick);
+  const keep=m.keep_alive,can="keep_alive" in m;
+  $("#keepRow").hidden=!can;
+  setOptions(keepEl,[["",span(keep)+" (default)"],...[["-1",null],["5m",300],["15m",900],["30m",1800],["1h",3600],["0",0]].filter(([,s])=>s!==(keep??null)).map(([v,s])=>[v,span(s)])],keepPick);
+  $("#keepNote").hidden=!can||(keepEl.value===""?keep==null:keepEl.value==="-1");
+}
+// Another context length needs the model loaded again, so a choice is applied with a button.
+const ctxEl=$("#context");
+let ctxPick=0,ctxBusy=false,ctxError="";
+const ctxText=n=>n%1048576===0?n/1048576+"M":n%1024===0?n/1024+"K":fint(n);
+const contexts=()=>status&&status.model.contexts||[];
+function paintContext(){
+  const list=contexts(),now=status.model.context,std=list.find(c=>c.default);
+  $("#ctxRow").hidden=!list.length;
+  if(!list.length)return;
+  const all=list.some(c=>c.context===now)?list:[...list,{context:now}].sort((a,b)=>a.context-b.context);
+  if(ctxPick===now&&!ctxBusy)ctxPick=0;
+  setOptions(ctxEl,all.map(c=>[String(c.context),ctxText(c.context)+" tokens"+(c.context===now?" (now)":c.default?" (default)":"")]),String(ctxPick||now));
+  ctxEl.disabled=ctxBusy||generating;
+  const pick=all.find(c=>c.context===ctxPick),note=$("#ctxNote");
+  $("#ctxAsk").hidden=!pick||ctxBusy;$("#ctxApply").disabled=generating;
+  note.classList.toggle("warn",!!ctxError&&!ctxBusy);
+  note.textContent=ctxBusy?`Loading the model with ${ctxText(ctxPick)} tokens. This can take a minute.`:ctxError?ctxError:
+    pick?(pick.vram?`Takes ${(pick.vram/GiB).toFixed(1)} GiB of VRAM${std&&pick.lost>=std.lost+.03?", which leaves less room for the model, so it may be slower":""}. `:"")+"The model is loaded again; your chat stays.":
+    "How much of a conversation the model can keep.";
+}
+ctxEl.onchange=()=>{ctxPick=Number(ctxEl.value);ctxError="";paintContext()};
+$("#ctxCancel").onclick=()=>{ctxPick=0;ctxError="";paintContext()};
+$("#ctxApply").onclick=async()=>{
+  if(!ctxPick||ctxBusy||generating)return;
+  ctxBusy=true;ctxError="";paintContext();
+  try{
+    const r=await fetch("/api/context",{method:"POST",headers:hdr(true),body:JSON.stringify({context:ctxPick})});
+    if(r.status===401)openKey();
+    if(!r.ok)throw await httpFail(r);
+    toast("Context length is now "+ctxText(ctxPick)+" tokens");
+  }catch(e){ctxError=e.message||"The server did not answer."}
+  ctxBusy=false;ctxPick=0;
+  await poll();if(status)paintContext();
+};
+thinkEl.onchange=()=>{thinkPick=thinkEl.value;store.set("thinking",thinkPick)};
+keepEl.onchange=()=>{keepPick=keepEl.value;store.set("keepAlive",keepPick);paintModelSettings()};
 $("#sideBtn").onclick=()=>{const g=$("#chatGrid"),c=g.classList.toggle("collapsed");$("#sideBtn").textContent=c?"Show settings":"Hide settings";$("#sideBtn").setAttribute("aria-expanded",String(!c));store.set("sideCollapsed",c)};
 if(store.get("sideCollapsed",false))$("#sideBtn").click();
 
@@ -383,7 +443,7 @@ function metaHtml(m){
 function thinkHtml(m){return `<details class="think"${m.thinkOpen?" open":""}><summary>${m.streaming&&!m.content?"Thinking…":"Thinking"}</summary><div>${esc(m.think)}</div></details>`}
 function emptyHtml(m){
   if(m.finish!=="length"||!m.think)return '<p class="sub">(no text)</p>';
-  return `<p class="note warn">${m.limit?`The model was still thinking when the reply reached ${fint(m.limit)} tokens. Raise Max tokens or clear it (auto), then regenerate.`:"The model was still thinking when the context filled up. Start a new chat, or restart mofu serve with a larger --ctx."}</p>`;
+  return `<p class="note warn">${m.limit?`The model was still thinking when the reply reached ${fint(m.limit)} tokens. Raise Max tokens or clear it (auto), then regenerate.`:"The model was still thinking when the context filled up. Start a new chat, or "+(contexts().length?"choose a longer context length in the settings.":"restart mofu serve with a larger --ctx.")}</p>`;
 }
 function msgHtml(m,i){
   const last=i===msgs.length-1;
@@ -423,10 +483,11 @@ thread.addEventListener("click",e=>{
   if(b.dataset.act==="copy")copyText(msgs[i].content);
   if(b.dataset.act==="regen"&&!generating){msgs.splice(i,1);const a={role:"assistant",content:"",streaming:true};msgs.push(a);render();run(a)}
 });
-function setGenerating(on){generating=on;$("#sendBtn").hidden=on;$("#stopBtn").hidden=!on;setConn();if(!on)$("#live").textContent=""}
-const HINTS={400:"The server rejected this request as unsupported or invalid (for example tools or n > 1).",401:"This server needs an API key: use the API key button.",403:"Open this page via http://localhost or 127.0.0.1, or restart mofu serve with --allow-origin or --api-key.",404:"Unknown endpoint: is this a mofu server?",413:"The conversation exceeds the server's request size limit. Start a new chat.",503:"The server is busy or shutting down. Try again shortly."};
+function setGenerating(on){generating=on;$("#sendBtn").hidden=on;$("#stopBtn").hidden=!on;setConn();if(status)paintContext();if(!on)$("#live").textContent=""}
+const HINTS={400:"The server rejected this request as unsupported or invalid (for example tools or n > 1).",401:"This server needs an API key: use the API key button.",403:"Open this page via http://localhost or 127.0.0.1, or restart mofu serve with --allow-origin or --api-key.",404:"Unknown endpoint: is this a mofu server?",413:"The conversation exceeds the server's request size limit. Start a new chat.",503:"The server is busy, or the memory for the model is in use. Try again shortly."};
 function failure(status,message){
   const title=status?(status>=500?"Server error":"Request rejected")+" · HTTP "+status:"Generation failed";
+  if(status===400&&/within the session context/.test(message||""))return {title,message:"This chat no longer fits into the context of the model.",hint:contexts().length?"Start a new chat, or choose a longer context length in the settings.":"Start a new chat, or restart mofu serve with a larger --ctx."};
   return {title,message:message||"",hint:HINTS[status]||(status>=500?"Check the mofu serve console for details.":"")};
 }
 async function httpFail(r){const e=await r.json().catch(()=>null);const x=new Error(e&&e.error&&e.error.message||r.statusText||"");x.http=r.status;return x}
@@ -446,6 +507,8 @@ function conversation(){
 async function run(a){
   const body=Object.assign({model:status?status.model.name:"model",stream:true,messages:conversation()},sampling());
   body.response_format={type:formatEl.value};
+  if(levels().includes(thinkPick))body.reasoning_effort=thinkPick;
+  if(keepPick&&status&&"keep_alive" in status.model)body.keep_alive=keepPick;
   controller=new AbortController();setGenerating(true);
   a.specLoaded=!!(status&&status.model.speculative_active);setPhase("loading");
   const tick=setInterval(paintPhase,200);

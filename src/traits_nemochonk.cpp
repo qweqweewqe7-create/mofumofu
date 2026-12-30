@@ -38,7 +38,8 @@ ModelNeeds needs_nemochonk(const WeightIndex& w) {
     const char* exact = std::getenv("MOFU_NEMO_EXACT");
     const bool q8 = !(exact && std::atoi(exact) != 0) && kvq8::enabled("MOFU_NEMO_KV_Q8");
     n.kv_per_token = Bytes(8) * (2u * Bytes(kvq8::cache_bytes(q8, 1, 256)) + 128u * 2u);
-    // 32 GDP recurrent states (~30 MiB) + activation scratch (~192 MiB) + per-token batch buffers (~340 KiB/tok)
+    // 32 GDP recurrent states (~30 MiB) + activation scratch (~192 MiB) + per-token batch buffers (~340 KiB/tok).
+    // Verification state (snapshots, extra head rows, MQA partials) is priced in plan_nemochonk() from batch/context/draft/exact.
     n.fixed_scratch = 224 * MiB;
     n.scratch_per_batch_token = 340 * 1024u;
     return n;

@@ -26,8 +26,10 @@ struct UserRequest {
     std::optional<int> primary, secondary; // Unset = automatic; secondary -1 = single.
     std::optional<Placement> placement;
     std::optional<Bytes> gpu_limit, host_limit;
+    std::optional<Bytes> pin_limit; // Most RAM for pinned experts. The others stay in ordinary RAM.
     std::map<int, Bytes> dwm_bytes; // Measured local DWM usage by HIP ordinal, when known.
     std::filesystem::path draft_path;
+    std::filesystem::path nemo_dflash_path; // NemoChonk: a DFlash-2 drafter folder (draft_path is then its MTP GGUF, if any)
     int draft_topk = 2;
     Bytes draft_bytes{};
     std::optional<MuseDrafterCost> muse_drafter; // Muse: exact cost of draft_path, else draft_bytes counts as VRAM.
@@ -208,6 +210,7 @@ struct PlacementPlan : ExecutionPlan {
     std::variant<std::monostate, GemmaPlan, DeepSeekPlan, Qwen4ExpPlan, GemmaMoePlan, MusePlan, NemoChonkPlan,
                  GenericDensePlan, Inkling2Plan, Qwen35Plan> backend;
     bool runnable{}; // The estimated allocation fits and has a supported runtime path.
+    bool crowds_others{}; // It fits only without the VRAM that other programs use now.
     std::vector<std::string> rationale;
 };
 

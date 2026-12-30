@@ -6,7 +6,7 @@
 
 **Windows에서 AMD Radeon RDNA 4 GPU로 GGUF·FITQ 모델을 실행하는 네이티브 추론 엔진. 웹 UI와 OpenAI 호환 API를 내장했습니다.**
 
-[![릴리스 v0.3.6](https://img.shields.io/badge/release-v0.3.6-f0604d)](https://github.com/qweqweewqe7-create/mofumofu/releases/tag/v0.3.6)
+[![릴리스 v0.4.0](https://img.shields.io/badge/release-v0.4.0-f0604d)](https://github.com/qweqweewqe7-create/mofumofu/releases/tag/v0.4.0)
 ![Windows x64](https://img.shields.io/badge/Windows-x64-0078d4)
 ![Linux x64 소스 빌드](https://img.shields.io/badge/Linux-source_build-f5a623)
 ![AMD RDNA 4 gfx1200 / gfx1201](https://img.shields.io/badge/AMD_RDNA_4-gfx1200%2F1201-c8102e)
@@ -15,7 +15,7 @@
 
 [English](README.md) | **한국어**
 
-**[v0.3.6 다운로드](https://github.com/qweqweewqe7-create/mofumofu/releases/tag/v0.3.6)** · [빠른 시작](#빠른-시작) · [성능](#성능) · [지원 모델](#지원-모델) · [현재 한계](#현재-한계)
+**[v0.4.0 다운로드](https://github.com/qweqweewqe7-create/mofumofu/releases/tag/v0.4.0)** · [빠른 시작](#빠른-시작) · [성능](#성능) · [지원 모델](#지원-모델) · [현재 한계](#현재-한계)
 
 </div>
 
@@ -27,13 +27,14 @@
 
 ## 주요 특징
 
-- **16GB GPU 한 장으로도 빠릅니다.** RX 9070 XT 한 장에서 MTP를 켠 Gemma 4 26B A4B가 **291 tok/s**를 냅니다. 같은 입력에서 가장 빠른 `llama.cpp` 설정은 222 tok/s입니다.
-- **v0.3.x 신규 지원 — Muse FITQ-Lightning, Inkling-2-Mini, Qwen3.5(Dense·MoE).**
-  - **`Muse-Glimmer-1.5-30B-FITQ-Lightning` (`t4`, 12.65 GiB) + FITQ `5l-kor` / `3l-kor` DFlash-2**: **단일 16GB GPU에서 30B Dense 모델 + DFlash-2 투기적 디코딩**으로 SpeedBench 8종 평균 **121.5 tok/s** (**1,798~1,876 PP** — 듀얼 GPU GGUF **127.0 tok/s**에 근접!)를 달성했습니다. 한국어 **61.5 tok/s** / Python 코드 **156.3 tok/s** / 샘플링 코드 **142.3 tok/s**, greedy 출력 100% 비트 일치(`t4` 단독 최대 282K 문맥).
-  - **`Inkling-2-Mini`** (`inkling2_loop` NVFP4/Q8_0): RDNA 4 전용 루프 트랜스포머 백엔드로 SpeedBench **100.8 TG / 2,952 PP** — `llama.cpp b13578` (`64.4 TG / 335 PP`) 대비 **TG 1.56× · PP 8.80×** (4K 단일 **3,667 PP / 106.2 TG**, 듀얼 100% VRAM **3,998 PP / 83.0 TG**).
-  - **`qwen35` · `qwen35moe`** (Dense 4B/9B/27B, MoE 35B-A3B/122B-A10B): 단일 RX 9070 XT에서 **Qwen3.5-35B-A3B** SpeedBench **128.8 TG / 5,424 PP** (4K **7,360 PP / 130.8 TG**, 32K **6,579 PP / 117.4 TG**), **Qwen3.5-9B** **93.4 TG / 3,664 PP** (4K **4,016 PP / 92.7 TG**, 128K **2,915 PP / 69.4 TG**).
+- **16GB GPU 한 장으로도 빠릅니다.** RX 9070 XT 한 장에서 MTP를 켠 Gemma 4 26B A4B가 **306 tok/s**를 냅니다. 같은 입력에서 가장 빠른 `llama.cpp` 설정은 222 tok/s입니다.
+- **v0.4.0 신규 개선 — RDNA 4 2×-rate INT8/FP8 WMMA 프리필, MoE 상주율 개선, 대화형 컨텍스트 선택.**
+  - **`Qwen4-35B-A3B` + MTP**: RX 9070 XT 한 장에서 SpeedBench **226.1 TG / 6,072 PP** (`llama.cpp` 대비 **TG 3.25× · PP 4.23×**) — 고속 linear/sum 프리필, INT8/FP8 2×-rate WMMA 하이브리드, 다중 요청 전문가 슬롯 상주율 개선이 반영되었습니다.
+  - **Dense·하이브리드 백엔드 2×-rate INT8/FP8 WMMA 프리필**: **Gemma 4 31B** 듀얼 **88.0 TG / 1,872 PP** (`llama.cpp` 대비 **TG 3.81× · PP 3.33×**), **Muse-Glimmer-1.5-30B** GGUF 듀얼 + DFlash-2 **140.1 TG / 2,619 PP** (**TG 2.66× · PP 2.87×**), **Qwen3.5**(아래 메인 표 제외)는 SpeedBench 단일 RX 9070 XT 기준 **35B-A3B 137.0 TG / 6,343 PP**, **9B 99.4 TG / 6,462 PP**(v0.3.2 대비 PP **+76%**)를 기록했습니다.
+  - **`Muse-Glimmer-1.5-30B-FITQ-Lightning` (`t4`, 12.65 GiB) + FITQ `5l-kor` / `3l-kor` DFlash-2**: **단일 16GB GPU에서 30B Dense 모델 + DFlash-2 투기적 디코딩**으로 SpeedBench 평균 **142.6 TG / 1,986 PP**를 달성해 GPU 한 장으로 듀얼 GPU GGUF DFlash-2(**140.1 TG**)와 동급 속도를 냅니다.
+  - **`Inkling-2-Mini`** (`inkling2_loop` NVFP4/Q8_0): RDNA 4 전용 루프 트랜스포머 백엔드로 SpeedBench **113.7 TG / 3,813 PP** — `llama.cpp b13578` (`64.4 TG / 335 PP`) 대비 **TG 1.77× · PP 11.4×**.
   - **Gemma 4 D512 롱 컨텍스트 어텐션 2.3배 가속**: 추가 VRAM 0으로 Gemma 4 26B 단일 GPU 프리필이 **42K +20%(5,134 tok/s)**, **177K +54%(3,239 tok/s)**, **256K +63%(2,575 tok/s)** 빨라졌습니다(비트 동일).
-- **64GB PC에 맞춘 자체 MoE 엔진.** 내장 `qwen4exp` 엔진이 16GB GPU 한 장에서 드래프트를 켠 **Qwen4-35B-A3B**를 **157 tok/s**, **Qwen3.8-Flash-Next(QFN)** 를 **93 tok/s**로 돌립니다. RDNA 4 GPU를 한 장 더하면 QFN은 **127 tok/s**가 됩니다.
+- **64GB PC에 맞춘 자체 MoE 엔진.** 내장 `qwen4exp` 엔진이 16GB GPU 한 장에서 드래프트를 켠 **Qwen4-35B-A3B**를 **226 tok/s**, **Qwen3.8-Flash-Next(QFN)** 를 **107 tok/s** (`llama.cpp` 대비 **TG 5.02× · PP 7.52×**)로 돌립니다.
 - **일반 채팅에서도 투기적 디코딩이 동작합니다.** Gemma 4·Qwen4·NemoChonk의 MTP와 Muse-Glimmer(GGUF·FITQ)·QFN의 DFlash-2 모두 `temperature`, `top_k`, `top_p`, `min_p`, `repeat_penalty` 설정에서 작동하며, 정확한 기각 샘플링으로 원본 모델의 출력 분포를 유지합니다.
 - **도구 호출, JSON 출력, 이미지 입력.** OpenAI API가 `tool_calls`와 문법 제약 `response_format`(`json_object` / `json_schema`)을 스트리밍 포함 지원하며 Open WebUI 같은 클라이언트와 함께 쓸 수 있습니다. `--mmproj`를 지정하면 **Gemma 4 26B·31B**, **Qwen4-35B-A3B**, **Qwen3.8-Flash-Next**, **Muse-Glimmer**, **NemoChonk**가 이미지도 읽습니다.
 - **최대 512K~1M 초장문 고속 처리.** 문맥 상한이 각 모델 GGUF 최대치(최대 1M)까지 열렸습니다. 단일 RX 9070 XT에서 **Qwen4-35B-A3B**가 **500K 입력에서도 4,325 tok/s PP · 138~142 tok/s TG**를 유지하며, **Gemma 4 26B** Elastic KV는 `--ctx 262144`에서도 4K 기준 **174 tok/s**를 유지합니다. RX 9070 XT + RX 9060 XT 혼합 듀얼 GPU도 지원합니다.
@@ -42,7 +43,7 @@
 
 ## 빠른 시작
 
-1. [v0.3.6 릴리스](https://github.com/qweqweewqe7-create/mofumofu/releases/tag/v0.3.6)에서 **`mofu-0.3.6-win64-rdna4-standalone.zip`** (약 66MB)을 받아 압축을 풉니다. 최신 AMD 그래픽 드라이버만 있으면 바로 실행됩니다. *(코드 서명이 없어 첫 실행 시 Windows SmartScreen 경고가 한 번 뜰 수 있습니다.)*
+1. [v0.4.0 릴리스](https://github.com/qweqweewqe7-create/mofumofu/releases/tag/v0.4.0)에서 **`mofu-0.4.0-win64-rdna4-standalone.zip`** (약 66MB)을 받아 압축을 풉니다. 최신 AMD 그래픽 드라이버만 있으면 바로 실행됩니다. *(코드 서명이 없어 첫 실행 시 Windows SmartScreen 경고가 한 번 뜰 수 있습니다.)*
 2. GGUF 모델을 준비합니다(ZIP에는 모델이 들어 있지 않습니다). 16GB GPU 한 장이라면 [`gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf`](https://huggingface.co/unsloth/gemma-4-26B-A4B-it-qat-GGUF/blob/main/gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf)로 시작하는 것을 권합니다.
 3. 압축을 푼 폴더에서 PowerShell을 엽니다.
 
@@ -51,6 +52,8 @@
 $model = 'D:\models\gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf'        # 내 모델 경로
 .\mofu.exe serve $model                                            # 웹 UI와 API 시작
 ```
+
+   먼저 [컨텍스트 길이](#컨텍스트-길이)를 묻습니다. Enter를 누르거나 20초 기다리면 기본값으로 시작합니다.
 
 4. 브라우저에서 **http://127.0.0.1:8080** 을 엽니다.
 
@@ -64,38 +67,32 @@ $model = 'D:\models\gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf'        # 내 모델 
 
 단위는 `tok/s`이며 **TG**는 생성, **PP**는 입력 처리 속도입니다. 모든 수치는 [SpeedBench](https://github.com/gpdev-Pilcothink/SpeedBench)로 쟀습니다. 두 엔진을 같은 OpenAI API로, 같은 입력을 넣어 측정합니다.
 
-![생성 속도 막대그래프. 아래 표와 같은 수치입니다(Qwen3.5·단일 GGUF Muse 제외).](assets/speed-032-ko.png)
+![생성 속도 막대그래프. 아래 표와 같은 수치입니다.](assets/speed-040-ko.png)
 
-![입력 처리(프리필) 속도 막대그래프. 아래 표와 같은 수치입니다(Qwen3.5·단일 GGUF Muse 제외).](assets/prefill-032-ko.png)
+![입력 처리(프리필) 속도 막대그래프. 아래 표와 같은 수치입니다.](assets/prefill-040-ko.png)
 
 ### RX 9070 XT 16GB 한 장
 
 | 모델 | 드래프트 | mofumofu TG | llama.cpp TG | 배율 | mofumofu PP | llama.cpp PP |
 |---|---|---:|---:|---:|---:|---:|
-| **Gemma 4 26B A4B** (`QAT Q4_K_XL`) | MTP | **291.2** | 222.4 | **1.31×** | **6,056** | 4,197 |
-| **Qwen4-35B-A3B** (`Q4_K_XL`) | MTP | **156.6** | 69.6 | **2.25×** | **4,344** | 1,437 |
-| **Qwen3.5-35B-A3B** (`UD-Q4_K_XL`) | — | **128.8** | — | — | **5,424** | — |
-| **Muse-Glimmer-1.5-30B** (`FITQ t4`) | `5l-kor` | **121.5** | — | — | **1,798** | — |
-| **Inkling-2-Mini** (`NVFP4 / UD-Q4_K_XL`) | — | **100.8** | 64.4 | **1.56×** | **2,952** | 335 |
-| **Qwen3.5-9B** (`UD-Q4_K_XL`) | — | **93.4** | — | — | **3,664** | — |
-| **Qwen3.8-Flash-Next** (`IQ3_S`) | DFlash-2 | **92.7** | 21.4 | **4.33×** | **2,306** | 320 |
-| **NemoChonk-Nano-95B** (`MXFP4`) | MTP | **78.7** | 25.9 | **3.04×** | **1,182** | 1,130 |
-| **Muse-Glimmer-1.5-30B** (`Q4_K_XL`) | — | **35.8** | 37.1 | 0.96× | **1,636** | 1,331 |
-| **Muse-Glimmer-1.5-30B** (`FITQ t4`) | — | **35.2** | — | — | **1,876** | — |
+| **Gemma 4 26B A4B** (`QAT Q4_K_XL`) | MTP | **305.6** | 222.4 | **1.37×** | **6,202** | 4,197 |
+| **Qwen4-35B-A3B** (`Q4_K_XL`) | MTP | **226.1** | 69.6 | **3.25×** | **6,072** | 1,437 |
+| **Muse-Glimmer-1.5-30B** (`FITQ t4`) | `5l-kor` | **142.6** | — | — | **1,986** | — |
+| **Inkling-2-Mini** (`NVFP4 / UD-Q4_K_XL`) | — | **113.7** | 64.4 | **1.77×** | **3,813** | 335 |
+| **Qwen3.8-Flash-Next** (`IQ3_S`) | DFlash-2 | **107.4** | 21.4 | **5.02×** | **2,408** | 320 |
+| **NemoChonk-Nano-95B** (`MXFP4`) | MTP | **86.2** | 25.9 | **3.33×** | **1,183** | 1,130 |
 | **DeepSeek-V4.1-Flash** (`IQ2_XXS`) | — | **23.8** | 9.3 | **2.56×** | **431** | 213 |
 
 ### RX 9070 XT 16GB + RX 9060 XT 16GB
 
 | 모델 | 드래프트 | mofumofu TG | llama.cpp TG | 배율 | mofumofu PP | llama.cpp PP |
 |---|---|---:|---:|---:|---:|---:|
-| **Muse-Glimmer-1.5-30B** (`Q4_K_XL`) | DFlash-2 | **127.0** | 52.6 | **2.41×** | **1,927** | 911 |
-| **Qwen3.8-Flash-Next** (`IQ3_S`) | DFlash-2 | **126.6** | — | — | **2,307** | — |
-| **Gemma 4 31B** (`QAT Q4_K_XL`) | MTP | **84.9** | 23.1 | **3.68×** | **1,537** | 563 |
-| **NemoChonk-Nano-95B** (`MXFP4`) | MTP | **84.2** | — | — | **1,231** | — |
-| **DeepSeek-V4.1-Flash** (`IQ2_XXS`) | — | **25.9** | — | — | **421** | — |
+| **Muse-Glimmer-1.5-30B** (`Q4_K_XL`) | DFlash-2 | **140.1** | 52.6 | **2.66×** | **2,619** | 911 |
+| **Gemma 4 31B** (`QAT Q4_K_XL`) | MTP | **88.0** | 23.1 | **3.81×** | **1,872** | 563 |
 
-- MoE 모델은 GPU 한 장을 기준으로 만들었고, Dense 모델은 두 장에서 이득이 큽니다. Qwen3.8-Flash-Next는 `--secondary ID`를 줄 때만 두 번째 GPU를 씁니다. 단일 16GB 카드에서 **Muse-Glimmer-1.5-30B FITQ `t4` + `5l-kor`** (**121.5 tok/s**)가 듀얼 GPU GGUF DFlash-2 (**127.0 tok/s**, `llama.cpp` 대비 **2.41×**)에 근접합니다.
-- llama.cpp 열의 ‘—’는 미측정 또는 미지원 형식/드래프트(FITQ, Qwen3.8 DFlash-2)입니다.
+- MoE 모델은 GPU 한 장을 기준으로 만들었고 Dense 모델은 두 장에서 이득이 크므로, 듀얼 GPU 표에는 Dense 모델만 실었습니다(Qwen3.8-Flash-Next는 `--secondary ID`로 두 번째 GPU도 계속 지원합니다). 단일 16GB 카드에서 **Muse-Glimmer-1.5-30B FITQ `t4` + `5l-kor`** (**142.6 tok/s**)가 듀얼 GPU GGUF DFlash-2 (**140.1 tok/s**, `llama.cpp` 대비 **2.66×**)와 동급 속도를 냅니다. 단일 GPU에서 드래프트 없이 돌리면 Muse-Glimmer는 **38.0 TG / 2,379 PP**(GGUF, `llama.cpp` 37.1 / 1,331)와 **37.9 TG / 2,052 PP**(FITQ `t4`)입니다.
+- **Qwen3.5** (위 표·그래프에서는 제외, 같은 SpeedBench 조건의 RX 9070 XT 단일 측정): **Qwen3.5-35B-A3B** (`UD-Q4_K_XL`) **137.0 TG / 6,343 PP**, **Qwen3.5-9B** (`UD-Q4_K_XL`) **99.4 TG / 6,462 PP**.
+- llama.cpp 열의 ‘—’는 미지원 형식/드래프트(FITQ)입니다.
 
 <details>
 <summary>측정 조건</summary>
@@ -168,6 +165,18 @@ MTP와 DFlash-2는 샘플링을 켠 일반 채팅에서도 동작합니다. `tem
 - **QFN DFlash-2**는 GGUF 형식 드래프터(`dflash` 아키텍처, llama.cpp의 `convert_hf_to_gguf.py` 생성 형식)를 사용합니다.
 - **Generic Dense**는 CPU 단위 검사와 GPU 커널 벤치마크를 통과했으며, 다양한 커뮤니티 GGUF 호환성 검증이 진행 중입니다.
 
+**불러올 수 있는 양자화:** 엔진마다 읽을 수 있는 형식이 정해져 있어서, 지원 모델이라도 모든 GGUF가 되지는 않습니다. `mofu FILE.gguf --plan-only`로 먼저 확인하세요. 파일의 헤더만 읽고, 읽을 수 없는 텐서가 있으면 이름을 알려 줍니다.
+
+| 모델 | 쓸 수 있는 파일 |
+|---|---|
+| Gemma 4 26B A4B | 모든 행렬이 `Q4_0`인 QAT 파일 |
+| Gemma 4 31B | `Q4_0`, `Q8_0`, `Q4_K`, `Q6_K` |
+| Qwen4-35B-A3B, Qwen3.8-Flash-Next | 전문가가 `Q4_K`, `Q5_K`, `Q6_K`, `Q4_0`, `Q8_0`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`, `IQ4_XS`, `IQ4_NL`, `Q2_0` 중 하나이고 `token_embd`가 `IQ4_NL`이나 `IQ4_XS`인 파일. 전문가가 `IQ1_M`, `IQ2_XXS`, `Q2_K`이면 안 됩니다 |
+| Qwen3.5 | `Q4_0`, `Q8_0`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ4_XS`, `F16`, `BF16` |
+| Inkling-2-Mini | 전문가가 `NVFP4`와 `Q8_0`인 배포 파일(`UD-Q4_K_XL`) |
+| Muse-Glimmer | 모든 행렬이 `Q4_K`인 GGUF, FITQ 코드 `t2`·`t4`·`t5`·`t6` (`t3` 배포본은 안 됨) |
+| NemoChonk | 전문가가 `MXFP4`인 `BF16` 파일. `token_embd`와 `output`도 `BF16`이어야 합니다 |
+
 ## 웹 UI와 OpenAI API
 
 `mofu serve`는 두 기능을 같은 포트(`http://127.0.0.1:8080`)에서 제공합니다.
@@ -183,7 +192,7 @@ curl.exe -s http://127.0.0.1:8080/v1/chat/completions `
   -d '{"model":"mofu","messages":[{"role":"user","content":"Hello!"}],"max_tokens":128}'
 ```
 
-OpenAI Python SDK에서는 `base_url="http://127.0.0.1:8080/v1"`을 지정합니다. 서버에 `--api-key`를 설정했다면 같은 키를, 설정하지 않았다면 `api_key="local"` 같은 임의의 값을 넣으면 됩니다.
+OpenAI Python SDK에서는 `base_url="http://127.0.0.1:8080/v1"`을 지정합니다. 서버에 `--api-key`를 설정했다면 같은 키를, 설정하지 않았다면 `api_key="local"` 같은 임의의 값을 넣으면 됩니다. 키를 설정하면 `/health`를 포함한 모든 주소에 필요하므로, 라우터의 상태 확인 요청에도 넣어야 합니다.
 
 API의 모델 이름은 기본적으로 파일 이름입니다. `--alias 이름`으로 고정하면 모델을 바꿔 실행해도 클라이언트 설정을 그대로 쓸 수 있습니다. 예: `mofu serve model.gguf --alias my-model`. 요청에 적힌 모델 이름은 검사하지 않습니다.
 
@@ -192,9 +201,26 @@ API의 모델 이름은 기본적으로 파일 이름입니다. `--alias 이름`
 
 **요청:** `content`는 문자열, `null`, `text` 배열을 지원하며 `--mmproj` 사용 시 `image_url`도 넣을 수 있습니다. 이미지는 `data:image/...;base64,` 형식이어야 하며 Windows가 읽을 수 있는 형식(JPEG, PNG, WebP, GIF, BMP, TIFF, 코덱이 있으면 HEIC)을 모두 받습니다. 외부 링크를 서버가 내려받지는 않습니다. `developer` 역할은 `system`으로 처리되고, `max_completion_tokens`가 `max_tokens`보다 우선합니다. 둘 다 없으면 채팅 답변은 남은 컨텍스트까지 쓸 수 있습니다(`/v1/completions`는 256토큰). `tools`와 `tool_choice`(`auto`, `none`, `required`, 특정 함수)는 모델마다 정해진 호출 형식으로 동작하고, 결과는 `tool` 메시지로 돌려줍니다. 답변의 생각 부분은 `reasoning_content`로 나옵니다. `n`은 1이어야 합니다. 응답의 `timings`에는 속도, TTFT, KV 재사용, 드래프트 통계가 포함됩니다.
 
+**생각 단계:** 모델이 답하기 전에 얼마나 생각할지는 웹 UI 설정의 **Thinking**, 요청의 `reasoning_effort`, 서버 전체 기본값인 `--reasoning 단계`로 정할 수 있습니다. 단계는 각 모델의 채팅 템플릿이 제공하는 그대로입니다.
+
+| 모델 | 단계 (굵은 글씨가 기본값) |
+|---|---|
+| Gemma 4 26B / 31B | **off**, on |
+| Qwen4-35B-A3B | **off**, low, high, xhigh |
+| Qwen3.8-Flash-Next | off, low, **medium**, xhigh |
+| Qwen3.5 | off, on (기본값은 모델 파일마다 다름) |
+| Muse-Glimmer | **off**, low, medium, high, xhigh |
+| NemoChonk | low, **high**, max |
+| Inkling-2-Mini | none, minimal, low, medium, **high**, xhigh |
+| DeepSeek-V4.1-Flash | **off**, low, high, max |
+
+다른 OpenAI 이름(`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`)은 가장 가까운 단계로 바뀝니다. `chat_template_kwargs: {"enable_thinking": false}`도 쓸 수 있습니다. NemoChonk는 생각을 완전히 끌 수 없습니다. Inkling-2-Mini는 강도 0에서도 생각하므로, `none`이면 mofu가 답변 부분을 먼저 열어 줍니다. 도구가 있는 요청에서는 `none`이어도 생각할 수 있습니다.
+
+**쉬는 모델 내리기:** 기본적으로 모델은 서버를 끌 때까지 메모리에 남습니다. 쓰지 않는 동안 메모리를 비우려면 `--keep-alive 5m`으로 실행하세요. 마지막 답변 뒤 5분이 지나면 모델을 내리고, 다음 요청이 오면 다시 올린 뒤 답합니다. 이 옵션을 켜면 요청마다 `keep_alive`를 따로 줄 수 있고(`"5m"`, 초 단위 숫자, 답변 직후는 `0`, 계속 유지는 `-1`), 웹 UI에도 **Unload when idle** 항목이 나타납니다. `--keep-alive -1`은 요청이나 웹 UI에서 시간을 정했을 때만 내립니다. 모델을 내릴 때 모델이 있던 `mofu` 프로세스가 끝나므로 VRAM과 RAM이 모두 비워집니다. 다시 올릴 때는 그때 비어 있는 메모리에 맞춰 배치를 새로 정하므로 이전과 다르게 배치될 수 있고, 자리가 없으면 그 요청만 HTTP 503으로 실패하고 서버는 계속 켜져 있습니다. 대화 캐시도 사라져서 다음 프롬프트는 처음부터 다시 읽습니다.
+
 **JSON 출력:** `/v1/chat/completions`의 `response_format`에 `{"type":"json_object"}` 또는 `{"type":"json_schema","json_schema":{"name":"reply","strict":true,"schema":{...}}}`를 지정할 수 있습니다. 웹 UI 설정에서 **Text**와 **JSON object**를 선택할 수 있습니다. JSON Schema v1은 기본 타입과 nullable 타입 배열, 객체 필드와 필수 키, `additionalProperties`, `items`, `minItems`, `maxItems`, `enum`, `const`, 로컬 `$ref`와 `$defs`, `anyOf`, 타입이 겹치지 않거나 필수 구분 필드로 나뉘는 `oneOf`를 지원합니다. 허용된 모든 `strict` 설정에서 스키마를 적용합니다. 잘못되었거나 지원 범위를 벗어난 스키마는 HTTP 400을 반환하며, 오류에 `error.param`과 JSON Pointer를 담습니다.
 
-JSON 출력에서는 `stop`을 비우고 도구를 끕니다. 메시지에 원하는 JSON의 역할과 필드의 의미를 적어 모델에 전달할 수 있습니다. 현재 백엔드는 대상 모델의 로짓으로 제약 샘플링을 수행합니다. 추론 텍스트는 별도 채널로 전달되며, `finish_reason: "stop"`은 완성된 JSON 값을 보장합니다. `"length"`는 생성 도중 토큰 한도에 도달했을 수도 있습니다. 스키마는 256 KiB, 중첩은 64단계, 컨테이너마다 멤버와 항목은 4,096개, 키는 16 KiB, 숫자 표기는 1,024바이트, JSON 본문은 1 MiB까지 허용됩니다.
+JSON 출력에서는 `stop`을 비우고 도구를 끕니다. 메시지에 원하는 JSON의 역할과 필드의 의미를 적어 모델에 전달할 수 있습니다. JSON 요청에도 드래프트가 그대로 쓰이며, 속도는 일반 텍스트와 비슷합니다. 추론 텍스트는 별도 채널로 전달되며, `finish_reason: "stop"`은 완성된 JSON 값을 보장합니다. `"length"`는 생성 도중 토큰 한도에 도달했을 수도 있습니다. 스키마는 256 KiB, 중첩은 64단계, 컨테이너마다 멤버와 항목은 4,096개, 키는 16 KiB, 숫자 표기는 1,024바이트, JSON 본문은 1 MiB까지 허용됩니다.
 
 **브라우저 접근:** `--api-key`가 없으면 자체 웹 UI와 루프백 출처(`localhost`, `127.x`, `[::1]`)의 브라우저 요청만 허용하며, 다른 사이트 요청이나 `localhost`/IP가 아닌 `Host`는 `403`으로 거부합니다. 다른 페이지를 허용하려면 `--allow-origin http://mypc.lan:8080`(`*`는 전체 허용)을 지정하세요. `--api-key`를 켜면 키를 보내는 모든 출처를 허용합니다. `curl`이나 SDK처럼 `Origin` 헤더가 없는 클라이언트에는 `Host` 검사만 적용됩니다.
 
@@ -223,7 +249,17 @@ JSON 출력에서는 `stop`을 비우고 도구를 끕니다. 메시지에 원�
 .\mofu.exe serve $model --draft D:\models\mtp-gemma-4-26B-A4B-it.gguf --ctx 262144
 ```
 
-이미 호환 ROCm 런타임(`amdhip64_7.dll`)이 `PATH`에 있고 [Visual C++ 재배포 패키지](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist)가 설치되어 있다면 더 가벼운 **`mofu-0.3.6-win64-rdna4-bin.zip`** (약 15MB)을 받아도 됩니다. 전체 CLI 옵션과 하드웨어 세부 설명은 [영문 README](README.md#reference)를 참고하세요.
+이미 호환 ROCm 런타임(`amdhip64_7.dll`)이 `PATH`에 있고 [Visual C++ 재배포 패키지](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist)가 설치되어 있다면 더 가벼운 **`mofu-0.4.0-win64-rdna4-bin.zip`** (약 15MB)을 받아도 됩니다. 전체 CLI 옵션과 하드웨어 세부 설명은 [영문 README](README.md#reference)를 참고하세요.
+
+### 컨텍스트 길이
+
+컨텍스트는 모델이 한 번에 기억하는 대화의 길이입니다. 코딩 에이전트는 이 길이를 금방 채우고 대화를 압축하므로 길게 잡는 편이 좋습니다. `mofu serve`와 `--chat`은 콘솔에서 시작하면 내 GPU에 들어가는 길이와 각각 필요한 VRAM을 보여 주고 고르게 합니다.
+
+- 목록의 번호나 `100K` 같은 길이를 입력합니다. Enter를 누르거나 20초 동안 고르지 않으면 기본값으로 시작합니다.
+- 실행 중에도 웹 UI 설정의 **Context length**나 `POST /api/context`(`{"context": 131072}`)로 바꿀 수 있습니다. 모델을 다시 올리므로 몇 초에서 1분쯤 걸리고, 채팅은 그대로 남습니다. 새 길이로 올리지 못하면 이전 길이로 되돌아갑니다.
+- `--ctx 128K`처럼 지정하면 묻지 않습니다. 콘솔이 없을 때(스크립트, 서비스, 출력 리디렉션)도 묻지 않고 기본값을 씁니다.
+- 기본값은 최대 128K입니다. 컨텍스트가 길수록 MoE 모델의 전문가가 쓸 VRAM이 줄어듭니다. VRAM에 있던 가중치가 12% 넘게 밀려나면 기본값을 더 짧게 잡습니다. 비어 있는 16GB 카드에서 Qwen4-35B-A3B, Qwen3.8-Flash-Next, Inkling-2-Mini는 64K이고 다른 모델은 128K입니다.
+- `/v1/models`가 이 길이를 `context_length`와 `max_model_len`으로 알려 줍니다. 클라이언트가 이 값을 읽지 않으면 클라이언트 설정에도 같은 값을 넣으세요. 그러지 않으면 너무 일찍 압축할 수 있습니다.
 
 ## 현재 한계
 

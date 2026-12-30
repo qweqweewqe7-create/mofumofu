@@ -567,7 +567,12 @@ private:
         for (auto& r : model_->ranks) {
             r->use_device();
             store_snapshot(*r);
-            if (r->partial) adapt(*r);
+            if (!r->partial) continue;
+            if (!r->absent) {
+                for (auto& k : r->kinds) offer(*r, k);
+            } else {
+                adapt(*r);
+            }
         }
     }
 
@@ -577,67 +582,82 @@ private:
         const int E = c_.E;
         auto *x = r.buffer<>(Work::X), *wide = r.buffer<>(Work::Wide), *y = r.buffer<>(Work::Out);
         auto* n = r.buffer<_Float16>(Work::Norm);
+        static const bool tiled = setting("MOFU_QWEN35_TILED", 1, 0, 1) != 0;
+        const bool mixer_norm_tiled = tiled && (model_->batch % gpu::kTileRows == 0) && (E % 32 == 0);
+        const bool ffn_norm_tiled = !c_.moe && mixer_norm_tiled;
         const float* before = nullptr;
         for (auto& stored : r.layers) {
             const Layer l = stored.host ? staged(r, stored) : stored;
-            launch_add_norm(s, x, before, l.mixer_norm, n, nullptr, rows, E, c_.eps);
+            launch_add_norm(s, x, before, l.mixer_norm, n, nullptr, rows, E, c_.eps, mixer_norm_tiled);
             r.profile.mark(s, "norm");
             for (int m = 0; m < rows; m += model_->batch) {
                 const int M = std::min(model_->batch, rows - m);
                 const auto at = std::size_t(m) * std::size_t(E);
-                if (l.recurrent) mix_linear(r, l, n + at, y, M, position + m);
-                else mix_full(r, l, n + at, y, M, position + m);
-                launch_add_norm(s, x + at, y, l.ffn_norm, n + at, c_.moe ? wide + at : nullptr, M, E, c_.eps);
+                if (l.recurrent) mix_linear(r, l, n + at, y, M, position + m, mixer_norm_tiled, tiled);
+                else mix_full(r, l, n + at, y, M, position + m, mixer_norm_tiled, tiled);
+                launch_add_norm(s, x + at, y, l.ffn_norm, n + at, c_.moe ? wide + at : nullptr, M, E, c_.eps, ffn_norm_tiled);
                 r.profile.mark(s, "norm");
             }
             if (c_.moe) run_experts(r, l, int(&stored - r.layers.data()), rows);
             else {
                 auto* hidden = r.buffer<_Float16>(Work::Hidden);
-                launch_swiglu_batch(s, l.ffn_gate, l.ffn_up, n, hidden, r.buffer<>(Work::Both), rows, E);
+                const bool h_tiled = tiled && (l.ffn_gate.type == l.ffn_up.type) && (c_.ff % 32 == 0);
+                launch_swiglu_batch(s, l.ffn_gate, l.ffn_up, n, hidden, r.buffer<>(Work::Both), rows, E,
+                                    ffn_norm_tiled, h_tiled, tiled, fp8(r));
                 r.profile.mark(s, "ffn up");
                 const GemmPart down{l.ffn_down, wide};
-                launch_gemm(s, &down, 1, hidden, rows, c_.ff, 1 / kHiddenScale);
+                launch_gemm(s, &down, 1, hidden, rows, c_.ff, 1 / kHiddenScale, h_tiled, tiled, fp8(r));
                 r.profile.mark(s, "ffn down");
             }
             before = wide;
             r.done.submit(s);
         }
         if (add) launch_add_norm(s, x, before, nullptr, nullptr, nullptr, rows, E, c_.eps);
+        if (r.partial && !r.absent && chunk_promoted_) {
+            upload_table(r);
+            chunk_promoted_ = false;
+        }
     }
+    // Room for the FP8 inputs of the products, if any.
+    static gpu::Fp8Room fp8(Rank& r) { return {r.buffer<std::uint8_t>(Work::Fp8), std::size_t(r.layout.size[Work::Fp8])}; }
     Layer staged(Rank& r, const Layer& l) {
         auto* to = r.buffer<std::uint8_t>(Work::Stage);
         check(hipMemcpyAsync(to, l.base, l.bytes, hipMemcpyHostToDevice, r.stream), "copy a layer");
         r.profile.mark(r.stream, "copy");
         return l.moved(to);
     }
-    void mix_linear(Rank& r, const Layer& l, const _Float16* n, float* y, int M, int position) {
+    void mix_linear(Rank& r, const Layer& l, const _Float16* n, float* y, int M, int position, bool n_tiled, bool tiled) {
         const auto s = r.stream;
         const int width = c_.channels() + c_.inner, gates = 2 * c_.value_heads;
         auto *qkvz = r.buffer<>(Work::In), *ab = r.buffer<>(Work::Gates);
         auto* mixed = r.buffer<_Float16>(Work::Mixed);
         const GemmPart parts[] = {{l.qkv, qkvz, width}, {l.gate, qkvz + c_.channels(), width}, {l.beta, ab, gates}, {l.alpha, ab + c_.value_heads, gates}};
-        launch_gemm(s, parts, 4, n, M, c_.E);
+        // The decays and learning rates stay in FP16: their errors would add up in the state over all tokens.
+        launch_gemm(s, parts, 2, n, M, c_.E, 1.f, n_tiled, tiled, fp8(r));
+        launch_gemm(s, parts + 2, 2, n, M, c_.E, 1.f, n_tiled, tiled);
         r.profile.mark(s, "gdn projections");
-        launch_delta_batch(s, delta(l), qkvz, ab, r.buffer<>(Work::Update), mixed, M, position);
+        const bool m_tiled = tiled && (c_.inner % 32 == 0);
+        launch_delta_batch(s, delta(l), qkvz, ab, r.buffer<>(Work::Update), mixed, M, position, m_tiled);
         r.profile.mark(s, "gdn state");
         const GemmPart o{l.out, y};
-        launch_gemm(s, &o, 1, mixed, M, c_.inner);
+        launch_gemm(s, &o, 1, mixed, M, c_.inner, 1.f, m_tiled, tiled, fp8(r));
         r.profile.mark(s, "mixer output");
     }
-    void mix_full(Rank& r, const Layer& l, const _Float16* n, float* y, int M, int position) {
+    void mix_full(Rank& r, const Layer& l, const _Float16* n, float* y, int M, int position, bool n_tiled, bool tiled) {
         const auto s = r.stream;
         const int width = 2 * c_.heads * kHeadDim, kv = c_.kv_heads * kHeadDim;
         auto* qg = r.buffer<>(Work::In);
         auto *k = qg + std::size_t(M) * std::size_t(width), *v = k + std::size_t(M) * std::size_t(kv);
         auto *q = r.buffer<_Float16>(Work::Update), *mixed = r.buffer<_Float16>(Work::Mixed);
         const GemmPart parts[] = {{l.q, qg}, {l.k, k}, {l.v, v}};
-        launch_gemm(s, parts, 3, n, M, c_.E);
+        launch_gemm(s, parts, 3, n, M, c_.E, 1.f, n_tiled, tiled, fp8(r));
         r.profile.mark(s, "attn projections");
         launch_store(s, {l.cache, r.rope, l.q_norm, l.k_norm, qg, k, v, q, c_.heads, position, c_.eps}, M);
-        launch_attention_batch(s, {l.cache, q, qg, c_.heads, position}, mixed, M);
+        const bool m_tiled = tiled && ((c_.heads * kHeadDim) % 32 == 0);
+        launch_attention_batch(s, {l.cache, q, qg, c_.heads, position}, mixed, M, m_tiled);
         r.profile.mark(s, "attention");
         const GemmPart o{l.out, y};
-        launch_gemm(s, &o, 1, mixed, M, c_.heads * kHeadDim);
+        launch_gemm(s, &o, 1, mixed, M, c_.heads * kHeadDim, 1.f, m_tiled, tiled, fp8(r));
         r.profile.mark(s, "mixer output");
     }
 
@@ -667,9 +687,11 @@ private:
             r.profile.mark(s, "experts down");
         };
         launch();
-        launch_swiglu_batch(s, l.ffn_gate, l.ffn_up, n, shared_hidden, r.buffer<>(Work::Both), rows, E);
+        static const bool tiled = setting("MOFU_QWEN35_TILED", 1, 0, 1) != 0;
+        const bool sh_tiled = tiled && (l.ffn_gate.type == l.ffn_up.type) && (c_.shared_ff % 32 == 0);
+        launch_swiglu_batch(s, l.ffn_gate, l.ffn_up, n, shared_hidden, r.buffer<>(Work::Both), rows, E, false, sh_tiled, tiled, fp8(r));
         const GemmPart down{l.ffn_down, shared, 0, true};
-        launch_gemm(s, &down, 1, shared_hidden, rows, c_.shared_ff, 1 / kHiddenScale);
+        launch_gemm(s, &down, 1, shared_hidden, rows, c_.shared_ff, 1 / kHiddenScale, sh_tiled, tiled, fp8(r));
         r.profile.mark(s, "shared expert");
         if (r.partial) {
             r.done.submit(s);
@@ -683,16 +705,52 @@ private:
     }
 
     // Copies the experts of this chunk that are not in VRAM into two buffers in turn and runs them from there.
+    // When all experts are backed in pinned RAM (!r.absent), hot missing experts are promoted directly into
+    // cold VRAM slots from visited layers (<= number), eliminating the post-prefill PCIe re-copy in adapt().
     template<class Launch> void stream_experts(Rank& r, const Layer& l, int number, int rows, ExpertBatch& b, const Launch& launch) {
         const float weight = 1 - std::pow(1 - kDecay, float(rows));
         const auto from = std::size_t(number) * std::size_t(c_.experts);
-        const auto record = r.kinds[std::size_t(l.kind)].record;
+        auto& kind = r.kinds[std::size_t(l.kind)];
+        const auto record = kind.record;
         std::vector<int> missing;
         for (std::size_t e = 0; e < std::size_t(c_.experts); ++e) {
             const int n = r.counts[e];
             r.use[from + e] += weight * (float(n) / float(rows) - r.use[from + e]);
             if (n && r.where[from + e] & kOutside) missing.push_back(int(from + e));
         }
+
+        // Plan in-place promotions against slots whose current expert belongs to layer <= number.
+        // Layers < number have already completed (r.done.wait finished after this layer's router),
+        // and unused slots in this layer (counts == 0) are untouched by resident launch().
+        // Active slots in this layer (counts > 0) are promoted via VRAM D2D right after missing launch().
+        std::vector<int> promo_slot(missing.size(), -1);
+        std::vector<char> promo_d2d(missing.size(), 0);
+        if (!r.absent && most_moves_ > 0 && !missing.empty() && !kind.slots.empty()) {
+            std::vector<int> order(missing.size());
+            std::iota(order.begin(), order.end(), 0);
+            std::vector<int> victims;
+            victims.reserve(kind.slots.size());
+            for (int s = 0; s < int(kind.slots.size()); ++s) {
+                if (kind.slots[std::size_t(s)].index / c_.experts <= number) victims.push_back(s);
+            }
+            const auto cap = std::min(order.size(), victims.size());
+            if (cap > 0) {
+                std::ranges::partial_sort(order, order.begin() + std::ptrdiff_t(cap), std::greater{},
+                                          [&](int m) { return r.use[std::size_t(missing[std::size_t(m)])]; });
+                std::ranges::partial_sort(victims, victims.begin() + std::ptrdiff_t(cap), std::less{},
+                                          [&](int s) { return r.use[std::size_t(kind.slots[std::size_t(s)].index)]; });
+                for (std::size_t p = 0; p < cap; ++p) {
+                    const int m = order[p], s = victims[p];
+                    const int new_idx = missing[std::size_t(m)];
+                    const int old_idx = kind.slots[std::size_t(s)].index;
+                    if (!(r.use[std::size_t(new_idx)] > r.use[std::size_t(old_idx)] * 1.1f + .002f)) break;
+                    promo_slot[std::size_t(m)] = s;
+                    const bool active_same = (old_idx / c_.experts == number) && (r.counts[std::size_t(old_idx - int(from))] > 0);
+                    promo_d2d[std::size_t(m)] = active_same ? 1 : 0;
+                }
+            }
+        }
+
         const auto each = std::size_t(kExpertStage / 2 / record);
         for (std::size_t i = 0; i < missing.size(); i += each) {
             const auto n = std::min(each, missing.size() - i);
@@ -702,18 +760,43 @@ private:
             r.table_used[t].wait();
             auto* table = r.stage_tables.get() + std::size_t(t) * kMaxExperts;
             std::fill_n(table, kMaxExperts, kOutside);
-            for (std::size_t k = 0; k < n; ++k) table[std::size_t(now[k]) - from] = reinterpret_cast<std::uint64_t>(stage + k * record);
+            std::vector<std::uint8_t*> dests(n);
+            std::vector<std::pair<std::uint8_t*, std::uint8_t*>> d2ds;
+            std::size_t stage_pos = 0;
+            for (std::size_t k = 0; k < n; ++k) {
+                const int s = promo_slot[i + k];
+                if (s >= 0 && !promo_d2d[i + k]) {
+                    dests[k] = kind.slots[std::size_t(s)].data;
+                } else {
+                    dests[k] = stage + (stage_pos++) * record;
+                    if (s >= 0) d2ds.emplace_back(kind.slots[std::size_t(s)].data, dests[k]);
+                }
+                table[std::size_t(now[k]) - from] = reinterpret_cast<std::uint64_t>(dests[k]);
+            }
             _mm_sfence();
             r.stage_used[side].block(r.copies);
-            copy_over(r, now, record, side, [&](std::size_t k) { return stage + k * record; });
+            copy_over(r, now, record, side, [&](std::size_t k) { return dests[k]; });
             copied_.record(r.copies);
             copied_.block(r.stream);
             b.table = r.stage_tables.device() + std::size_t(t) * kMaxExperts;
             launch();
+            for (const auto& [dst, src] : d2ds) {
+                check(hipMemcpyAsync(dst, src, record, hipMemcpyDeviceToDevice, r.stream), "promote expert d2d");
+            }
             r.stage_used[side].record(r.stream);
             r.table_used[t].record(r.stream);
             (void)hipStreamQuery(r.stream);
             streamed_ += n;
+            for (std::size_t k = 0; k < n; ++k) {
+                const int s = promo_slot[i + k];
+                if (s < 0) continue;
+                auto& slot = kind.slots[std::size_t(s)];
+                r.where[std::size_t(slot.index)] = r.home(slot.index);
+                slot.index = now[k];
+                r.where[std::size_t(slot.index)] = reinterpret_cast<std::uint64_t>(slot.data);
+                ++moved_;
+                chunk_promoted_ = true;
+            }
         }
     }
     // Copies experts into VRAM on the second stream. At most kStaging of them at once if some are only in the file.
@@ -888,7 +971,7 @@ private:
     std::vector<LogitCandidate> found_;
     Event sent_[2], received_[2], embedded_[2], copied_;
 
-    bool stats_ = false, routed_ = false;
+    bool stats_ = false, routed_ = false, chunk_promoted_ = false;
     std::size_t most_moves_ = 0;
     std::size_t prefilled_ = 0, decoded_ = 0, cold_ = 0, routes_ = 0, moved_ = 0, streamed_ = 0, from_file_ = 0;
     double prefill_ms_ = 0, decode_ms_ = 0;

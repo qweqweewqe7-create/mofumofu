@@ -87,6 +87,7 @@ struct Work {
         In, Gates, Mixed, Update, Out,              // [batch]: the mixers. Update holds what lies between In and Mixed.
         Hidden, Both,                               // [chunk]: SwiGLU blocks. Both only if gate and up differ in format.
         BatchLogits, Ids, BatchWeights, Perm, Tiles, TileCount, Rows, SharedHidden, Shared, // [chunk]: the experts.
+        Fp8,                                        // [chunk]: the input of a product in FP8, unless MOFU_QWEN35_FP8=0.
         Stage, Count
     };
     std::array<Bytes, Count> at{}, size{};
@@ -96,6 +97,13 @@ inline constexpr int kAttentionParts = 128;       // Of the attention of one tok
 inline constexpr Bytes kExpertStage = 128u << 20; // Experts on their way through VRAM, in two halves.
 // Mixers take fewer tokens at once than experts, which gain from large groups.
 constexpr int mixer_batch(bool moe, int chunk) { return moe && chunk > 512 ? 512 : chunk; }
+// FP8 E4M3 inputs of the prefill products: 128 rows x 256 columns of codes, then 128 FP32 scales.
+inline constexpr Bytes kFp8TileBytes = 4 * 128 * 64 + 128 * 4;
+constexpr Bytes fp8_bytes(int M, int cols) {
+    if (M <= 0 || cols <= 0) return 0;
+    return ((Bytes(M) + 127u) / 128u) * Bytes(cols / 256) * kFp8TileBytes;
+}
+bool fp8_prefill(); // MOFU_QWEN35_FP8, on by default.
 Work lay_out_work(const Manifest&, int chunk, Bytes stage);
 // The same, with the tables and the padding of the other allocations.
 Bytes scratch_bytes(const Manifest&, int chunk, Bytes stage);

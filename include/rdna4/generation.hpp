@@ -60,7 +60,7 @@ using TokenCallback = std::function<void(std::string_view utf8)>;
 // GenerationRequest::reply_header (at least 1, or 0: unknown) of a prompt made with format_chat(tokenizer, messages).
 std::size_t reply_header_tokens(const Tokenizer&, std::span<const ChatMessage> messages, std::string_view text,
                                 std::span<const std::int32_t> prompt, std::span<const json::Value> tools = {},
-                                std::optional<double> effort = {});
+                                std::optional<double> effort = {}, std::string_view level = {});
 GenerationResult generate(Session&, const Tokenizer&, const GenerationRequest&,
                           TokenCallback callback = {}, const std::atomic<bool>* cancel = nullptr,
                           SpeculativeSession* spec = nullptr, VisionEncoder* vision = nullptr,

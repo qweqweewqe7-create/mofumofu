@@ -127,7 +127,8 @@ bool has(const Value& object, const char* name) {
 void check_status_shape(const Value& status) {
     for (const auto* key : {"version", "model", "hardware", "metrics", "history"}) REQUIRE(has(status, key));
     for (const auto* key : {"name", "file", "family", "context", "max_batch", "vocab_size", "draft_model",
-             "vision_model", "speculative_active", "mode", "threads", "cpu_isa", "gpu_ids", "rationale"})
+             "vision_model", "speculative_active", "mode", "threads", "cpu_isa", "gpu_ids", "rationale",
+              "thinking", "thinking_default", "contexts"})
         REQUIRE(has(member(status, "model"), key));
     for (const auto* key : {"busy", "pending_requests", "total_requests", "total_prompt_tokens",
              "total_generated_tokens", "uptime_seconds", "last_pp_tok_s", "last_tg_tok_s", "last_ttft_ms",
@@ -1093,6 +1094,7 @@ void loopback_tests(const Tokenizer& tokenizer) {
     REQUIRE(str(member(body, "object")) == "list");
     REQUIRE(str(member(first(member(body, "data")), "owned_by")) == "mofu");
     REQUIRE(str(member(first(member(body, "data")), "id")) == "fixture");
+    for (const auto* key : {"context_length", "max_model_len"}) REQUIRE(num(member(first(member(body, "data")), key)) == 64);
 
     response = http("OPTIONS", "/v1/chat/completions", {}, "wrong");
     REQUIRE(http_body(response, 204).empty());
@@ -1240,6 +1242,192 @@ void status_server_tests(const Tokenizer& tokenizer) {
     REQUIRE(queries == 1);
 }
 
+void keep_alive_tests(const Tokenizer& tokenizer) {
+    REQUIRE(parse_keep_alive("5m") == 300s && parse_keep_alive("1h30m") == 5400s && parse_keep_alive("90") == 90s);
+    REQUIRE(parse_keep_alive("0") == 0s && parse_keep_alive("1.5s") == 1500ms && parse_keep_alive("250ms") == 250ms);
+    REQUIRE(!parse_keep_alive("-1") && !parse_keep_alive("-5m") && !parse_keep_alive("99999999h"));
+    for (const auto* bad : {"", "-", "m", "5x", "5m30", "5 m", "1e3", "never", "nan", "inf"}) {
+        bool threw = false;
+        try { (void)parse_keep_alive(bad); } catch (const std::invalid_argument&) { threw = true; }
+        REQUIRE(threw);
+    }
+
+    // Stands in for the other process: a server of its own on this machine.
+    struct Fake final : ModelProcess {
+        MockSession session{Ids{a, eog}};
+        Server server;
+        std::atomic<bool>& crashed;
+        Fake(const Tokenizer& tokenizer, unsigned number, std::atomic<bool>& crashed)
+            : server({.port = 0, .api_key = "key", .info = info(number), .thinking = {}}, session, tokenizer, "fixture", 64), crashed(crashed) {
+            server.start();
+            port_ = server.port();
+        }
+        static ServerModelInfo info(unsigned number) {
+            ServerModelInfo out;
+            out.mode = "load " + std::to_string(number);
+            return out;
+        }
+        std::uint16_t port() const override { return port_; }
+        std::uint16_t port_ = 0;
+        bool alive() const override { return !crashed; }
+    };
+    std::atomic<unsigned> loads{0};
+    std::atomic<bool> fail{false}, crashed{false}, stop{false};
+    std::promise<void> release;
+    std::atomic<bool> hold{false};
+    Fake* latest = nullptr;
+    ModelKeeper keeper([&](const std::atomic<bool>&, std::size_t) -> std::unique_ptr<ModelProcess> {
+        if (hold) release.get_future().wait();
+        if (fail) throw std::runtime_error("no room");
+        crashed = false;
+        auto made = std::make_unique<Fake>(tokenizer, ++loads, crashed);
+        latest = made.get();
+        return made;
+    }, 20ms, "key");
+    keeper.load(stop);
+    REQUIRE(loads == 1 && keeper.model_name() == "fixture" && keeper.context() == 64);
+    Server server({.port = 0, .api_key = "key"}, keeper);
+    server.start();
+    const auto send = [&](std::string_view request) {
+        Client client(server.port());
+        client.write(request);
+        return client.read();
+    };
+    const auto status = [&] { return json::parse(http_body(send(http_request("GET", "/api/status")), 200)); };
+    const auto model = [&](const char* key) { return str(member(member(status(), "model"), key)); };
+    const auto complete = [&](std::string_view more) {
+        return send(http_request("POST", "/v1/completions", R"({"prompt":"A")" + std::string(more) + "}"));
+    };
+    const auto until = [&](std::string_view state) {
+        const auto end = std::chrono::steady_clock::now() + 5s;
+        while (model("state") != state) {
+            REQUIRE(std::chrono::steady_clock::now() < end);
+            std::this_thread::sleep_for(2ms);
+        }
+    };
+    until("unloaded");
+    // No model is needed to answer these, nor to refuse the others.
+    REQUIRE(num(member(member(status(), "model"), "keep_alive")) == 0.02 && model("mode") == "load 1");
+    REQUIRE(!http_body(send(http_request("GET", "/health")), 200).empty());
+    const auto models = json::parse(http_body(send(http_request("GET", "/v1/models")), 200));
+    REQUIRE(str(member(first(member(models, "data")), "id")) == "fixture" && num(member(first(member(models, "data")), "context_length")) == 64);
+    REQUIRE(!http_body(send(http_request("POST", "/v1/completions", "{}", "wrong")), 401).empty());
+    REQUIRE(!http_body(send(http_request("POST", "/v1/nothing", "{}")), 404).empty());
+    REQUIRE(!http_body(complete(R"(,"keep_alive":"soon")"), 400).empty() && !http_body(complete(R"(,"keep_alive":[])"), 400).empty());
+    REQUIRE(loads == 1);
+
+    // The answer comes from the model's process as it is.
+    const auto first_answer = complete(R"(,"keep_alive":-1)");
+    REQUIRE(str(member(first(member(json::parse(http_body(first_answer, 200)), "choices")), "text")) == "A" && loads == 2);
+    REQUIRE(first_answer.find("Access-Control-Allow-Origin: *\r\n") == first_answer.rfind("Access-Control-Allow-Origin"));
+    std::this_thread::sleep_for(80ms); // Four times the server's time.
+    REQUIRE(model("state") == "ready" && model("mode") == "load 2");
+    REQUIRE(!http_body(send(http_request("POST", "/v1/chat/tokenize", R"({"messages":[{"role":"user","content":"A"}]})")), 200).empty());
+    REQUIRE(!http_body(complete(R"(,"n":2,"keep_alive":-1)"), 400).empty()); // Refused over there.
+    REQUIRE(!http_body(complete(R"(,"keep_alive":0)"), 200).empty() && loads == 2);
+    until("unloaded");
+
+    // A load that fails leaves the server running.
+    fail = true;
+    REQUIRE(http_body(complete(""), 503).find("no room") != std::string_view::npos);
+    REQUIRE(http_body(complete(R"(,"stream":true)"), 503).find("no room") != std::string_view::npos);
+    REQUIRE(model("state") == "unloaded");
+    fail = false;
+    // Others can see that the model is being loaded.
+    hold = true;
+    std::string streamed;
+    std::thread waiting([&] { streamed = complete(R"(,"stream":true,"keep_alive":"1h")"); });
+    until("loading");
+    REQUIRE(std::get<bool>(member(member(status(), "metrics"), "busy").data));
+    release.set_value();
+    waiting.join();
+    hold = false;
+    REQUIRE(streamed.ends_with("data: [DONE]\n\n") && loads == 3);
+    // A process that has ended by itself is replaced. The counts add up, as far as they were seen.
+    until("ready");
+    crashed = true;
+    REQUIRE(!http_body(complete(R"(,"keep_alive":"1h")"), 200).empty() && loads == 4);
+    const auto now = status();
+    REQUIRE(num(member(member(now, "metrics"), "total_requests")) == 4 && num(member(member(now, "metrics"), "total_generated_tokens")) == 4);
+    REQUIRE(member(now, "history").get_if<Value::Array>()->size() == 4 && !std::get<bool>(member(member(now, "metrics"), "busy").data));
+    // One whose server has gone while it still counts as alive has not seen the request.
+    latest->server.stop();
+    REQUIRE(!http_body(complete(R"(,"keep_alive":"1h")"), 200).empty() && loads == 5);
+    server.stop();
+}
+
+void context_change_tests(const Tokenizer& tokenizer) {
+    struct Fake final : ModelProcess {
+        MockSession session{Ids{a, eog}};
+        Server server;
+        Fake(const Tokenizer& tokenizer, std::size_t context)
+            : server({.port = 0, .info = info(), .thinking = {}}, session, tokenizer, "fixture", context) { server.start(); }
+        static ServerModelInfo info() {
+            ServerModelInfo out;
+            out.contexts = {{1024, 10, 0, false}, {2048, 20, 0.05, true}, {4096, 40, 0.25, false}};
+            return out;
+        }
+        std::uint16_t port() const override { return server.port(); }
+        bool alive() const override { return true; }
+    };
+    std::vector<std::size_t> loads;
+    std::size_t room = 4096;
+    std::atomic<bool> stop{false};
+    ModelKeeper keeper([&](const std::atomic<bool>&, std::size_t context) -> std::unique_ptr<ModelProcess> {
+        loads.push_back(context);
+        if (context > room) throw std::runtime_error("no room");
+        return std::make_unique<Fake>(tokenizer, context ? context : 2048);
+    }, {}, {}, false);
+    keeper.load(stop);
+    Server server({.port = 0}, keeper);
+    server.start();
+    const auto send = [&](std::string_view request) {
+        Client client(server.port());
+        client.write(request);
+        return client.read();
+    };
+    const auto change = [&](const char* body) { return send(http_request("POST", "/api/context", body)); };
+    const auto listed = [&] {
+        const auto models = json::parse(http_body(send(http_request("GET", "/v1/models")), 200));
+        return num(member(first(member(models, "data")), "context_length"));
+    };
+    const auto model = [&] { return member(json::parse(http_body(send(http_request("GET", "/api/status")), 200)), "model"); };
+    REQUIRE(listed() == 2048 && loads == std::vector<std::size_t>{0});
+    const auto offered = member(model(), "contexts");
+    REQUIRE(offered.get_if<Value::Array>()->size() == 3 && num(member(first(offered), "context")) == 1024);
+    // Without --keep-alive there is no such thing, whatever a client sends.
+    REQUIRE(!has(model(), "keep_alive"));
+    REQUIRE(!http_body(send(http_request("POST", "/v1/completions", R"({"prompt":"A","keep_alive":0})")), 200).empty());
+    REQUIRE(str(member(model(), "state")) == "ready");
+
+    REQUIRE(num(member(json::parse(http_body(change(R"({"context":4096})"), 200)), "context")) == 4096);
+    REQUIRE(listed() == 4096 && num(member(model(), "context")) == 4096 && loads.size() == 2 && loads.back() == 4096);
+    REQUIRE(!http_body(change(R"({"context":4096})"), 200).empty() && loads.size() == 2); // It has that already.
+    REQUIRE(num(member(member(json::parse(http_body(send(http_request("GET", "/api/status")), 200)), "metrics"), "total_requests")) == 1);
+    for (const auto* bad : {"", "[]", "{}", R"({"context":"4096"})", R"({"context":100})", R"({"context":2048.5})", R"({"context":-1})",
+                            R"({"context":8192})", R"({"context":1e99})"})
+        REQUIRE(!http_body(change(bad), 400).empty());
+    REQUIRE(loads.size() == 2);
+    // What does not load after all leaves the model as it was.
+    room = 1500;
+    REQUIRE(http_body(change(R"({"context":2048})"), 503).find("no room") != std::string_view::npos); // Nor does the old one now.
+    room = 1024;
+    REQUIRE(!http_body(change(R"({"context":1024})"), 200).empty() && listed() == 1024);
+    REQUIRE(http_body(change(R"({"context":2048})"), 400).find("no room") != std::string_view::npos);
+    REQUIRE(listed() == 1024 && loads.back() == 1024 && str(member(model(), "state")) == "ready");
+    REQUIRE(!http_body(send(http_request("POST", "/v1/completions", R"({"prompt":"A"})")), 200).empty());
+    server.stop();
+
+    // A server that cannot do it says so.
+    MockSession session(Ids{a, eog});
+    Server plain({.port = 0}, session, tokenizer, "fixture", 64);
+    plain.start();
+    Client client(plain.port());
+    client.write(http_request("POST", "/api/context", R"({"context":2048})"));
+    REQUIRE(!http_body(client.read(), 404).empty());
+    plain.stop();
+}
+
 void queue_tests(const Tokenizer& tokenizer) {
     MockSession session({a, eog});
     std::promise<void> entered, release;
@@ -1322,6 +1510,8 @@ int main() try {
     loopback_tests(tokenizer);
     structured_loopback_tests(tokenizer);
     status_server_tests(tokenizer);
+    keep_alive_tests(tokenizer);
+    context_change_tests(tokenizer);
     queue_tests(tokenizer);
     disconnect_tests(tokenizer);
     return 0;

@@ -311,6 +311,16 @@ void fitq_check_pair(const File& target, const File& drafter) {
     }
 }
 
+std::string fitq_unreadable(const File& f) {
+    for (const auto& t : f.tensors()) {
+        if (!t.code) continue;
+        const auto code = t.code->name;
+        if (code != "t2" && code != "t4" && code != "t5" && code != "t6")
+            return "The engine cannot read the FITQ code " + std::string(code) + " of " + t.name + ". It reads t2, t4, t5 and t6.";
+    }
+    return {};
+}
+
 rdna4::WeightIndex fitq_index(const std::filesystem::path& requested) {
     auto file = std::make_shared<const File>(File::open(requested));
     rdna4::WeightIndex w;
@@ -355,6 +365,7 @@ MuseDrafterCost muse_drafter_cost(const std::filesystem::path& path, const Weigh
     cost.layers = w.model.layers;
     if (w.fitq) {
         if (target.fitq) mg::fitq_check_pair(*target.fitq, *w.fitq);
+        if (auto why = mg::fitq_unreadable(*w.fitq); !why.empty()) throw std::invalid_argument("drafter: " + why);
         const auto bytes = mg::fitq_drafter_bytes(*w.fitq, mg::fitq_drafter_config(*w.fitq));
         cost.fitq = true;
         cost.gpu = bytes.gpu();

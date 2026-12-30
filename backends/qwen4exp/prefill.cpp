@@ -3,11 +3,26 @@
 #include "impl.hpp"
 
 #include <rdna4/runtime/image_batch.hpp>
+#include <cstdlib>
 #include <cstring>
+#include <string_view>
 
 namespace qx {
+PrefillMode prefill_mode_from_env() {
+    PrefillMode m;
+    const auto off = [](const char* name) {
+        const char* v = std::getenv(name);
+        return v && std::string_view(v) == "0";
+    };
+    m.fast = !off("MOFU_QWEN4_FAST_PREFILL");
+    m.fp8 = !off("MOFU_QWEN4_FP8");
+    m.int8 = m.fp8 && !off("MOFU_QWEN4_INT8");
+    m.fp8_experts = m.fp8 && !off("MOFU_QWEN4_FP8_EXPERTS");
+    return m;
+}
+
 // Places the buffers for `rows` tokens. Without a base it only counts the bytes.
-Bytes EngineImpl::Batch::place(const Config& c, int count, int tap_width, std::uint8_t* base) {
+Bytes EngineImpl::Batch::place(const Config& c, int count, int tap_width, const PrefillMode& mode, std::uint8_t* base) {
     rows = count;
     Bytes at = 0;
     const auto take = [&](auto*& p, std::size_t values) {
@@ -15,7 +30,7 @@ Bytes EngineImpl::Batch::place(const Config& c, int count, int tap_width, std::u
         p = base ? reinterpret_cast<T*>(base + at) : nullptr;
         at += align_up(values * sizeof(T), 256);
     };
-    const auto M = std::size_t(count), E = std::size_t(c.E), routes = std::size_t(c.top + 1);
+    const auto M = std::size_t(count), M_pad = align_up(M, std::size_t(16)), E = std::size_t(c.E), routes = std::size_t(c.top + 1);
     take(tokens, M);
     take(rope, M + 4);
     take(steps, M / kAttend + 1);
@@ -42,7 +57,7 @@ Bytes EngineImpl::Batch::place(const Config& c, int count, int tap_width, std::u
     };
     part([&] { take(up, M * kStreams * E); });
     part([&] { take(wide, M * std::size_t(c.channels() + c.inner)); }, [&] { take(gates, M * std::size_t(2 * c.linear_heads)); },
-         [&] { take(convolved, M * std::size_t(c.channels() + c.inner)); });
+         [&] { take(convolved, M_pad * std::size_t(c.channels() + c.inner)); });
     part([&] { take(queries, M * std::size_t(2 * c.heads * kHeadDim)); }, [&] { take(q, M * std::size_t(c.heads * kHeadDim)); },
          [&] { take(k, M * kKvHeads * kHeadDim); }, [&] { take(v, M * kKvHeads * kHeadDim); }, [&] { take(index_k, M * kIndexDim); },
          [&] { take(index_q, M * kIndexHeads * kIndexDim); },
@@ -50,14 +65,48 @@ Bytes EngineImpl::Batch::place(const Config& c, int count, int tap_width, std::u
     part([&] { take(logits, M * std::size_t(c.experts + 1)); });
     part([&] { take(act, M * routes * std::size_t(c.ff)); }, [&] { take(expert_rows, M * routes * E); });
     part([&] { take(key, M * kStreams * E); }, [&] { take(value, M * E); }, [&] { take(rows16, M * E); }, [&] { take(ngram, M * kStreams * (E + 1)); });
+    at = end;
+    eight = low8 = nullptr;
+    if (mode.eight()) {
+        const Bytes room = eight_rows(c, count, mode, nullptr, nullptr, nullptr), low_room = align_up(M * 320, 256) + align_up(M * 4, 256);
+        eight = base ? base + at : nullptr;
+        at += room;
+        low8 = base ? base + at : nullptr;
+        at += low_room;
+        end = at;
+    }
     return end;
+}
+Bytes EngineImpl::eight_rows(const Config& c, int rows, const PrefillMode& mode, std::uint8_t* base, std::uint8_t* low, EightRows* out) {
+    const bool int8 = mode.int8;
+    const auto R = std::size_t(rows), routes = R * std::size_t(c.top + 1);
+    // Codes [rows][k + 64] (the stride keeps rows off the same cache sets), then the scales.
+    const auto bytes = [](std::size_t n, int k, int block) { return align_up(n * std::size_t(k + 64), 256) + align_up(n * std::size_t(k / block) * 4, 256); };
+    const auto view = [](std::uint8_t* at, std::size_t n, int k) {
+        return Fp8Rows{at, at ? reinterpret_cast<float*>(at + align_up(n * std::size_t(k + 64), 256)) : nullptr, k + 64, k};
+    };
+    const int E = c.E, W = std::max(c.inner, c.heads * kHeadDim), block = int8 ? 32 : 256;
+    const Bytes n_bytes = bytes(R, kStreams * E, 256), h_bytes = bytes(R, E, block), rest = std::max(bytes(R, W, block), bytes(routes, c.ff, 256));
+    if (out && base) {
+        out->n = view(base, R, kStreams * E);
+        out->h = view(base, R, E);
+        out->mid = view(base + h_bytes, R, W);
+        out->act = view(base + h_bytes, routes, c.ff);
+        out->low = {low, low ? reinterpret_cast<float*>(low + align_up(R * 320, 256)) : nullptr, 320, 256};
+        const auto int8_view = [&](std::uint8_t* at, int k) { return Int8Rows8{reinterpret_cast<std::int8_t*>(at), reinterpret_cast<float*>(at + align_up(R * std::size_t(k + 64), 256)), k + 64, k}; };
+        out->h_int8 = int8_view(base, E);
+        out->mid_int8 = int8_view(base + h_bytes, W);
+    }
+    return std::max(n_bytes, h_bytes + rest);
 }
 
 // Takes slots of the expert cache for a batch. The GPU is idle.
 void EngineImpl::borrow(int rows) {
     place_experts(true);
     const auto record = layers_[std::size_t(std::find_if(layers_.begin(), layers_.end(), [&](auto& y) { return y.kind == lend_class_; }) - layers_.begin())].record;
-    lent_ = int(std::min<Bytes>(Bytes(lend_slots_), (batch_bytes(rows) + record - 1) / record));
+    const Bytes need = batch_bytes(rows);
+    if (need > Bytes(lend_slots_) * record) throw std::runtime_error("batch exceeds reserved VRAM");
+    lent_ = int((need + record - 1) / record);
     std::vector<ExpertCache::Place> leaving;
     cache_->lend(lend_class_, lent_, [&](const ExpertCache::Place& p) {
         if (split_) leaving.push_back(p);
@@ -65,7 +114,9 @@ void EngineImpl::borrow(int rows) {
     });
     clear_lent(leaving);
     send_patches();
-    auto* at = lend_at_ + batch_.place(c_, rows, blocks() ? block_.width() : 0, lend_at_);
+    auto* at = lend_at_ + batch_.place(c_, rows, blocks() ? block_.width() : 0, prefill_mode_, lend_at_);
+    eight_ = {};
+    if (batch_.eight) eight_rows(c_, rows, prefill_mode_, batch_.eight, batch_.low8, &eight_);
     chunk_bytes_ = chunk_experts(rows) * largest_record_;
     for (auto& chunk : chunks_) {
         chunk.at = at;
@@ -126,18 +177,46 @@ void EngineImpl::fetch_ahead(int layer, int rows) {
 void EngineImpl::batch_mix(const Mixer& m, float* x, const float* b, int M) {
     const auto rank = std::size_t(c_.low_rank), width = std::size_t(kStreams) * c_.E;
     const Mat8 down{m.down.q, m.down.d, c_.low_rank}, inject{m.down.q + rank * width, m.down.d + rank * width / 32, kStreams};
-    launch_wide_mix_in(stream_, x, b, m.gamma, inject, batch_.spread[0], batch_.spread[1], batch_.n, M, c_.E, c_.eps);
+    const bool eight = prefill_mode_.fp8 && eight_.n.q && c_.low_rank == 256 && !m.up.columns && c_.E % 256 == 0 && c_.E <= 8192;
+    if (eight) launch_wide_mix_in8(stream_, x, b, m.gamma, inject, batch_.spread[0], batch_.spread[1], batch_.n, eight_.n, M, c_.E, c_.eps);
+    else launch_wide_mix_in(stream_, x, b, m.gamma, inject, batch_.spread[0], batch_.spread[1], batch_.n, M, c_.E, c_.eps);
     std::swap(batch_.spread[0], batch_.spread[1]);
     mark("batch mix in");
-    launch_wide_mix(stream_, down, m.up, batch_.n, batch_.low, batch_.low16, batch_.h, M, c_.E);
+    if (eight) launch_wide_mix8(stream_, down, m.up, eight_.n, batch_.low, eight_.low, batch_.n, batch_.h, M, c_.E);
+    else launch_wide_mix(stream_, down, m.up, batch_.n, batch_.low, batch_.low16, batch_.h, M, c_.E);
     mark("batch mix");
+}
+void EngineImpl::quantize_rows(const uint16_t* x, int M, int K, bool mid) {
+    if (prefill_mode_.int8) {
+        Int8Rows8 v = mid ? eight_.mid_int8 : eight_.h_int8;
+        v.k = K;
+        launch_i8_rows(stream_, x, K, v, M);
+    } else {
+        Fp8Rows v = mid ? eight_.mid : eight_.h;
+        v.k = K;
+        launch_fp8_rows(stream_, x, K, v, M);
+    }
+}
+void EngineImpl::batch_product(const Mat8& w, const uint16_t* x, float* y, int M, int K, bool eight) {
+    if (!eight || w.columns) return launch_gemm(stream_, w, x, y, M, K);
+    const bool mid = x == batch_.mid;
+    if (prefill_mode_.int8) {
+        Int8Rows8 v = mid ? eight_.mid_int8 : eight_.h_int8;
+        v.k = K;
+        launch_gemm_i8(stream_, w, v, y, w.rows, M, K);
+    } else {
+        Fp8Rows v = mid ? eight_.mid : eight_.h;
+        v.k = K;
+        launch_gemm8(stream_, w, v, y, w.rows, M, K);
+    }
 }
 // Attention of M rows. `steps` hold the position of every kAttend-th row.
 void EngineImpl::batch_attention(const Layer& y, int pos, int M) {
     auto& w = batch_;
     const auto s = stream_;
     const bool pick = pos + M > kPicked * kPool;
-    if (y.q_raw.empty()) launch_gemm(s, y.q, w.h, w.queries, M, c_.E);
+    const bool dense8 = prefill_mode_.fp8 && eight_.h.q && c_.E % 256 == 0;
+    if (y.q_raw.empty()) batch_product(y.q, w.h, w.queries, M, c_.E, dense8);
     else raw_product(y.q_raw, w.h, w.queries, M, c_.E);
     launch_gemm(s, y.k, w.h, w.k, M, c_.E);
     launch_gemm(s, y.v, w.h, w.v, M, c_.E);
@@ -170,6 +249,10 @@ void EngineImpl::batch_experts(int l, int M) {
     const int top = c_.top;
     launch_gemm16(s, y.router, c_.experts + 1, w.h, w.logits, M, c_.E);
     launch_wide_routes(s, w.logits, w.ids, w.weights, M, c_.experts, top);
+    // FP8 experts take tiles of 128 routes, so their weights are expanded half as often.
+    const bool eight = prefill_mode_.fp8_experts && eight_.h.q && fp8_experts(y.experts) && c_.E % 256 == 0;
+    const int tile_rows = eight ? 128 : kTileRows;
+    if (eight) launch_fp8_rows(s, w.h, c_.E, eight_.h, M);
     mark("batch router");
     auto& host = *batch_host_;
     rdna4::runtime::copy_pinned(host.ids.device<int>(), w.ids, align_up(std::size_t(M) * top * sizeof(int), 16), hipMemcpyDeviceToHost, s);
@@ -211,12 +294,12 @@ void EngineImpl::batch_experts(int l, int M) {
     };
     send();
 
-    // Routes sorted by expert, in tiles of kTileRows. First those that need no copy.
+    // Routes sorted by expert, in tiles of tile_rows. First those that need no copy.
     auto* order = host.order.host<int>();
     auto* tiles = host.tiles.host<Tile>();
     int count = 0;
     const auto tile = [&](std::uint64_t record, int first, int rows) {
-        for (int i = 0; i < rows; i += kTileRows) tiles[count++] = {record, first + i, std::min(kTileRows, rows - i)};
+        for (int i = 0; i < rows; i += tile_rows) tiles[count++] = {record, first + i, std::min(tile_rows, rows - i)};
     };
     for (int e = 0; e < c_.experts; ++e) at[std::size_t(e) + 1] += at[std::size_t(e)];
     const auto rows = [&](int e) { return at[std::size_t(e) + 1] - at[std::size_t(e)]; };
@@ -237,9 +320,13 @@ void EngineImpl::batch_experts(int l, int M) {
     mark("batch routes");
     const auto run = [&](int first, int n) {
         if (!n) return;
-        launch_wide_experts_up(s, y.experts, w.tiles + first, n, w.order, w.h, w.act, c_.E);
+        if (eight) launch_experts_up8(s, y.experts, w.tiles + first, n, tile_rows, w.order, eight_.h, w.act, c_.E);
+        else launch_wide_experts_up(s, y.experts, w.tiles + first, n, w.order, w.h, w.act, c_.E);
         mark("batch experts up");
-        launch_wide_experts_down(s, y.experts, w.tiles + first, n, w.order, w.act, w.expert_rows, c_.E);
+        if (eight) {
+            launch_fp8_routes(s, w.tiles + first, n, w.order, w.act, eight_.act);
+            launch_experts_down8(s, y.experts, w.tiles + first, n, tile_rows, w.order, eight_.act, w.expert_rows, c_.E);
+        } else launch_wide_experts_down(s, y.experts, w.tiles + first, n, w.order, w.act, w.expert_rows, c_.E);
         mark("batch experts down");
     };
     run(0, ends[0]);
@@ -252,7 +339,7 @@ void EngineImpl::batch_experts(int l, int M) {
         chunk.held = false;
         send();
     }
-    launch_wide_sum(s, w.expert_rows, w.weights, w.b, M, c_.E, top + 1);
+    launch_wide_sum(s, w.expert_rows, w.weights, w.b, M, c_.E, top + 1, prefill_mode_.fast);
     mark("batch experts sum");
     if (l + 1 < c_.layers) fetch_ahead(l + 1, M);
 }
@@ -305,6 +392,8 @@ void EngineImpl::batch(std::span<const std::int32_t> tokens, std::size_t behind)
     mark("batch embed");
     fetch_ahead(0, M);
     const float* b = nullptr;
+    // The products in eight bits take K in blocks of 256.
+    const bool dense8 = prefill_mode_.fp8 && eight_.h.q && E % 256 == 0;
     for (int l = 0; l < layers; ++l) {
         const auto& y = layers_[std::size_t(l)];
         if (l == c_.ngram_layer) {
@@ -321,15 +410,19 @@ void EngineImpl::batch(std::span<const std::int32_t> tokens, std::size_t behind)
         if (tap_count) tap_batch(l, tap_from, tap_count);
         tap("batch_res", l - 1, w.x, std::size_t(M) * kStreams * E);
         const bool linear = c_.linear[std::size_t(l)];
+        if (dense8 && (linear ? y.qkvz_raw.empty() : y.q_raw.empty())) quantize_rows(w.h, M, E, false);
         if (linear) {
-            if (y.qkvz_raw.empty()) launch_gemm(s, y.qkvz, w.h, w.wide, M, E);
+            if (y.qkvz_raw.empty()) batch_product(y.qkvz, w.h, w.wide, M, E, dense8);
             else raw_product(y.qkvz_raw, w.h, w.wide, M, E);
             launch_gemm(s, y.gates, w.h, w.gates, M, E);
             mark("batch linear qkvz");
-            launch_wide_linear(s, y.linear, w.steps, w.wide, w.gates, w.convolved, w.mid, M, c_.linear_heads, c_.linear_keys, c_.eps);
+            launch_wide_linear(s, y.linear, w.steps, w.wide, w.gates, w.convolved, w.mid, M, c_.linear_heads, c_.linear_keys, c_.eps, prefill_mode_.fast);
             mark("batch linear state");
         } else batch_attention(y, pos_, M);
-        launch_gemm(s, y.out, w.mid, w.b, M, linear ? c_.inner : c_.heads * kHeadDim);
+        const int inner = linear ? c_.inner : c_.heads * kHeadDim;
+        const bool out8 = dense8 && inner % 256 == 0;
+        if (out8) quantize_rows(w.mid, M, inner, true);
+        batch_product(y.out, w.mid, w.b, M, inner, out8);
         mark("batch block out");
         batch_mix(y.moe, w.x, w.b, M);
         batch_experts(l, M);

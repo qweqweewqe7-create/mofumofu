@@ -50,11 +50,24 @@
       </div></div>
     </div>
     <aside class="side" id="side">
+      <div class="ctx" id="ctxRow" hidden>
+        <h3><label for="context">Context length</label></h3>
+        <select id="context" aria-describedby="ctxNote"></select>
+        <p class="note" id="ctxNote" role="status"></p>
+        <div class="row" id="ctxAsk" hidden><button class="btn sm primary" id="ctxApply">Reload the model</button><button class="btn sm ghost" id="ctxCancel">Cancel</button></div>
+      </div>
       <h3>System prompt</h3>
       <textarea id="sys" placeholder="Optional instructions for the assistant"></textarea>
       <div class="response-format"><label for="responseFormat">Response format</label>
         <select id="responseFormat"><option value="text">Text</option><option value="json_object">JSON object</option></select>
       </div>
+      <div class="response-format" id="thinkRow" hidden><label for="thinking">Thinking</label>
+        <select id="thinking"></select>
+      </div>
+      <div class="response-format" id="keepRow" hidden><label for="keepAlive">Unload when idle</label>
+        <select id="keepAlive"></select>
+      </div>
+      <p class="note" id="keepNote" hidden>Counts from the end of your next reply. After that the first message waits until the model is loaded again.</p>
       <h3>Sampling</h3>
       <div class="presets"><button class="btn sm" data-preset="greedy">Greedy</button><button class="btn sm" data-preset="balanced">Balanced</button><button class="btn sm" data-preset="creative">Creative</button></div>
       <div id="fields"></div>

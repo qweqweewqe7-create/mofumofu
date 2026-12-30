@@ -5,6 +5,8 @@
 #include "../backends/inkling2/config.hpp"
 #include "../backends/muse_glimmer/fitq_model.hpp"
 #include "../backends/muse_glimmer/kv_q8.hpp"
+#include "../backends/nemochonk/dflash_policy.hpp"
+#include "../backends/nemochonk/verify_policy.hpp"
 #include "../backends/qwen35/config.hpp"
 
 #include <algorithm>
@@ -206,6 +208,24 @@ Bytes ram_for_copies(const HardwareProfile& h, const UserRequest& u) {
     return remaining(std::min(available, u.host_limit.value_or(available)), std::max(8 * GiB, h.total_ram / 4));
 }
 
+// A file that its engine cannot read. Without this it fails only after minutes of loading.
+void refuse_file(PlacementPlan& out, std::string why) {
+    out.rationale.push_back(std::move(why));
+    out.shortfall = std::max<Bytes>(out.shortfall, 1);
+    out.runnable = false;
+}
+
+// For engines that read one format of matrices and one of experts, beside F32.
+bool refuse_formats(PlacementPlan& out, const WeightIndex& w, std::uint32_t matrices, std::uint32_t experts, std::string_view readable) {
+    for (const auto& t : w.tensors) {
+        const bool matrix = t.dimensions.size() > 1 && t.type != 0;
+        if (!matrix || t.type == (t.name.ends_with("_exps.weight") ? experts : matrices)) continue;
+        refuse_file(out, "The engine cannot read the format of " + t.name + ". It reads " + std::string(readable) + " only.");
+        return true;
+    }
+    return false;
+}
+
 std::filesystem::path expert_profile(const WeightIndex& w) {
     if (w.files.empty()) return {};
     auto root = std::filesystem::absolute(w.files.front()).parent_path();
@@ -314,6 +334,7 @@ void plan_gemma_moe(PlacementPlan& out, const UserRequest& u, const HardwareProf
 void plan_gemma(PlacementPlan& out, const WeightIndex& w, const UserRequest& u,
                 const CalibrationProfile* c, const HardwareProfile& h, std::vector<const GpuInfo*> devices) {
     if (detail::gemma_a4b(w.model)) {
+        if (refuse_formats(out, w, 2, 2, "the QAT files of this model with Q4_0 matrices")) return;
         plan_gemma_moe(out, u, h, devices);
         return;
     }
@@ -492,11 +513,7 @@ void plan_qwen4exp(PlacementPlan& out, const WeightIndex& w, const HardwareProfi
         throw std::invalid_argument("the drafter of Qwen3.8 Flash Next has to be a GGUF file");
     auto& n = out.needs;
     auto& b = out.budget;
-    const auto refuse = [&](std::string why) {
-        out.rationale.push_back(std::move(why));
-        out.shortfall = std::max<Bytes>(out.shortfall, 1);
-        out.runnable = false;
-    };
+    const auto refuse = [&](std::string why) { refuse_file(out, std::move(why)); };
     Bytes embedding = 0;
     for (const auto& t : w.tensors) {
         if (t.name.ends_with("_exps.weight")) {
@@ -521,7 +538,7 @@ void plan_qwen4exp(PlacementPlan& out, const WeightIndex& w, const HardwareProfi
     const auto shared = gpu.wddm_shared_known && h.total_ram
                             ? Bytes(double(remaining(gpu.wddm_shared_budget, gpu.wddm_shared_usage)) * double(ram) / double(h.total_ram)) : default_mappable(ram);
     const auto host = remaining(available, reserve + fixed);
-    const auto pinned = std::min({experts, host, remaining(shared, 1536 * MiB + fixed)});
+    const auto pinned = std::min({experts, host, remaining(shared, 1536 * MiB + fixed), u.pin_limit.value_or(experts)});
     if (pinned < std::min(experts, 2 * GiB)) return refuse("At least 2 GiB of RAM have to be free for experts.");
 
     Qwen4ExpPlan p;
@@ -778,7 +795,7 @@ void plan_qwen35(PlacementPlan& out, const WeightIndex& w, const HardwareProfile
                 shared = g ? std::min(shared, mappable) : mappable;
             }
         const auto room = remaining(host, fixed);
-        p.host_pinned_bytes = p.host_arena_bytes = std::min({n.experts, room, remaining(shared, 1536 * MiB + staging)});
+        p.host_pinned_bytes = p.host_arena_bytes = std::min({n.experts, room, remaining(shared, 1536 * MiB + staging), u.pin_limit.value_or(n.experts)});
         // Otherwise each expert is in one place. Some GiB more spare the GPU from copying them there and back.
         if (p.host_pinned_bytes < n.experts)
             p.host_arena_bytes = std::min({room, n.experts, p.host_pinned_bytes +
@@ -828,6 +845,7 @@ Bytes muse_draft_weights(const UserRequest& u) {
 // keep the rest, with the drafter on the large one.
 void plan_muse_fitq(PlacementPlan& out, const WeightIndex& w, const UserRequest& u,
                     const CalibrationProfile* c, std::vector<const GpuInfo*> devices) {
+    if (auto why = mg::fitq_unreadable(*w.fitq); !why.empty()) return refuse_file(out, std::move(why));
     const auto cfg = mg::fitq_config(*w.fitq);
     const bool draft = u.muse_drafter || !u.draft_path.empty();
     const Bytes kv_row = out.needs.kv_per_token / unsigned(cfg.n_layers);
@@ -920,6 +938,7 @@ void plan_muse_fitq(PlacementPlan& out, const WeightIndex& w, const UserRequest&
 void plan_muse(PlacementPlan& out, const WeightIndex& w, const UserRequest& u,
                const CalibrationProfile* c, std::vector<const GpuInfo*> devices) {
     if (w.fitq) return plan_muse_fitq(out, w, u, c, std::move(devices));
+    if (refuse_formats(out, w, 12, 12, "GGUF files with Q4_K matrices")) return;
     MusePlan p;
     p.max_ctx = u.context;
     p.draft_vram_bytes = muse_draft_weights(u);
@@ -1111,8 +1130,9 @@ void plan_generic_dense(PlacementPlan& out, const WeightIndex& w, const UserRequ
     out.backend = std::move(p);
 }
 
-void plan_nemochonk(PlacementPlan& out, const WeightIndex&, const HardwareProfile& h,
+void plan_nemochonk(PlacementPlan& out, const WeightIndex& w, const HardwareProfile& h,
                     const UserRequest& u, const std::vector<const GpuInfo*>& devices) {
+    if (refuse_formats(out, w, 30, 39, "files with BF16 matrices (token_embd and output too) and MXFP4 experts")) return;
     auto& n = out.needs;
     auto& b = out.budget;
     NemoChonkPlan p;
@@ -1120,18 +1140,37 @@ void plan_nemochonk(PlacementPlan& out, const WeightIndex&, const HardwareProfil
     const unsigned requested = std::min(u.max_batch ? u.max_batch : 2048u, u.context);
     p.max_batch = requested;
     const Bytes kv = n.kv_per_token * u.context;
-    const auto scratch_for = [&](unsigned batch) -> Bytes {
-        return n.fixed_scratch + n.scratch_per_batch_token * batch +
-               Bytes(std::min(batch, 256u)) * u.context * sizeof(float);
-    };
-    Bytes scratch = scratch_for(p.max_batch);
     const auto* exact_env = std::getenv("MOFU_NEMO_EXACT");
     const auto* dense_env = std::getenv("MOFU_NEMO_DENSE");
     const bool exact = exact_env && *exact_env && std::atoi(exact_env) != 0;
     const bool bf16_dense = exact || (dense_env && std::string_view(dense_env) == "bf16");
+    const bool mtp = !u.draft_path.empty();
+    const bool dflash = !u.nemo_dflash_path.empty();
+    const bool dual_gpu = devices.size() > 1;
+    if (dflash && (exact || dual_gpu))
+        throw std::invalid_argument("NemoChonk DFlash-2 currently requires single-GPU non-exact mode");
+    const auto df2 = dflash ? nc::df2::DflashOptions::from_env() : nc::df2::DflashOptions{};
+    const int verify_req = nc::verify_capacity_request();
+    constexpr size_t kRecurrentLayers = 32, kConvChannels = 16896, kGdpFloats = 24 * 64 * 128, kVocab = 262144;
+    constexpr size_t kArgmaxPerRow = 129, kMqaRow = size_t(nc::kMqaMaxSplits) * 16 * 258 * sizeof(float);
+    constexpr size_t kMqaLayers = 8, kEmbd = 3072; // n.kv_per_token covers the 8 MQA layers (traits_nemochonk.cpp)
+    const size_t recurrent_b = nc::recurrent_state_bytes(kRecurrentLayers, kConvChannels, kGdpFloats);
+    const auto scratch_for = [&](unsigned batch) -> Bytes {
+        const int cap = nc::verify_capacity(verify_req, mtp, dflash, df2.block, exact, batch, u.context, dual_gpu);
+        const Bytes verify_b = Bytes(nc::verify_reserve_bytes(cap, exact, batch, recurrent_b, kVocab, kArgmaxPerRow, kMqaRow));
+        // The DFlash-2 drafter: weights, caches and scratch, the very bytes the backend allocates.
+        const Bytes dflash_b = dflash ? Bytes(nc::df2::dflash_vram_bytes(df2.quant, df2.head, df2.block, df2.full_cap(u.context),
+                                                                         std::max(1u, std::min(batch, u.context)), kVocab)) : 0;
+        // The native MTP draft (alone or beside DFlash-2): its MQA KV layer and hidden / activation rows, as the backend reserves.
+        const Bytes mtp_b = mtp ? Bytes(nc::mtp_session_bytes(Bytes(n.kv_per_token / kMqaLayers) * u.context,
+                                                              std::max(1u, std::min(batch, u.context)), kEmbd)) : 0;
+        return n.fixed_scratch + verify_b + dflash_b + mtp_b + n.scratch_per_batch_token * batch +
+               Bytes(std::min(batch, 256u)) * u.context * sizeof(float);
+    };
+    Bytes scratch = scratch_for(p.max_batch);
     // Default Q8 split-plane dense packing compresses BF16 projections (~55% of BF16 n.dense),
-    // freeing ~3.5 GiB on primary GPU for additional hot MXFP4 expert slots.
-    const Bytes dense_vram = bf16_dense ? n.dense : (n.dense * 56 / 100);
+    // freeing ~3.5 GiB on primary GPU for additional hot MXFP4 expert slots. The MTP draft's blk.40 comes from its own file.
+    const Bytes dense_vram = (bf16_dense ? n.dense : (n.dense * 56 / 100)) + (mtp ? Bytes(nc::mtp_dense_bytes(bf16_dense)) : 0);
     Bytes min_required = dense_vram + kv + scratch;
     if (devices.empty()) {
         out.shortfall = min_required;
@@ -1182,6 +1221,7 @@ void plan_nemochonk(PlacementPlan& out, const WeightIndex&, const HardwareProfil
         b.host_reserve = std::max(8 * GiB, ram / 8);
         p.expert_pin_bytes = std::min(n.experts, remaining(remaining(free, h.total_ram - ram), b.host_reserve));
         for (const auto* gpu : devices) p.expert_pin_bytes = std::min(p.expert_pin_bytes, wddm_pin_budget(h, *gpu, ram));
+        if (u.pin_limit) p.expert_pin_bytes = std::min(p.expert_pin_bytes, *u.pin_limit);
         b.host_pinned = p.expert_pin_bytes;
         if (p.expert_pin_bytes)
             out.rationale.emplace_back("Up to " + std::to_string(p.expert_pin_bytes / MiB) + " MiB of experts are also pinned in RAM for long inputs.");
@@ -1520,6 +1560,12 @@ PlacementPlan choose_plan(const HardwareProfile& h, const CalibrationProfile* c,
         auto single = plan_for_devices(out, h, c, w, u, {devices.front()});
         if (single.runnable) return single;
     }
+    // The NemoChonk DFlash-2 drafter runs on one GPU: without an explicit second one, only the first is used.
+    if (out.family == "nemochonk-nano-95b" && !u.nemo_dflash_path.empty() && devices.size() == 2 && !u.secondary) {
+        auto single = plan_for_devices(out, h, c, w, u, {devices.front()});
+        single.rationale.emplace_back("The DFlash-2 drafter runs on a single GPU; the second one stays unused.");
+        return single;
+    }
     auto first = plan_for_devices(out, h, c, w, u, devices);
     // Automatic selection only: an explicit --primary / --secondary, or a forced TP2 split, is never replaced.
     if (first.runnable || u.primary || u.secondary || devices.empty() || forces_split(out.family, u))
@@ -1549,6 +1595,32 @@ PlacementPlan choose_plan(const HardwareProfile& h, const CalibrationProfile* c,
         (first.shortfall ? " (short by " + std::to_string((first.shortfall + MiB - 1) / MiB) + " MiB)." : std::string(".")));
     return std::move(*best);
 }
+void append_budget_notes(PlacementPlan& plan, const HardwareProfile& h, const UserRequest& u) {
+    if (!plan.runnable) return;
+    const auto& b = plan.budget;
+    for (std::size_t i = 0; i < b.gpu_ids.size(); ++i) {
+        const auto it = std::find_if(h.gpus.begin(), h.gpus.end(),
+                                     [&](const GpuInfo& g) { return g.hip_ordinal == b.gpu_ids[i]; });
+        if (it == h.gpus.end()) continue;
+        const auto& gpu = *it;
+        if (u.gpu_limit && i < b.gpu_available.size() && *u.gpu_limit > b.gpu_available[i]) {
+            plan.rationale.push_back("GPU " + std::to_string(gpu.hip_ordinal) + ": --vram-limit " +
+                std::to_string(*u.gpu_limit / MiB) + " MiB exceeds the free VRAM budget (" +
+                std::to_string(b.gpu_available[i] / MiB) + " MiB) and did not bind.");
+        }
+        if (gpu.wddm_known && gpu.wddm_budget > 0 && i < b.gpu_weights.size() &&
+            i < b.gpu_kv.size() && i < b.gpu_scratch.size()) {
+            const Bytes planned = b.gpu_weights[i] + b.gpu_kv[i] + b.gpu_scratch[i];
+            const Bytes existing = (gpu.vram_others_known ? gpu.vram_others : 0) + gpu.wddm_usage;
+            const Bytes total = planned + existing;
+            if (total > gpu.wddm_budget) {
+                plan.rationale.push_back("GPU " + std::to_string(gpu.hip_ordinal) + ": planned VRAM (" +
+                    std::to_string((total + MiB - 1) / MiB) + " MiB including existing use) exceeds Windows WDDM budget (" +
+                    std::to_string(gpu.wddm_budget / MiB) + " MiB); Windows may page to RAM.");
+            }
+        }
+    }
+}
 } // namespace
 
 PlacementPlan make_plan(const HardwareProfile& h, const CalibrationProfile* c, const WeightIndex& w,
@@ -1557,14 +1629,19 @@ PlacementPlan make_plan(const HardwareProfile& h, const CalibrationProfile* c, c
     Bytes others = 0;
     for (const auto& gpu : h.gpus)
         if (gpu.vram_others_known) others = std::max(others, gpu.vram_others);
-    if (plan.runnable || others < 512 * MiB) return plan;
+    if (plan.runnable || others < 512 * MiB) {
+        append_budget_notes(plan, h, u);
+        return plan;
+    }
     // Other programs have so much VRAM that the model does not fit beside them. Windows can still move theirs to RAM.
     auto alone = h;
     for (auto& gpu : alone.gpus) gpu.vram_others_known = false;
     auto crowded = choose_plan(alone, c, w, u);
     if (!crowded.runnable) return plan;
+    crowded.crowds_others = true;
     crowded.rationale.insert(crowded.rationale.begin(), "Other programs use up to " + std::to_string(others / MiB) +
         " MiB of VRAM on one GPU, and the model does not fit beside them. It is loaded anyway and may be slow until they are closed.");
+    append_budget_notes(crowded, h, u);
     return crowded;
 }
 } // namespace rdna4

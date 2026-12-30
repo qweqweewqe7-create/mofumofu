@@ -1,10 +1,15 @@
 #include "config.hpp"
+#include "cpu_pool.hpp"
 #include "mxfp4_cpu.hpp"
 #include "decode_policy.hpp"
 #include "expert_use.hpp"
+#include "host_pages.hpp"
 #include "prefill_policy.hpp"
 #include "zero_prune.hpp"
 #include "topk_select.hpp"
+#include "verify_policy.hpp"
+#include "dflash_policy.hpp"
+#include "dflash_safetensors.hpp"
 #include "../backends/muse_glimmer/kv_q8.hpp"
 #include <rdna4/plan.hpp>
 #include <rdna4/runtime/expert_scheduler.hpp>
@@ -18,10 +23,18 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <map>
+#include <numeric>
+#include <optional>
 #include <limits>
 #include <random>
 #include <span>
 #include <vector>
+#include <thread>
+#include <memory>
+#include <atomic>
 
 static thread_local size_t allocations;
 void* operator new(size_t size) {
@@ -379,6 +392,180 @@ void test_gemm_nt() {
     }
 }
 
+// gemvn: NT verification rows share one weight decode, and row t is bit for bit gemv of x[t], on every ISA and row tail.
+void test_gemvn() {
+    std::mt19937 rng(131);
+    for (const auto* ops : available_mxfp4_ops()) {
+        CHECK(ops->gemvn != nullptr);
+        if (!ops->gemvn) continue;
+        for (int cols : {32, 96, 768, 4096}) {
+            for (int rows : {1, 3, 4, 11, 64, 256}) {
+                const int nb = cols / nc::QK_MXFP4;
+                std::vector<nc::block_mxfp4> w(size_t(rows) * nb);
+                fill_mxfp4(w, rng, 117, 12);
+                std::vector<float> input(size_t(nc::kGemvnMax) * cols);
+                for (auto& v : input) v = float(int(rng() % 2001) - 1000) / 997;
+                std::vector<nc::Q8Block32> x(size_t(nc::kGemvnMax) * nb);
+                nc::quantize_f32_to_q8_32(input.data(), x.data(), int(input.size()));
+                std::vector<float> single(size_t(nc::kGemvnMax) * rows), rowsout(single.size());
+                const nc::Q8Block32* x_ptrs[nc::kGemvnMax];
+                float* y_ptrs[nc::kGemvnMax];
+                for (int t = 0; t < nc::kGemvnMax; ++t) {
+                    x_ptrs[t] = x.data() + size_t(nc::kGemvnMax - 1 - t) * nb; // any order of activations
+                    y_ptrs[t] = rowsout.data() + size_t(t) * rows;
+                    ops->gemv(w.data(), x_ptrs[t], single.data() + size_t(t) * rows, rows, cols);
+                }
+                for (int nt = 1; nt <= nc::kGemvnMax; ++nt) {
+                    std::fill(rowsout.begin(), rowsout.end(), -7.f);
+                    ops->gemvn(w.data(), x_ptrs, y_ptrs, nt, rows, cols);
+                    CHECK(std::memcmp(single.data(), rowsout.data(), size_t(nt) * rows * sizeof(float)) == 0);
+                    CHECK(std::all_of(rowsout.begin() + size_t(nt) * rows, rowsout.end(), [](float v) { return v == -7.f; }));
+                }
+                if (ops->gemv2) {
+                    std::vector<float> pair(2 * size_t(rows));
+                    float* pair_ptrs[2] = {pair.data(), pair.data() + rows};
+                    ops->gemv2(w.data(), x_ptrs, pair_ptrs, rows, cols);
+                    CHECK(std::memcmp(single.data(), pair.data(), pair.size() * sizeof(float)) == 0);
+                }
+            }
+        }
+    }
+}
+
+// One expert of a verification on the CPU, as decode_cpu<true> runs it (up in chunks of 256 rows, relu, Q8 hidden, down in
+// chunks of 64, weight), for 1..8 tokens: every token's partial equals its one-token decode bit for bit.
+void test_verify_expert_rows() {
+    constexpr int L = 768, F = 4096, up_stride = L / 32, down_stride = F / 32, T = nc::kVerifyMax;
+    std::mt19937 rng(137);
+    std::vector<nc::block_mxfp4> up(size_t(F) * up_stride), down(size_t(L) * down_stride);
+    fill_mxfp4(up, rng, 119, 5);
+    fill_mxfp4(down, rng, 119, 5);
+    std::vector<float> input(size_t(T) * L);
+    for (auto& v : input) v = float(int(rng() % 2001) - 1000) / 1000;
+    std::vector<nc::Q8Block32> x(size_t(T) * up_stride);
+    nc::quantize_f32_to_q8_32(input.data(), x.data(), T * L);
+    float weights[T];
+    for (int t = 0; t < T; ++t) weights[t] = 0.05f + 0.11f * float(t);
+    for (const auto* ops : available_mxfp4_ops()) {
+        if (!ops->gemvn) continue;
+        std::vector<float> reference(size_t(T) * L), h(F);
+        std::vector<nc::Q8Block32> hq1(down_stride);
+        for (int t = 0; t < T; ++t) {
+            const nc::Q8Block32* xt = x.data() + size_t(T - 1 - t) * up_stride;
+            for (int r = 0; r < F; r += 256) ops->gemv(up.data() + size_t(r) * up_stride, xt, h.data() + r, 256, L);
+            for (int r = 0; r < F; ++r) h[r] = nc::relu_clamp_sqr(h[r], 16.f);
+            nc::quantize_f32_to_q8_32(h.data(), hq1.data(), F);
+            for (int r = 0; r < L; r += 64)
+                ops->gemv(down.data() + size_t(r) * down_stride, hq1.data(), reference.data() + size_t(t) * L + r, 64, F);
+            for (int d = 0; d < L; ++d) reference[size_t(t) * L + d] *= weights[t];
+        }
+        for (int count = 1; count <= T; ++count) {
+            std::vector<float> actual(size_t(count) * L), tile(size_t(T) * 256);
+            std::vector<nc::Q8Block32> hq(size_t(count) * down_stride);
+            const nc::Q8Block32* xs[T]{};
+            for (int t = 0; t < count; ++t) xs[t] = x.data() + size_t(T - 1 - t) * up_stride;
+            for (int r = 0; r < F; r += 256) {
+                float* out[T]{};
+                for (int t = 0; t < count; ++t) out[t] = tile.data() + size_t(t) * 256;
+                if (count >= 2) ops->gemvn(up.data() + size_t(r) * up_stride, xs, out, count, 256, L);
+                else ops->gemv(up.data() + size_t(r) * up_stride, xs[0], out[0], 256, L);
+                for (int t = 0; t < count; ++t) {
+                    for (int i = 0; i < 256; ++i) out[t][i] = nc::relu_clamp_sqr(out[t][i], 16.f);
+                    nc::quantize_f32_to_q8_32(out[t], hq.data() + size_t(t) * down_stride + r / 32, 256);
+                }
+            }
+            for (int r = 0; r < L; r += 64) {
+                const nc::Q8Block32* hs[T]{};
+                float* out[T]{};
+                for (int t = 0; t < count; ++t) hs[t] = hq.data() + size_t(t) * down_stride, out[t] = actual.data() + size_t(t) * L + r;
+                if (count >= 2) ops->gemvn(down.data() + size_t(r) * down_stride, hs, out, count, 64, F);
+                else ops->gemv(down.data() + size_t(r) * down_stride, hs[0], out[0], 64, F);
+                for (int t = 0; t < count; ++t)
+                    for (int i = 0; i < 64; ++i) out[t][i] *= weights[t];
+            }
+            const bool same = std::memcmp(reference.data(), actual.data(), actual.size() * sizeof(float)) == 0;
+            if (!same) std::fprintf(stderr, "verify expert rows %s count=%d differ\n", ops->name, count);
+            CHECK(same);
+        }
+    }
+}
+
+// What each kind of forward may do, which rows take decode numerics, the verification capacity, and its VRAM.
+void test_verify_policy() {
+    using nc::ForwardKind;
+    static_assert(nc::kVerifyRoutesMax == 80 && nc::kMqaMaxSplits == 32);
+    constexpr auto decode = nc::forward_effects(ForwardKind::Decode, 1);
+    static_assert(decode.observe_now && decode.budget_now && decode.moves_now && decode.timing && decode.graphs);
+    static_assert(!decode.all_rows && !decode.snapshots && !decode.prefill_peer && !decode.pause_pinning);
+    constexpr auto verify = nc::forward_effects(ForwardKind::Verify, 4);
+    static_assert(verify.all_rows && verify.snapshots && verify.graphs);
+    static_assert(!verify.observe_now && !verify.budget_now && !verify.moves_now && !verify.timing && !verify.pause_pinning);
+    static_assert(verify.observe_on_commit && verify.budget_on_commit && verify.moves_on_commit && !verify.prefill_peer);
+    constexpr auto prefill = nc::forward_effects(ForwardKind::Prefill, 512);
+    static_assert(prefill.observe_now && prefill.moves_now && prefill.prefill_peer && prefill.pause_pinning);
+    static_assert(!prefill.budget_now && !prefill.timing && !prefill.all_rows && !prefill.snapshots);
+    static_assert(!nc::forward_effects(ForwardKind::Prefill, 2).pause_pinning);
+    constexpr auto replay = nc::forward_effects(ForwardKind::Replay, 8);
+    static_assert(!replay.observe_now && !replay.observe_on_commit && !replay.budget_now && !replay.budget_on_commit);
+    static_assert(!replay.moves_now && !replay.moves_on_commit && !replay.timing && !replay.graphs && !replay.all_rows);
+    static_assert(!replay.snapshots && !replay.pause_pinning && !replay.prefill_peer);
+
+    for (int M = 0; M <= 10; ++M) {
+        const bool in = M >= 1 && M <= nc::kVerifyMax;
+        CHECK(nc::decode_rows(ForwardKind::Decode, M, false) == in);
+        CHECK(nc::decode_rows(ForwardKind::Verify, M, false) == in);
+        CHECK(nc::decode_rows(ForwardKind::Replay, M, false) == in);
+        CHECK(nc::decode_rows(ForwardKind::Prefill, M, false) == (M >= 1 && M <= 2));
+        CHECK(!nc::decode_rows(ForwardKind::Verify, M, true));
+    }
+
+    CHECK(nc::verify_capacity(0, true, false, 0, false, 1024, 8192) == 2);   // native MTP
+    CHECK(nc::verify_capacity(0, false, false, 0, false, 1024, 8192) == 1);  // no drafting: nothing reserved
+    CHECK(nc::verify_capacity(8, false, false, 0, false, 1024, 8192) == 8);
+    CHECK(nc::verify_capacity(1, true, false, 0, false, 1024, 8192) == 2);   // MTP needs two rows
+    CHECK(nc::verify_capacity(8, true, false, 0, true, 1024, 8192) == 1);    // exact verifies sequentially
+    CHECK(nc::verify_capacity(8, false, false, 0, false, 4, 8192) == 4);
+    CHECK(nc::verify_capacity(8, true, false, 0, false, 1, 8192) == 1);
+    CHECK(nc::verify_capacity(6, false, false, 0, false, 1024, 3) == 3);
+    CHECK(nc::verify_capacity(8, false, false, 0, false, 1024, 8192, true) == 1); // dual-GPU: no non-MTP snapshots
+    CHECK(nc::verify_capacity(8, true, false, 0, false, 1024, 8192, true) == 2);  // dual-GPU: native MTP keeps 2
+    // DFlash-2: the block decides the width unless MOFU_NEMO_VERIFY_MAX asks; MTP + DF2 likewise.
+    CHECK(nc::verify_capacity(0, false, true, 8, false, 1024, 8192) == 8);
+    CHECK(nc::verify_capacity(0, false, true, 16, false, 1024, 8192) == 8);
+    CHECK(nc::verify_capacity(0, false, true, 4, false, 1024, 8192) == 4);
+    CHECK(nc::verify_capacity(0, true, true, 8, false, 1024, 8192) == 8);
+    CHECK(nc::verify_capacity(3, false, true, 8, false, 1024, 8192) == 3);
+    CHECK(nc::verify_capacity(1, false, true, 8, false, 1024, 8192) == 2);  // at least one draft
+    CHECK(nc::verify_capacity(0, false, true, 8, false, 4, 8192) == 4);     // batch
+    CHECK(nc::verify_capacity(0, false, true, 8, false, 1024, 5) == 5);     // context
+    CHECK(nc::verify_capacity(0, false, true, 8, true, 1024, 8192) == 1);   // exact: refused by the backend
+    CHECK(nc::verify_capacity(0, false, true, 8, false, 1024, 8192, true) == 1);
+    CHECK(nc::dflash_max_drafts(8, 8) == 7 && nc::dflash_max_drafts(16, 8) == 7 && nc::dflash_max_drafts(8, 4) == 3);
+    CHECK(nc::dflash_max_drafts(2, 8) == 1 && nc::dflash_max_drafts(8, 1) == 0);
+    CHECK(nc::external_verify_capacity(8, false, false) == 8);
+    CHECK(nc::external_verify_capacity(2, false, true) == 1);           // dual-GPU: single-GPU bit-exact contract
+    CHECK(nc::external_verify_capacity(8, true, false) == 1);
+    CHECK(nc::replay_width(8, false, 1024, false) == 8);
+    CHECK(nc::replay_width(1, false, 1024, false) == 2);
+    CHECK(nc::replay_width(8, true, 1024, false) == 1);                 // exact replays sequentially
+    CHECK(nc::replay_width(2, false, 1024, true) == 1);                 // dual-GPU replays sequentially
+    CHECK(nc::verify_snapshot_slots(1) == 0 && nc::verify_snapshot_slots(2) == 1 && nc::verify_snapshot_slots(8) == 7);
+    CHECK(nc::verify_head_rows(1, false, 1024) == 2 && nc::verify_head_rows(8, false, 1024) == 8);
+    CHECK(nc::verify_head_rows(8, true, 1024) == 1 && nc::verify_head_rows(2, false, 1) == 1);
+
+    // The defaults reserve what the backend always did: one extra head row, plus one snapshot with the MTP draft.
+    constexpr size_t state = nc::recurrent_state_bytes(32, 16896, 24 * 64 * 128), vocab = 262144, argmax = 129;
+    constexpr size_t mqa_row = 32 * 16 * 258 * sizeof(float);
+    constexpr size_t head_row = vocab * sizeof(float) + argmax * (sizeof(float) + sizeof(int32_t)) + sizeof(int32_t);
+    static_assert(state == 32u * (3 * 16896 + 196608) * sizeof(float));
+    CHECK(nc::verify_reserve_bytes(1, false, 1024, state, vocab, argmax, mqa_row) == head_row);
+    CHECK(nc::verify_reserve_bytes(2, false, 1024, state, vocab, argmax, mqa_row) == state + head_row);
+    CHECK(nc::verify_reserve_bytes(4, false, 1024, state, vocab, argmax, mqa_row) == 3 * state + 3 * head_row);
+    CHECK(nc::verify_reserve_bytes(8, false, 1024, state, vocab, argmax, mqa_row) == 7 * state + 7 * head_row + 4 * mqa_row);
+    CHECK(nc::verify_reserve_bytes(8, true, 1024, state, vocab, argmax, mqa_row) == 0);
+    CHECK(nc::verify_reserve_bytes(1, false, 1, state, vocab, argmax, mqa_row) == 0);
+}
+
 void test_decode_pair_expert() {
     if (nc::detect_mxfp4_cpu_isa() < nc::CpuMxfp4Isa::Avx512Vnni) return;
     constexpr int L = 768, F = 4096, up_stride = L / 32, down_stride = F / 32;
@@ -721,6 +908,31 @@ void test_planner() {
         const auto & np = std::get<rdna4::NemoChonkPlan>(p.backend);
         CHECK(np.gpu_ids.size() == 1 && np.gpu_ids[0] == 0);
         CHECK(np.expert_cache_primary > 2000 * rdna4::MiB); // ~3.5+ GiB hot MXFP4 experts on 16GB!
+
+        // The native MTP draft costs VRAM the expert cache gives up: blk.40 (Q8 ~85 MiB), its KV layer and hidden rows. MTP alone
+        // also widens verification to 2 rows, so it gives up at least that much; beside DFlash-2 (same verification width)
+        // exactly that much, to the expert.
+        const rdna4::Bytes per_expert = 3342336;
+        const auto cache_of = [&](bool mtp, bool dflash) {
+            rdna4::UserRequest r;
+            r.context = 8192;
+            if (mtp) r.draft_path = "nemochonk-mtp.gguf";
+            if (dflash) r.nemo_dflash_path = "NemoChonk-Nano-95B-A7B-DFlash2";
+            const auto plan = rdna4::make_plan(h, nullptr, w, r);
+            CHECK(plan.runnable);
+            return std::get<rdna4::NemoChonkPlan>(plan.backend).expert_cache_primary;
+        };
+        const unsigned batch = std::get<rdna4::NemoChonkPlan>(p.backend).max_batch;
+        const rdna4::Bytes kv_layer = (rdna4::needs_nemochonk(w).kv_per_token / 8) * 8192;
+        const rdna4::Bytes mtp_cost = nc::mtp_dense_bytes(false) + nc::mtp_session_bytes(kv_layer, batch, 3072);
+        CHECK(nc::kMtpMatrixParams == 77463552);
+        CHECK(nc::mtp_dense_bytes(false) > 80 * rdna4::MiB && nc::mtp_dense_bytes(false) < 90 * rdna4::MiB);
+        CHECK(nc::mtp_dense_bytes(true) > 150 * rdna4::MiB && nc::mtp_dense_bytes(true) < 160 * rdna4::MiB);
+        const rdna4::Bytes plain = cache_of(false, false), mtp = cache_of(true, false);
+        CHECK(plain == np.expert_cache_primary);
+        CHECK(plain - mtp >= mtp_cost / per_expert * per_expert);
+        const rdna4::Bytes df2 = cache_of(false, true), both = cache_of(true, true);
+        CHECK(df2 - both >= mtp_cost / per_expert * per_expert && df2 - both <= mtp_cost + per_expert);
     }
 
     // 2. Dual 9070 XT + 9060 XT -> adds huge second GPU expert tier!
@@ -925,6 +1137,152 @@ void test_pinned_experts() {
     CHECK((nc::pin_order(ranking, [&](int id) { return at[size_t(id)]; }) == std::vector<int>{1, 4, 2, 0, 3}));
 }
 
+void test_host_pages() {
+    constexpr uintptr_t P = 4096;
+    using R = nc::HostRange;
+    // Ranges that touch or overlap are joined; only the whole pages inside them go.
+    CHECK((nc::whole_pages({{8000, 3 * P + 10}, {100, 5000}, {5000, 9000}}, P) == std::vector<R>{{P, 3 * P}}));
+    // A page shared with other data stays, and so does a range shorter than a page.
+    CHECK(nc::whole_pages({{100, P + 50}}, P).empty());
+    CHECK(nc::whole_pages({{10, 5}}, P).empty() && nc::whole_pages({{0, P}}, 0).empty());
+    // A padding gap between two tensors does not join them: what lies between them is not known.
+    CHECK((nc::whole_pages({{0, 2 * P}, {2 * P + 32, 5 * P}}, P) == std::vector<R>{{0, 2 * P}, {3 * P, 5 * P}}));
+    // Records of experts in a tensor that is not page aligned: the pages of one never include bytes of its neighbours.
+    constexpr uintptr_t base = 7 * 32, record = 1671168;
+    for (uintptr_t e = 0; e < 4; ++e) {
+        const auto pages = nc::whole_pages({{base + e * record, base + (e + 1) * record}}, P);
+        const auto single = nc::whole_page_range(base + e * record, record, P);
+        CHECK(pages.size() == 1 && pages[0] == single &&
+              pages[0].begin >= base + e * record && pages[0].end <= base + (e + 1) * record &&
+              pages[0].begin % P == 0 && pages[0].end % P == 0 && pages[0].end - pages[0].begin == record - P);
+    }
+    CHECK((nc::whole_page_range(100, P + 50, P) == R{}));
+    CHECK((nc::whole_page_range(0, P, 0) == R{}));
+
+    constexpr size_t G = size_t(1) << 30, rec = 3342336, gap = 4096;
+    CHECK(nc::pin_records_fit(nc::HostMemory{192 * G, 100 * G, 300 * G}, 80, rec, gap) == 80);
+    // 64 GiB keep 8 GiB in reserve. The actual size of the piece counts, not a full one.
+    nc::HostMemory m{64 * G, 8 * G + gap + 10 * rec, 100 * G};
+    CHECK(nc::pin_records_fit(m, 80, rec, gap) == 10 && nc::pin_records_fit(m, 7, rec, gap) == 7);
+    CHECK(nc::pin_short_of_ram(m, 80, rec, gap) && !nc::pin_short_of_ram(m, 7, rec, gap));
+    // Giving mapped pages back adds no commit.
+    m.commit = m.physical;
+    CHECK(!nc::pin_short_of_ram(m, 80, rec, gap) && nc::pin_records_fit(m, 80, rec, gap) == 10);
+    m.physical = 100 * G;
+    CHECK(nc::pin_records_fit(m, 80, rec, gap) == 10); // Commit is the limit now.
+    CHECK(nc::pin_records_fit(nc::HostMemory{64 * G, 7 * G, 100 * G}, 80, rec, gap) == 0);
+    CHECK(nc::pin_records_fit(nc::HostMemory{16 * G, 4 * G + gap + rec, 100 * G}, 80, rec, gap) == 1); // At least 4 GiB stay.
+    CHECK(nc::pin_records_fit(nc::HostMemory{}, 80, rec, gap) == 0 && nc::pin_records_fit(m, 80, 0, gap) == 0);
+}
+
+namespace pool_test {
+// 0: random, 1: every worker very late (the caller does all the work).
+std::atomic<int> g_mode{0};
+
+unsigned next_random(uint64_t& x) {
+    x ^= x << 13, x ^= x >> 7, x ^= x << 17;
+    return unsigned(x >> 11);
+}
+void pause_for(uint64_t& x, unsigned percent_sleep, unsigned spin_us, unsigned sleep_us) {
+    const unsigned r = next_random(x);
+    if (r % 100 < percent_sleep) {
+        std::this_thread::sleep_for(std::chrono::microseconds(1 + r % sleep_us));
+    } else if (spin_us) {
+        const auto until = std::chrono::steady_clock::now() + std::chrono::microseconds(r % spin_us);
+        while (std::chrono::steady_clock::now() < until) {}
+    }
+}
+void late_worker(uint32_t tid) {
+    thread_local uint64_t x = 0x9E3779B97F4A7C15ull * (tid + 7);
+    if (g_mode.load(std::memory_order_relaxed) == 1) std::this_thread::sleep_for(std::chrono::microseconds(300));
+    else pause_for(x, 10, 30, 400);
+}
+
+// One round of the decode_cpu shape: up chunks, then down chunks of a job once all of its up chunks are done.
+constexpr int kJobs = 5, kUp = 4, kDown = 3;
+struct Round {
+    std::atomic<bool> open{false};
+    std::atomic<int> calls{0}, inside{0};
+    std::atomic<int> next_up{0}, up_rem[kJobs], next_dn[kJobs];
+    std::atomic<int> up_hits[kJobs * kUp], dn_hits[kJobs * kDown];
+    int up_val[kJobs * kUp], dn_val[kJobs * kDown];
+};
+std::atomic<int> g_violations{0};
+
+void work(Round& r, uint32_t tid) {
+    thread_local uint64_t x = 0xD1B54A32D192ED03ull * (tid + 3);
+    if (!r.open.load(std::memory_order_acquire)) { g_violations.fetch_add(1); return; }
+    r.calls.fetch_add(1), r.inside.fetch_add(1);
+    for (int c; (c = r.next_up.fetch_add(1)) < kJobs * kUp;) {
+        pause_for(x, 3, 15, 200); // mid-work
+        r.up_val[c] = 1000 * c + 1;
+        r.up_hits[c].fetch_add(1);
+        r.up_rem[c / kUp].fetch_sub(1, std::memory_order_release);
+    }
+    for (bool all = false; !all;) {
+        all = true;
+        for (int j = 0; j < kJobs; ++j) {
+            if (r.up_rem[j].load(std::memory_order_acquire) > 0) { all = false; continue; }
+            const int d = r.next_dn[j].fetch_add(1);
+            if (d >= kDown) continue;
+            all = false;
+            pause_for(x, 3, 15, 200);
+            int sum = 0;
+            for (int u = 0; u < kUp; ++u) sum += r.up_val[j * kUp + u];
+            r.dn_val[j * kDown + d] = sum + d;
+            r.dn_hits[j * kDown + d].fetch_add(1);
+        }
+    }
+    pause_for(x, 5, 20, 300); // before leaving
+    if (!r.open.load(std::memory_order_acquire)) g_violations.fetch_add(1);
+    r.inside.fetch_sub(1);
+}
+} // namespace pool_test
+
+// run_dynamic() may return before late workers arrive. None of them may enter the round afterwards, and every chunk is done
+// exactly once by the time it returns, also with run() rounds in between and with workers that never come in time.
+void test_cpu_pool_dynamic() {
+    using namespace pool_test;
+    nc::CpuExpertPool pool(8, {}, 0, late_worker);
+    std::vector<std::unique_ptr<Round>> rounds(16); // Reused, never freed while workers run: a late entry is seen, not a crash.
+    for (auto& r : rounds) r = std::make_unique<Round>();
+    int bad = 0, fixed_bad = 0, alone = 0;
+    for (int n = 0; n < 4000; ++n) {
+        g_mode.store(n >= 3700 ? 1 : 0);
+        if (n % 9 == 4) {
+            std::array<std::atomic<int>, 8> seen{};
+            pool.run([&](uint32_t t) { seen[t].fetch_add(1); });
+            for (const auto& s : seen) fixed_bad += s.load() != 1;
+            continue;
+        }
+        Round& r = *rounds[size_t(n) % rounds.size()];
+        r.calls = 0, r.inside = 0, r.next_up = 0;
+        for (int j = 0; j < kJobs; ++j) r.up_rem[j] = kUp, r.next_dn[j] = 0;
+        for (auto& h : r.up_hits) h = 0;
+        for (auto& h : r.dn_hits) h = 0;
+        r.open.store(true, std::memory_order_release);
+        Round* p = &r;
+        pool.run_dynamic([p](uint32_t t) { work(*p, t); });
+        const bool drained = r.inside.load() == 0;
+        r.open.store(false, std::memory_order_release);
+        bool ok = drained;
+        for (int c = 0; c < kJobs * kUp; ++c) ok &= r.up_hits[c].load() == 1 && r.up_val[c] == 1000 * c + 1;
+        for (int j = 0; j < kJobs; ++j) {
+            int sum = 0;
+            for (int u = 0; u < kUp; ++u) sum += 1000 * (j * kUp + u) + 1;
+            for (int d = 0; d < kDown; ++d) ok &= r.dn_hits[j * kDown + d].load() == 1 && r.dn_val[j * kDown + d] == sum + d;
+        }
+        bad += !ok;
+        alone += n >= 3700 && r.calls.load() == 1;
+    }
+    // Give stragglers time to show up late.
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    std::printf("cpu pool: run_dynamic bad=%d run bad=%d late entries=%d caller-only rounds=%d of 300\n", bad, fixed_bad,
+                g_violations.load(), alone);
+    CHECK(bad == 0 && fixed_bad == 0 && g_violations.load() == 0);
+    CHECK(alone > 0); // Workers 300 us late: the caller finished alone and did not wait for them.
+}
+
 void test_expert_moves() {
     nc::ExpertUse use(2, 4);
     const std::array ids{0, 1, 0, 2}; // Two tokens of two experts.
@@ -960,6 +1318,144 @@ void test_expert_moves() {
     CHECK(moves.empty());
     CHECK(nc::most_used_absent(busy, where) == 4);
     CHECK(nc::most_used_absent(busy, [](int) { return 0; }) == -1);
+}
+
+void test_move_budget() {
+    using B = nc::MoveBudget;
+    B b;
+    const auto step = [](B& x, float h) { x.count(1000, int(h * 1000 + 0.5f)); return x.next(); };
+    CHECK(b.state() == B::Recovery && b.next().moves == 16 && b.next().margin == 0.5f); // No decode yet: the level stays.
+    // A calm h steps down one level at a time: 24 steps out of Recovery, 16 out of Adapt, 32 out of Stable.
+    int steps = 0;
+    for (; b.state() == B::Recovery; ++steps) step(b, 0.8f);
+    CHECK(steps == 24 && b.state() == B::Adapt && b.next().moves == 8);
+    for (steps = 0; b.state() == B::Adapt; ++steps) step(b, 0.8f);
+    CHECK(steps == 16 && b.state() == B::Stable && b.next().moves == 4 && b.next().margin == 1.5f);
+    for (steps = 0; b.state() == B::Stable; ++steps) step(b, 0.8f);
+    CHECK(steps == 32 && b.state() == B::Quiet && b.next().moves == 2 && b.next().margin == 2.0f);
+    for (int i = 0; i < 100; ++i) step(b, 0.8f);
+    CHECK(b.state() == B::Quiet);
+    // One step far below the slow average: Recovery at once, for at least 24 steps.
+    CHECK(step(b, 0.45f).moves == 16 && b.state() == B::Recovery);
+    for (int i = 0; i < 23; ++i) step(b, 0.8f);
+    CHECK(b.state() == B::Recovery);
+    // A fall of h that the fast average follows: by 0.14 it wants Adapt (at once, but not Recovery), by 0.25 Recovery.
+    const auto quiet = [&] { B x; for (int i = 0; i < 300; ++i) step(x, 0.8f); return x; };
+    B c = quiet();
+    CHECK(c.state() == B::Quiet);
+    for (int i = 0; i < 40 && c.state() == B::Quiet; ++i) step(c, 0.66f);
+    CHECK(c.state() == B::Adapt);
+    for (int i = 0; i < 40; ++i) step(c, 0.66f);
+    CHECK(c.state() != B::Recovery);
+    B d = quiet();
+    for (int i = 0; i < 40 && d.state() != B::Recovery; ++i) step(d, 0.55f);
+    CHECK(d.state() == B::Recovery);
+    // A reset or a long prompt: Recovery, clearing stale pending routes and EWMA history.
+    c.count(1000, 100);
+    c.recover();
+    CHECK(c.state() == B::Recovery && c.next().moves == 16);
+    CHECK(step(c, 0.2f).moves == 16 && c.state() == B::Recovery); // Fresh EWMA initialized at 0.2, no stale high slow_.
+    // A spike on the 24th step of Recovery must reset calm_ instead of stepping down to Adapt.
+    B spike_rec;
+    for (int i = 0; i < 23; ++i) step(spike_rec, 0.8f);
+    CHECK(spike_rec.state() == B::Recovery);
+    CHECK(step(spike_rec, 0.45f).moves == 16 && spike_rec.state() == B::Recovery);
+    for (int i = 0; i < 23; ++i) step(spike_rec, 0.8f);
+    CHECK(spike_rec.state() == B::Recovery);
+    step(spike_rec, 0.8f);
+    CHECK(spike_rec.state() == B::Adapt);
+    // Every move of Stable finds an expert far ahead, two steps in a row: one level up, to Adapt and not further. Such steps
+    // are not calm; once the demand is gone the level steps down again.
+    B e = quiet();
+    while (e.state() == B::Quiet) e.demand(2), step(e, 0.8f);
+    CHECK(e.state() == B::Stable);
+    e.demand(4), step(e, 0.8f);
+    CHECK(e.state() == B::Stable);
+    e.demand(4), step(e, 0.8f);
+    CHECK(e.state() == B::Adapt);
+    for (int i = 0; i < 100; ++i) e.demand(8), step(e, 0.8f);
+    CHECK(e.state() == B::Adapt);
+    for (int i = 0; i < 16; ++i) e.demand(3), step(e, 0.8f);
+    CHECK(e.state() == B::Stable);
+    e.demand(3), step(e, 0.8f);
+    CHECK(e.state() == B::Stable); // 3 of 4 is not all of them.
+    // The noise of h on one topic (about 0.07 a step) keeps the budget low.
+    B f;
+    std::mt19937 rng(7);
+    std::uniform_real_distribution<float> noise(-0.12f, 0.12f);
+    int low = 0;
+    for (int i = 0; i < 600; ++i) {
+        step(f, 0.8f + noise(rng));
+        low += i >= 200 && f.state() >= B::Stable;
+    }
+    CHECK(low >= 360);
+
+    // GPU 1 keeps its two moves first; GPU 0 gets the budget's share of the rest.
+    CHECK((nc::move_room(40, true, false, 16, 2) == std::array{16, 0}));
+    CHECK((nc::move_room(40, true, true, 4, 2) == std::array{4, 2}));
+    CHECK((nc::move_room(3, true, true, 16, 2) == std::array{1, 2}));
+    CHECK((nc::move_room(1, true, true, 16, 2) == std::array{0, 1}));
+    CHECK((nc::move_room(0, true, true, 16, 2) == std::array{0, 0}));
+    CHECK((nc::move_room(40, false, true, 16, 2) == std::array{0, 2}));
+
+    // GPU 0's stricter margin is not applied to GPU 1: 4 (5 uses) leads 1 on GPU 0 (3.5) by less than 2.0, but 3 on GPU 1 (0.2)
+    // by more than 0.5.
+    const std::array<int, 6> at{0, 0, 1, 1, -1, -1};
+    const std::array<float, 6> used{9, 3.5f, 9, 0.2f, 5, 0.3f};
+    std::vector<nc::ExpertMove> moves;
+    nc::pick_moves(used, [&](int id) { return at[id]; }, {2, 2}, {2.0f, 0.5f}, moves);
+    CHECK(moves.size() == 1 && moves[0].in == 4 && moves[0].out == 3 && moves[0].gpu == 1);
+    nc::pick_moves(used, [&](int id) { return at[id]; }, {2, 0}, {2.0f, 0.5f}, moves);
+    CHECK(moves.empty());
+    nc::pick_moves(used, [&](int id) { return at[id]; }, {2, 0}, {1.0f, 0.5f}, moves);
+    CHECK(moves.size() == 1 && moves[0].in == 4 && moves[0].out == 1 && moves[0].gpu == 0);
+}
+
+// The scan taken during the LM head, then the pick after copies landed, promotions and refills changed some experts, gives the
+// moves that pick_moves() finds on the new state.
+void test_move_scan() {
+    std::mt19937 rng(11);
+    int same = 0, fallback = 0, differ = 0;
+    nc::MoveScan scan;
+    scan.reserve(400);
+    std::vector<nc::ExpertMove> a, b;
+    for (int iter = 0; iter < 20000; ++iter) {
+        const int n = 40 + int(rng() % 360);
+        std::vector<float> score(static_cast<size_t>(n));
+        std::vector<int> at(static_cast<size_t>(n));
+        for (int i = 0; i < n; ++i) {
+            score[size_t(i)] = rng() % 4 == 0 ? float(rng() % 6) : float(rng() % 1000) / 100.0f; // ties too
+            const unsigned r = rng() % 10;
+            at[size_t(i)] = r < 4 ? 0 : r < 5 ? (iter % 3 ? 1 : 0) : r < 9 ? -1 : -2;
+        }
+        const bool two = iter % 3 != 0;
+        const std::array<int, 2> cap{int(1 + rng() % 16), two ? 2 : 0};
+        const std::array<float, 2> margin{nc::MoveBudget::kLevels[rng() % 4].margin, 0.5f};
+        const int slack = int(rng() % 9);
+        const auto where = [&](int id) { return at[size_t(id)]; };
+        scan.scan(score, where, cap, margin, slack);
+        // What move_experts() does before it picks: copies land, promotions and refills.
+        std::vector<int> touched;
+        for (int k = int(rng() % 12); k-- > 0;) {
+            const int id = int(rng() % unsigned(n));
+            const unsigned r = rng() % 3;
+            at[size_t(id)] = r == 0 ? (two ? int(rng() % 2) : 0) : r == 1 ? -1 : -2;
+            touched.push_back(id);
+        }
+        const std::array<int, 2> room{int(rng() % unsigned(cap[0] + 1)), two ? int(rng() % 3) : 0};
+        nc::pick_moves(score, where, room, margin, a);
+        if (!scan.pick(score, where, touched, room, b)) {
+            ++fallback;
+            continue;
+        }
+        bool eq = a.size() == b.size();
+        for (size_t i = 0; eq && i < a.size(); ++i) eq = a[i].in == b[i].in && a[i].out == b[i].out && a[i].gpu == b[i].gpu;
+        (eq ? same : differ) += 1;
+    }
+    std::printf("move scan: %d same, %d fallbacks, %d different\n", same, fallback, differ);
+    CHECK(differ == 0 && same > 15000);
+    // A pick without a scan, or a second one, falls back.
+    CHECK(!scan.pick(std::vector<float>(4), [](int) { return -1; }, {}, {1, 0}, b));
 }
 
 void test_bucket_partition() {
@@ -1068,9 +1564,18 @@ void test_ordered_bucket_csr() {
 void test_profiler_classes_and_completion() {
     using nc::NemoProfiler;
     using enum nc::LayerProfile::Lane;
-    static_assert(NemoProfiler::classify(1) == NemoProfiler::Decode);
-    static_assert(NemoProfiler::classify(2) == NemoProfiler::Verify);
-    static_assert(NemoProfiler::classify(3) == NemoProfiler::Prefill);
+    using nc::ForwardKind;
+    static_assert(NemoProfiler::classify(ForwardKind::Decode, 1) == NemoProfiler::Decode);
+    static_assert(NemoProfiler::classify(ForwardKind::Verify, 2) == NemoProfiler::Verify);
+    static_assert(NemoProfiler::classify(ForwardKind::Verify, 2) == NemoProfiler::verify(2));
+    static_assert(NemoProfiler::classify(ForwardKind::Verify, 8) == NemoProfiler::verify(8));
+    static_assert(NemoProfiler::verify(8) == NemoProfiler::kClasses - 1);
+    static_assert(NemoProfiler::classify(ForwardKind::Prefill, 1) == NemoProfiler::Prefill);
+    static_assert(NemoProfiler::classify(ForwardKind::Prefill, 2) == NemoProfiler::Prefill);
+    static_assert(NemoProfiler::classify(ForwardKind::Prefill, 3) == NemoProfiler::Prefill);
+    static_assert(NemoProfiler::classify(ForwardKind::Replay, 2) == NemoProfiler::Replay);
+    CHECK(std::string_view(NemoProfiler::name(NemoProfiler::verify(5))) == "verify5");
+    CHECK(std::string_view(NemoProfiler::name(NemoProfiler::Replay)) == "replay");
 
     nc::LayerProfile layer;
     layer.completions({5, 2, 4, -1});
@@ -1316,9 +1821,684 @@ void test_kv_q8() {
     CHECK((10240 - q8.kv_per_token) * 262144 / q8.per_expert == 301);
 }
 
+// ---- DFlash-2 drafter: policies, loader and CPU references (dflash_policy.hpp, dflash_safetensors.hpp) ----
+
+namespace df2t {
+namespace fs = std::filesystem;
+using namespace nc::df2;
+
+const char* kGoodConfig = R"({
+  "architectures": ["DFlash2DraftModel"],
+  "attention_bias": false,
+  "bos_token_id": 1,
+  "dflash_config": {
+    "block_size": 16, "conv_group_size": 16, "conv_kernel_size": 4, "mask_token_id": 999,
+    "selector_rank": 256, "selector_top_k": 32, "tap_mode": "block_readout",
+    "target_layer_ids": [0, 10, 19, 29, 39]
+  },
+  "draft_vocab_size": 262144, "dtype": "bfloat16", "head_dim": 128, "hidden_act": "silu",
+  "hidden_size": 3072, "intermediate_size": 12288, "is_causal": false,
+  "layer_types": ["sliding_attention", "sliding_attention", "sliding_attention", "sliding_attention", "full_attention"],
+  "max_position_embeddings": 1048576, "model_type": "qwen3", "no_rope_layers": [4],
+  "num_attention_heads": 24, "num_hidden_layers": 5, "num_key_value_heads": 8, "num_target_layers": 40,
+  "rms_norm_eps": 1e-06, "rope_parameters": {"rope_theta": 10000.0, "rope_type": "default"},
+  "rope_theta": 10000.0, "sliding_window": 4096, "vocab_size": 262144
+})";
+
+std::string replaced(std::string text, const std::string& from, const std::string& to) {
+    const auto at = text.find(from);
+    CHECK(at != std::string::npos);
+    if (at != std::string::npos) text.replace(at, from.size(), to);
+    return text;
+}
+// The config fails and the message names `field`.
+void rejects(const std::string& text, const std::string& field) {
+    bool threw = false;
+    try {
+        (void)DflashConfig::parse(text);
+    } catch (const std::invalid_argument& e) {
+        threw = std::string(e.what()).find(field) != std::string::npos;
+        if (!threw) std::fprintf(stderr, "  config error without '%s': %s\n", field.c_str(), e.what());
+    }
+    CHECK(threw);
+}
+
+void test_config() {
+    const auto c = DflashConfig::parse(kGoodConfig);
+    CHECK(c.block_size == 16 && c.mask_token_id == 999 && c.hidden_size == 3072 && c.num_key_value_heads == 8);
+    CHECK(c.target_layer_ids == std::vector<int>({0, 10, 19, 29, 39}) && c.no_rope_layers == std::vector<int>{4});
+    CHECK(std::fabs(c.rms_norm_eps - 1e-6) < 1e-12 && c.rope_theta == 10000.0 && !c.is_causal);
+    const std::string g = kGoodConfig;
+    rejects(replaced(g, "\"DFlash2DraftModel\"", "\"Qwen3ForCausalLM\""), "architectures");
+    rejects(replaced(g, "\"num_hidden_layers\": 5", "\"num_hidden_layers\": 6"), "num_hidden_layers");
+    rejects(replaced(g, "\"hidden_size\": 3072", "\"hidden_size\": 4096"), "hidden_size");
+    rejects(replaced(g, "\"intermediate_size\": 12288", "\"intermediate_size\": 8192"), "intermediate_size");
+    rejects(replaced(g, "\"num_target_layers\": 40", "\"num_target_layers\": 48"), "num_target_layers");
+    rejects(replaced(g, "\"vocab_size\": 262144", "\"vocab_size\": 151936"), "vocab_size");
+    rejects(replaced(g, "\"draft_vocab_size\": 262144", "\"draft_vocab_size\": 32000"), "draft_vocab_size");
+    rejects(replaced(g, "\"head_dim\": 128", "\"head_dim\": 64"), "head_dim");
+    rejects(replaced(g, "\"num_attention_heads\": 24", "\"num_attention_heads\": 32"), "num_attention_heads");
+    rejects(replaced(g, "\"num_key_value_heads\": 8", "\"num_key_value_heads\": 6"), "num_key_value_heads");
+    rejects(replaced(g, "\"is_causal\": false", "\"is_causal\": true"), "is_causal");
+    rejects(replaced(g, "\"sliding_window\": 4096", "\"sliding_window\": 2048"), "sliding_window");
+    rejects(replaced(g, "\"no_rope_layers\": [4]", "\"no_rope_layers\": []"), "no_rope_layers");
+    rejects(replaced(g, "\"no_rope_layers\": [4]", "\"no_rope_layers\": [0]"), "no_rope_layers");
+    rejects(replaced(g, "\"full_attention\"]", "\"sliding_attention\"]"), "layer_types");
+    rejects(replaced(g, "\"block_readout\"", "\"mean\""), "tap_mode");
+    rejects(replaced(g, "[0, 10, 19, 29, 39]", "[1, 10, 19, 29, 39]"), "target_layer_ids");
+    rejects(replaced(g, "\"conv_kernel_size\": 4", "\"conv_kernel_size\": 2"), "conv_kernel_size");
+    rejects(replaced(g, "\"conv_group_size\": 16", "\"conv_group_size\": 8"), "conv_group_size");
+    rejects(replaced(g, "\"selector_rank\": 256", "\"selector_rank\": 128"), "selector_rank");
+    rejects(replaced(g, "\"selector_top_k\": 32", "\"selector_top_k\": 16"), "selector_top_k");
+    rejects(replaced(g, "\"block_size\": 16", "\"block_size\": 4"), "block_size");
+    rejects(replaced(g, "\"mask_token_id\": 999", "\"mask_token_id\": 262144"), "mask_token_id");
+    rejects(replaced(g, "\"mask_token_id\": 999", "\"mask_token_id\": -1"), "mask_token_id");
+    rejects(replaced(g, "\"rms_norm_eps\": 1e-06", "\"rms_norm_eps\": 0"), "rms_norm_eps");
+    rejects(replaced(g, "\"rope_theta\": 10000.0, \"sliding", "\"rope_theta\": -1, \"sliding"), "rope_theta");
+    rejects(replaced(g, "\"num_hidden_layers\": 5,", ""), "num_hidden_layers");
+    rejects(replaced(g, "\"hidden_size\": 3072", "\"hidden_size\": \"3072\""), "hidden_size");
+    rejects(replaced(g, "\"num_hidden_layers\": 5", "\"num_hidden_layers\": 5.5"), "num_hidden_layers");
+    rejects("[1, 2]", "top level");
+    rejects("{not json", "not JSON");
+    // rope_theta only inside rope_parameters is fine.
+    const auto nested = DflashConfig::parse(replaced(g, "\"rope_theta\": 10000.0, \"sliding", "\"sliding"));
+    CHECK(nested.rope_theta == 10000.0);
+    // ... or only at the top level.
+    CHECK(DflashConfig::parse(replaced(g, "\"rope_parameters\": {\"rope_theta\": 10000.0, \"rope_type\": \"default\"},", ""))
+              .rope_theta == 10000.0);
+    // The drafter was trained at theta 1e4: another theta, two different thetas, or a scaled RoPE are refused.
+    const std::string top = "\"rope_theta\": 10000.0, \"sliding", nest = "{\"rope_theta\": 10000.0, \"rope_type\"";
+    rejects(replaced(g, top, "\"rope_theta\": 500000.0, \"sliding"), "rope_theta");                 // differs from the nested one
+    rejects(replaced(g, nest, "{\"rope_theta\": 1000000.0, \"rope_type\""), "rope_theta");
+    rejects(replaced(replaced(g, top, "\"rope_theta\": 500000.0, \"sliding"), nest, "{\"rope_theta\": 500000.0, \"rope_type\""),
+            "rope_theta");                                                                             // consistent, but not 1e4
+    rejects(replaced(replaced(g, top, "\"sliding"), nest, "{\"rope_theta\": 500000.0, \"rope_type\""), "rope_theta");
+    rejects(replaced(g, "\"rope_type\": \"default\"", "\"rope_type\": \"yarn\""), "rope_parameters.rope_type");
+    rejects(replaced(g, "\"rope_type\": \"default\"", "\"rope_type\": 1"), "rope_parameters.rope_type");
+    rejects(replaced(g, "\"rope_parameters\": {\"rope_theta\": 10000.0, \"rope_type\": \"default\"}", "\"rope_parameters\": 3"),
+            "rope_parameters");
+    rejects(replaced(g, top, "\"rope_scaling\": {\"type\": \"linear\", \"factor\": 4.0}, " + top), "rope_scaling");
+    rejects(replaced(replaced(g, top, "\"sliding"), "\"rope_parameters\": {\"rope_theta\": 10000.0, \"rope_type\": \"default\"},", ""),
+            "rope_theta");                                                                             // no theta anywhere
+    CHECK(DflashConfig::parse(replaced(g, top, "\"rope_scaling\": null, " + top)).rope_theta == 10000.0);
+    const fs::path real = "D:/llm-models/dflash2/NemoChonk-Nano-95B-A7B-DFlash2/config.json";
+    std::error_code ec;
+    if (fs::is_regular_file(real, ec)) CHECK(DflashConfig::load(real).block_size >= 8);
+}
+
+// A minimal GGUF v3 header: general.alignment first (skipped), then general.architecture.
+void write_gguf(const fs::path& file, const std::string& arch) {
+    std::ofstream o(file, std::ios::binary);
+    const auto u32 = [&](std::uint32_t v) { o.write(reinterpret_cast<const char*>(&v), 4); };
+    const auto u64 = [&](std::uint64_t v) { o.write(reinterpret_cast<const char*>(&v), 8); };
+    const auto str = [&](const std::string& s) { u64(s.size()); o.write(s.data(), std::streamsize(s.size())); };
+    o.write("GGUF", 4);
+    u32(3);
+    u64(0);
+    u64(3);
+    str("general.alignment");
+    u32(4);
+    u32(32);
+    str("tokenizer.ggml.tokens"); // an array of strings before the key
+    u32(9);
+    u32(8);
+    u64(2);
+    str("a");
+    str("bc");
+    str("general.architecture");
+    u32(8);
+    str(arch);
+}
+
+template <class F>
+bool throws(F&& f) {
+    try {
+        f();
+    } catch (const std::exception&) {
+        return true;
+    }
+    return false;
+}
+
+void test_classify() {
+    const fs::path root = fs::temp_directory_path() / ("mofu_df2_classify_" + std::to_string(std::random_device{}()));
+    fs::create_directories(root / "df2");
+    { std::ofstream(root / "df2" / "config.json") << kGoodConfig; }
+    { std::ofstream(root / "df2" / "model.safetensors") << "x"; }
+    fs::create_directories(root / "half");
+    { std::ofstream(root / "half" / "config.json") << kGoodConfig; }
+    write_gguf(root / "mtp.gguf", "nemochonk");
+    write_gguf(root / "mtp2.gguf", "nemochonk");
+    write_gguf(root / "other.gguf", "llama");
+    write_gguf(root / "df.gguf", "dflash");
+    { std::ofstream(root / "random.bin") << "not a model"; }
+
+    const auto dir = classify_nemo_draft(root / "df2");
+    CHECK(dir.kind == NemoDraftKind::Dflash2 && dir.config == root / "df2" / "config.json" &&
+          dir.weights == root / "df2" / "model.safetensors");
+    CHECK(classify_nemo_draft(root / "df2" / "config.json").kind == NemoDraftKind::Dflash2);
+    CHECK(classify_nemo_draft(root / "df2" / "model.safetensors").weights == root / "df2" / "model.safetensors");
+    const auto mtp = classify_nemo_draft(root / "mtp.gguf");
+    CHECK(mtp.kind == NemoDraftKind::Mtp && mtp.weights == root / "mtp.gguf");
+    CHECK(gguf_architecture(root / "mtp.gguf") == std::optional<std::string>("nemochonk"));
+    CHECK(!gguf_architecture(root / "random.bin"));
+    CHECK(throws([&] { (void)classify_nemo_draft(root / "half"); }));          // no weights
+    CHECK(throws([&] { (void)classify_nemo_draft(root / "half" / "config.json"); }));
+    CHECK(throws([&] { (void)classify_nemo_draft(root / "other.gguf"); }));
+    CHECK(throws([&] { (void)classify_nemo_draft(root / "df.gguf"); }));
+    CHECK(throws([&] { (void)classify_nemo_draft(root / "random.bin"); }));
+    CHECK(throws([&] { (void)classify_nemo_draft(root / "missing"); }));
+
+    NemoDraftSpec spec;
+    spec.add(root / "mtp.gguf");
+    spec.add(root / "df2");
+    CHECK(spec.mtp && spec.dflash && !spec.empty());
+    CHECK(throws([&] { spec.add(root / "mtp2.gguf"); }));
+    CHECK(throws([&] { spec.add(root / "df2" / "config.json"); }));
+    NemoDraftSpec only;
+    only.add(root / "df2");
+    CHECK(!only.mtp && only.dflash);
+    // A damaged GGUF header is an error, not "no GGUF".
+    {
+        std::ofstream o(root / "cut.gguf", std::ios::binary);
+        o.write("GGUF\x03\x00\x00\x00", 8);
+    }
+    CHECK(throws([&] { (void)gguf_architecture(root / "cut.gguf"); }));
+    std::error_code ec;
+    fs::remove_all(root, ec);
+}
+
+void test_options() {
+    std::map<std::string, std::string> env;
+    const auto get = [&](const char* key) -> const char* {
+        const auto it = env.find(key);
+        return it == env.end() ? nullptr : it->second.c_str();
+    };
+    auto o = DflashOptions::parse(get);
+    CHECK(o.quant == DraftQuant::Q4_0 && o.head == DraftHead::Shared && o.block == 8 && o.full_ctx == 0);
+    CHECK(o.selector && o.graph && o.pacer && o.conf == 0.0f);
+    CHECK(o.full_cap(8192) == 8192 && o.full_cap(8190) == 8192 && o.full_cap(1) == 16);
+    env = {{"MOFU_NEMO_DF2_QUANT", "q8_0"}, {"MOFU_NEMO_DF2_HEAD", "q4_0"}, {"MOFU_NEMO_DF2_BLOCK", "16"},
+           {"MOFU_NEMO_DF2_FULL_CTX", "1000"}, {"MOFU_NEMO_DF2_SELECTOR", "0"}, {"MOFU_NEMO_DF2_GRAPH", "0"},
+           {"MOFU_NEMO_DF2_PACER", "0"}, {"MOFU_NEMO_DF2_CONF", "0.3"}};
+    o = DflashOptions::parse(get);
+    CHECK(o.quant == DraftQuant::Q8_0 && o.head == DraftHead::Q4_0 && o.block == 16 && o.full_ctx == 1000);
+    CHECK(!o.selector && !o.graph && !o.pacer && std::fabs(o.conf - 0.3f) < 1e-6f);
+    CHECK(o.full_cap(8192) == 1008 && o.full_cap(512) == 512); // a ring below the context, never above it
+    for (const auto& [key, value] : std::vector<std::pair<std::string, std::string>>{
+             {"MOFU_NEMO_DF2_QUANT", "q4_k"}, {"MOFU_NEMO_DF2_HEAD", "q8_0"}, {"MOFU_NEMO_DF2_BLOCK", "1"},
+             {"MOFU_NEMO_DF2_BLOCK", "17"}, {"MOFU_NEMO_DF2_BLOCK", "8x"}, {"MOFU_NEMO_DF2_FULL_CTX", "8"},
+             {"MOFU_NEMO_DF2_SELECTOR", "2"}, {"MOFU_NEMO_DF2_GRAPH", "yes"}, {"MOFU_NEMO_DF2_PACER", "-1"},
+             {"MOFU_NEMO_DF2_CONF", "1.5"}, {"MOFU_NEMO_DF2_CONF", "-0.1"}, {"MOFU_NEMO_DF2_CONF", "abc"}}) {
+        env = {{key, value}};
+        bool named = false;
+        try {
+            (void)DflashOptions::parse(get);
+        } catch (const std::invalid_argument& e) {
+            named = std::string(e.what()).find(key) != std::string::npos;
+        }
+        CHECK(named);
+    }
+}
+
+void test_vram() {
+    const auto L = dflash_layout(DraftQuant::Q4_0, DraftHead::Shared, 8, 8192, 1024, kVocab);
+    CHECK(L.total == dflash_vram_bytes(DraftQuant::Q4_0, DraftHead::Shared, 8, 8192, 1024));
+    CHECK(L.groups_per_kv == 2 && L.attn_parts_swa == 17 && L.attn_parts_full == 33);
+    CHECK(attn_groups_per_kv(16) == 3 && attn_groups_per_kv(2) == 1 && attn_groups_per_kv(6) == 2);
+    // Every region is aligned and inside the arena, in order.
+    const std::size_t regions[] = {L.fc, L.selector, L.hidden_norm, L.norm, L.freqs, L.mask_row, L.swa_k, L.swa_v, L.full_k, L.full_v,
+                                   L.attn_scratch, L.x, L.n, L.dyn, L.y, L.q16, L.act, L.mid, L.logits, L.choice, L.gate, L.step,
+                                   L.flush_act, L.flush_c, L.flush_cq, L.flush_kv, L.taps};
+    for (std::size_t i = 0; i < std::size(regions); ++i) {
+        CHECK(regions[i] % kAlign == 0 && regions[i] < L.total);
+        if (i) CHECK(regions[i] > regions[i - 1]);
+    }
+    // Q4_0 matrices: 786.4 M drafter parameters at 18 / 32 B, plus the Q8_0 selector and F32 vectors.
+    constexpr std::size_t params = std::size_t(kHidden) * kTapWidth +
+                                   kLayers * (std::size_t(kQkvRows) * kHidden + std::size_t(kHidden) * kQRows + 2 * std::size_t(kFF) * kHidden +
+                                              std::size_t(kHidden) * kFF + 2 * std::size_t(kMix) * kHidden);
+    static_assert(params + std::size_t(kSelRank) * kHidden == 787218432); // the design's matrix parameter count
+    CHECK(L.weight_bytes >= params / 32 * 18 + 256 * 3072 / 32 * 34);
+    CHECK(L.weight_bytes < params / 32 * 18 + 256 * 3072 / 32 * 34 + 2 * 1024 * 1024);
+    // FP16 KV: 4 SWA layers x 8 heads x 4112 cells x 128 x 2 B, twice; layer 4: (cap + 16) cells.
+    CHECK(L.swa_v - L.swa_k == align_up(std::size_t(4) * 8 * 4112 * 128 * 2));
+    CHECK(L.full_v - L.full_k == align_up(std::size_t(8) * (8192 + 16) * 128 * 2));
+    // Tap staging FP16 [batch][5][3072]: 30 MiB at 1024.
+    CHECK(dflash_vram_bytes(DraftQuant::Q4_0, DraftHead::Shared, 8, 8192, 1024) -
+              dflash_vram_bytes(DraftQuant::Q4_0, DraftHead::Shared, 8, 8192, 512) == 512 * std::size_t(kTapWidth) * 2);
+    // The Q4_0 head copy: 262144 x 3072 at 18 / 32 B = 432 MiB.
+    CHECK(dflash_vram_bytes(DraftQuant::Q4_0, DraftHead::Q4_0, 8, 8192, 1024) - L.total == 452984832);
+    CHECK(dflash_vram_bytes(DraftQuant::Q8_0, DraftHead::Shared, 8, 8192, 1024) > L.total + 390 * 1000 * 1000);
+    // Longer layer-4 context, wider block: more.
+    CHECK(dflash_vram_bytes(DraftQuant::Q4_0, DraftHead::Shared, 8, 32768, 1024) > L.total + 2 * std::size_t(8) * 24576 * 128 * 2);
+    CHECK(dflash_vram_bytes(DraftQuant::Q4_0, DraftHead::Shared, 16, 8192, 1024) > L.total);
+    CHECK(throws([] { (void)dflash_layout(DraftQuant::Q4_0, DraftHead::Shared, 1, 8192, 1024, kVocab); }));
+    CHECK(throws([] { (void)dflash_layout(DraftQuant::Q4_0, DraftHead::Shared, 8, 8190, 1024, kVocab); }));
+    // Total at ctx 8K, batch 1024 near the design's ~0.6 GB for Q4_0 + shared head.
+    CHECK(L.total > 520u * 1000 * 1000 && L.total < 640u * 1000 * 1000);
+    // Selector scratch of a row: 1024 run maxima, 32 tokens, 32 logits and the not-finite flag.
+    CHECK(choice_stride(kVocab) == 1024 + 2 * 32 + 1);
+    CHECK(L.gate - L.choice == align_up(7 * choice_stride(kVocab) * sizeof(float)));
+}
+
+// A context flush of `rows` rows at `pos` into a ring of `cap` cells, in launches of flush_rows(cap) rows as df2_flush() issues
+// them: no launch writes a cell twice (the kernel's waves would race), and the ring ends as with one store per row in order.
+void test_flush_rows() {
+    CHECK(flush_rows(16) == 16 && flush_rows(32) == 32 && flush_rows(48) == 48 && flush_rows(64) == 64);
+    CHECK(flush_rows(4096) == kFlushRows && flush_rows(8192) == kFlushRows && flush_rows(0) == 1);
+    for (const std::uint32_t cap : {16u, 32u, 48u, 64u, 4096u}) {
+        const int each = flush_rows(cap);
+        CHECK(each <= int(cap) && each <= kFlushRows);
+        for (const int rows : {1, 16, 17, 33, 49, 64, 65, 127, 300})
+            for (const int pos : {0, 5, 15, 16, 4095}) {
+                std::vector<int> sequential(cap, -1), launched(cap, -1);
+                for (int m = 0; m < rows; ++m) sequential[std::size_t((pos + m) % int(cap))] = pos + m;
+                bool race = false;
+                for (int done = 0; done < rows; done += each) {
+                    const int n = std::min(each, rows - done);
+                    std::vector<char> hit(cap, 0);
+                    for (int m = 0; m < n; ++m) {
+                        const auto cell = std::size_t((pos + done + m) % int(cap));
+                        race = race || hit[cell];
+                        hit[cell] = 1;
+                        launched[cell] = pos + done + m;
+                    }
+                }
+                CHECK(!race);
+                CHECK(launched == sequential);
+            }
+    }
+    // A single launch of 64 rows into 16 cells would write every cell four times.
+    std::vector<int> writes(16, 0);
+    for (int m = 0; m < 64; ++m) ++writes[std::size_t(m % 16)];
+    CHECK(*std::max_element(writes.begin(), writes.end()) == 4);
+}
+
+void test_window() {
+    NemoDraftWindow w;
+    CHECK(std::fabs(w.verify_ms(1) - 15.4) < 1e-9 && std::fabs(w.verify_ms(8) - 15.4 * 3.25) < 1e-9);
+    const std::array<float, 7> sure{0.99f, 0.99f, 0.99f, 0.99f, 0.99f, 0.99f, 0.99f};
+    const std::array<float, 7> weak{0.05f, 0.05f, 0.05f, 0.05f, 0.05f, 0.05f, 0.05f};
+    CHECK(w.choose(sure, 7) == 7);
+    CHECK(w.choose(sure, 3) == 3);
+    CHECK(w.choose(weak, 7) == 0);
+    CHECK(w.choose(weak, 7, true) >= 1);
+    CHECK(w.choose(std::span<const float>(sure.data(), 0), 7) == 0);
+    // Expected tokens of k drafts.
+    CHECK(std::fabs(w.expected(sure, 0) - 1.0) < 1e-9);
+    CHECK(w.expected(sure, 3) > 3.5 && w.expected(sure, 3) < 4.0);
+    // Calibration: drafts at 0.9 that always fail pull the estimate down until nothing is drafted.
+    const std::array<float, 7> claim{0.9f, 0.9f, 0.9f, 0.9f, 0.9f, 0.9f, 0.9f};
+    const unsigned before = w.choose(claim, 7);
+    CHECK(before >= 3);
+    for (int i = 0; i < 200; ++i) w.observe(claim, 0);
+    CHECK(w.choose(claim, 7) < before);
+    CHECK(w.calibrated(0.9f) < 0.35f); // (0 + 16 * 0.9) / (33 + 16)
+    w.reset();
+    CHECK(w.choose(claim, 7) == before);
+    // Costs: a slow verify narrows the window; the table survives reset().
+    for (int i = 0; i < 200; ++i) w.observe_verify(8, 400.0);
+    CHECK(std::fabs(w.verify_ms(8) - 400.0) < 1.0);
+    CHECK(w.choose(sure, 7) < 7);
+    w.observe_draft(1.0);
+    CHECK(w.draft_ms() < NemoDraftWindow::kSeedDraftMs);
+    w.observe_verify(0, 10.0);
+    w.observe_verify(3, -1.0);
+    CHECK(std::fabs(w.verify_ms(3) - 15.4 * 1.65) < 1e-9);
+    // Fixed confidence: running product.
+    const std::array<float, 4> p{0.9f, 0.8f, 0.5f, 0.9f};
+    CHECK(NemoDraftWindow::by_confidence(p, 4, 0.5f) == 2); // 0.9, 0.72, 0.36 < 0.5
+    CHECK(NemoDraftWindow::by_confidence(p, 1, 0.1f) == 1);
+    CHECK(NemoDraftWindow::by_confidence(p, 4, 0.95f) == 0);
+    CHECK(NemoDraftWindow::by_confidence(p, 4, 0.01f) == 4);
+}
+
+void test_pacer() {
+    using Arm = NemoDraftPacer::Arm;
+    // Two arms: DF2 at 2 tokens / 20 ms beats plain at 1 / 15 ms.
+    NemoDraftPacer p(false, true);
+    CHECK(p.arms() == 2 && !p.available(Arm::Mtp));
+    auto run = [&](int rounds, double df2_rate, double plain_rate, double mtp_rate = 0) {
+        std::array<int, 3> used{};
+        for (int i = 0; i < rounds; ++i) {
+            const Arm a = p.choose();
+            ++used[a];
+            const double rate = a == Arm::Df2 ? df2_rate : a == Arm::Mtp ? mtp_rate : plain_rate;
+            p.record(a, 2, 2.0 / rate);
+        }
+        return used;
+    };
+    auto used = run(200, 0.1, 1.0 / 15);
+    CHECK(p.current() == Arm::Df2);
+    CHECK(used[Arm::Df2] > 150 && used[Arm::Plain] >= NemoDraftPacer::kWarm);
+    // The text turns: DF2 drops to half of plain. The pacer leaves it at once and only tries it again on trials.
+    used = run(400, 1.0 / 30, 1.0 / 15);
+    CHECK(p.current() == Arm::Plain);
+    CHECK(used[Arm::Plain] > 300);
+    CHECK(p.pause() == NemoDraftPacer::kLongPause); // 16 -> 32 -> 64 after failed trials
+    // Trials keep coming at the long pause: about one 4-round trial each 64 plain rounds.
+    used = run(680, 1.0 / 30, 1.0 / 15);
+    CHECK(used[Arm::Df2] >= 30 && used[Arm::Df2] <= 60);
+    // DF2 recovers: the next trial wins (the pause resets, then grows again while plain trials lose).
+    used = run(200, 0.2, 1.0 / 15);
+    CHECK(p.current() == Arm::Df2 && used[Arm::Df2] > 100);
+    // restart(): rates forgotten, warm-up again.
+    p.restart();
+    CHECK(p.rounds(Arm::Df2) == 0 && p.choose() == Arm::Df2);
+
+    // Three arms: MTP best.
+    NemoDraftPacer q(true, true);
+    CHECK(q.arms() == 3);
+    std::array<int, 3> used3{};
+    for (int i = 0; i < 300; ++i) {
+        const Arm a = q.choose();
+        ++used3[a];
+        const double rate = a == Arm::Df2 ? 0.08 : a == Arm::Mtp ? 0.12 : 1.0 / 15;
+        q.record(a, 2, 2.0 / rate);
+    }
+    CHECK(q.current() == Arm::Mtp && used3[Arm::Mtp] > 200 && used3[Arm::Plain] >= 4 && used3[Arm::Df2] >= 4);
+    // Disabled: always the drafting arm (DF2 first), never records.
+    NemoDraftPacer off(true, true, false);
+    for (int i = 0; i < 20; ++i) {
+        CHECK(off.choose() == Arm::Df2);
+        off.record(Arm::Df2, 1, 100.0);
+    }
+    CHECK(off.rounds(Arm::Df2) == 0);
+    // Bad timings are ignored.
+    NemoDraftPacer r(false, true);
+    r.record(Arm::Df2, 3, 0.0);
+    r.record(Arm::Df2, 3, std::numeric_limits<double>::infinity());
+    CHECK(r.rounds(Arm::Df2) == 0);
+}
+
+void test_conv4() {
+    constexpr int E = 32, rows = 6, groups = E / kConvGroup; // 2 groups of 16
+    std::mt19937 rng(5);
+    std::uniform_real_distribution<float> u(-1, 1);
+    std::vector<float> v(rows * E), dyn(rows * 2 * kConvTaps * groups), base(2 * kConvTaps * E), out(rows * E);
+    for (auto& f : v) f = u(rng);
+    for (auto& f : dyn) f = u(rng);
+    for (auto& f : base) f = u(rng);
+    for (int side = 0; side < 2; ++side) {
+        conv4_ref(v.data(), dyn.data(), base.data(), side, rows, E, out.data());
+        for (int b = 0; b < rows; ++b)
+            for (int i = 0; i < E; ++i) {
+                double want = 0;
+                for (int t = 0; t < 4 && t <= b; ++t)
+                    want += (double(base[(side * 4 + t) * E + i]) + dyn[(b * 8 + side * 4 + t) * groups + i / 16]) * v[(b - t) * E + i];
+                CHECK(std::fabs(want - out[b * E + i]) < 1e-5);
+            }
+    }
+    // Tap 0 = identity (base 1 at [s][0], nothing else) leaves the row as it is.
+    std::fill(base.begin(), base.end(), 0.0f);
+    std::fill(dyn.begin(), dyn.end(), 0.0f);
+    for (int i = 0; i < E; ++i) base[i] = 1.0f;
+    conv4_ref(v.data(), dyn.data(), base.data(), 0, rows, E, out.data());
+    CHECK(out == v);
+}
+
+void test_top32() {
+    std::mt19937 rng(11);
+    std::uniform_int_distribution<int> small(0, 40); // many ties
+    std::vector<float> logits(5000);
+    for (auto& f : logits) f = float(small(rng)) * 0.25f;
+    logits[4999] = 100.0f;
+    logits[17] = -1e30f;
+    std::array<std::int32_t, 32> tok{};
+    std::array<float, 32> val{};
+    selector_top32_ref(logits.data(), int(logits.size()), tok.data(), val.data());
+    std::vector<int> order(logits.size());
+    std::iota(order.begin(), order.end(), 0);
+    std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return logits[a] > logits[b]; });
+    for (int j = 0; j < 32; ++j) {
+        CHECK(tok[j] == order[j]);
+        CHECK(val[j] == logits[order[j]]);
+    }
+    CHECK(tok[0] == 4999);
+    // Negative values order correctly too.
+    std::vector<float> neg = {-3.0f, -1.0f, -2.0f, -1.0f};
+    std::array<std::int32_t, 32> t4{};
+    std::array<float, 32> v4{};
+    selector_top32_ref(neg.data(), 4, t4.data(), v4.data());
+    CHECK(t4[0] == 1 && t4[1] == 3 && t4[2] == 2 && t4[3] == 0);
+}
+
+void test_quant() {
+    namespace kq = rdna4::kernels;
+    std::mt19937 rng(3);
+    std::normal_distribution<float> n(0, 0.02f);
+    constexpr int K = 256;
+    std::vector<float> x(K);
+    for (auto& f : x) f = n(rng);
+    x[5] = 0.3f;   // the largest magnitude of block 0 is positive
+    x[40] = -0.5f; // and of block 1 negative
+    // Q4_0: 18 B a block; the GGML reference dequantizer (= slices.hpp layout) gives (q - 8) * d.
+    std::vector<std::uint8_t> q4(kq::row_bytes(kq::QType::Q4_0, K));
+    CHECK(q4.size() == K / 32 * 18);
+    quantize_row_q4_0(x.data(), K, q4.data());
+    std::vector<double> y(K);
+    CHECK(kq::dequantize_row(kq::QType::Q4_0, q4.data(), y.data(), K));
+    for (int b = 0; b < K / 32; ++b) {
+        float amax = 0, mx = 0;
+        for (int j = 0; j < 32; ++j)
+            if (std::fabs(x[b * 32 + j]) > amax) amax = std::fabs(x[b * 32 + j]), mx = x[b * 32 + j];
+        const float d = kq::fp16_to_fp32(kq::fp32_to_fp16(mx / -8));
+        for (int j = 0; j < 32; ++j) {
+            const int q = std::clamp(int(std::floor(x[b * 32 + j] / d + 8.5f)), 0, 15);
+            CHECK(std::fabs(y[b * 32 + j] - double(d) * (q - 8)) < 1e-9);
+            CHECK(std::fabs(y[b * 32 + j] - x[b * 32 + j]) <= std::fabs(d) * 0.5001 + 1e-7 || q == 0 || q == 15);
+        }
+    }
+    // The largest magnitude maps exactly to -8 * d (nibble 0).
+    CHECK(std::fabs(y[5] - 0.3) < 1e-3 && std::fabs(y[40] + 0.5) < 2e-3);
+    // Byte layout: byte j of a block = q[j] | q[j + 16] << 4, scale first (little-endian FP16).
+    {
+        std::array<float, 32> ramp{};
+        for (int j = 0; j < 32; ++j) ramp[j] = float(j % 16 - 8); // max |.| = -8 -> d = 1
+        kq::BlockQ4_0 blk{};
+        quantize_row_q4_0(ramp.data(), 32, &blk);
+        CHECK(kq::fp16_to_fp32(blk.d) == 1.0f);
+        for (int j = 0; j < 16; ++j) CHECK(blk.qs[j] == std::uint8_t((j % 16) | (j % 16) << 4));
+        std::array<std::uint8_t, 18> raw{};
+        std::memcpy(raw.data(), &blk, 18);
+        CHECK(raw[0] == 0x00 && raw[1] == 0x3c && raw[2] == 0x00 && raw[17] == 0xff);
+    }
+    // Q8_0: 34 B a block; amax maps to +-127.
+    std::vector<std::uint8_t> q8(kq::row_bytes(kq::QType::Q8_0, K));
+    CHECK(q8.size() == K / 32 * 34);
+    quantize_row_q8_0(x.data(), K, q8.data());
+    CHECK(kq::dequantize_row(kq::QType::Q8_0, q8.data(), y.data(), K));
+    double err = 0, norm = 0;
+    for (int i = 64; i < K; ++i) err += (y[i] - x[i]) * (y[i] - x[i]), norm += double(x[i]) * x[i]; // blocks without outliers
+    CHECK(std::sqrt(err / norm) < 0.01);
+    const auto* b1 = reinterpret_cast<const kq::BlockQ8_0*>(q8.data()) + 1;
+    CHECK(b1->qs[8] == -127);
+    // Codebook rows: the same rule, int8 and scales apart (272 B a row).
+    std::array<std::int8_t, kSelRank> cq{};
+    std::array<std::uint16_t, kSelRank / 32> cd{};
+    quantize_codebook_row_q8(x.data(), cq.data(), cd.data());
+    for (int b = 0; b < kSelRank / 32; ++b) {
+        const auto* blk = reinterpret_cast<const kq::BlockQ8_0*>(q8.data()) + b;
+        CHECK(cd[b] == blk->d);
+        CHECK(std::memcmp(cq.data() + b * 32, blk->qs, 32) == 0);
+    }
+    static_assert(kSelRank + kSelRank / 32 * 2 == 272);
+    // From BF16 rows.
+    std::vector<std::uint16_t> bf(2 * 64);
+    for (std::size_t i = 0; i < bf.size(); ++i) {
+        const float f = float(int(i) - 64) / 32.0f;
+        std::uint32_t bits;
+        std::memcpy(&bits, &f, 4);
+        bf[i] = std::uint16_t(bits >> 16);
+    }
+    std::vector<std::uint8_t> rows(2 * kq::row_bytes(kq::QType::Q8_0, 64));
+    quantize_bf16_rows(kq::QType::Q8_0, bf.data(), 2, 64, rows.data());
+    std::vector<double> back(64);
+    CHECK(kq::dequantize_row(kq::QType::Q8_0, rows.data() + rows.size() / 2, back.data(), 64));
+    CHECK(std::fabs(back[63] - 63.0 / 32) < 0.02);
+    CHECK(bf16_to_f32(0x3f80) == 1.0f && bf16_to_f32(0xc000) == -2.0f);
+    // A NaN or infinite weight is refused, not turned into integers.
+    const auto refuses = [](auto&& f) {
+        try {
+            f();
+        } catch (const std::runtime_error&) {
+            return true;
+        }
+        return false;
+    };
+    for (const float bad : {std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity(),
+                            -std::numeric_limits<float>::infinity()}) {
+        auto y2 = x;
+        y2[37] = bad;
+        CHECK(refuses([&] { quantize_row_q4_0(y2.data(), K, q4.data()); }));
+        CHECK(refuses([&] { quantize_row_q8_0(y2.data(), K, q8.data()); }));
+        CHECK(refuses([&] { quantize_codebook_row_q8(y2.data(), cq.data(), cd.data()); }));
+    }
+    CHECK(!finite_bits(bf16_to_f32(0x7f80)) && !finite_bits(bf16_to_f32(0xffc1)) && finite_bits(bf16_to_f32(0x7f7f)));
+    auto bad_rows = bf;
+    bad_rows[70] = 0x7fc0; // BF16 NaN in row 1
+    CHECK(refuses([&] { quantize_bf16_rows(kq::QType::Q8_0, bad_rows.data(), 2, 64, rows.data()); }));
+    CHECK(refuses([&] { quantize_bf16_rows(kq::QType::Q4_0, bad_rows.data(), 2, 64, rows.data()); }));
+    quantize_bf16_rows(kq::QType::Q8_0, bf.data(), 2, 64, rows.data()); // finite rows still pass
+}
+
+// A safetensors image with the given header JSON and data bytes.
+std::vector<std::uint8_t> image(const std::string& header, std::size_t data) {
+    std::vector<std::uint8_t> out(8 + header.size() + data, 0);
+    std::uint64_t n = header.size();
+    for (int i = 0; i < 8; ++i) out[std::size_t(i)] = std::uint8_t(n >> (8 * i));
+    std::memcpy(out.data() + 8, header.data(), header.size());
+    return out;
+}
+
+void test_safetensors() {
+    const std::string h = R"({"__metadata__":{"format":"pt"},"a":{"dtype":"BF16","shape":[2,3],"data_offsets":[0,12]},)"
+                          R"("b":{"dtype":"F32","shape":[2],"data_offsets":[12,20]}})";
+    const auto ok = parse_safetensors_header(image(h, 20));
+    CHECK(ok.tensors.size() == 2 && ok.data_offset == 8 + h.size());
+    CHECK(ok.tensors.at("a").shape == std::vector<std::int64_t>({2, 3}) && ok.tensors.at("a").end == 12);
+    CHECK(ok.tensors.at("b").dtype == "F32" && ok.tensors.at("b").elements() == 2);
+    // Damaged files.
+    CHECK(throws([&] { (void)parse_safetensors_header(image(h, 19)); }));                  // data shorter than the ranges
+    CHECK(throws([] { (void)parse_safetensors_header(std::vector<std::uint8_t>(5)); }));    // no length
+    {
+        auto big = image(h, 20);
+        big[7] = 0x10; // header length far beyond the file
+        CHECK(throws([&] { (void)parse_safetensors_header(big); }));
+    }
+    CHECK(throws([] { (void)parse_safetensors_header(image(R"({"a":{"dtype":"BF16","shape":[2,3],"data_offsets":[0,10]}})", 12)); }));
+    CHECK(throws([] { (void)parse_safetensors_header(image(R"({"a":{"dtype":"Q4","shape":[2],"data_offsets":[0,2]}})", 2)); }));
+    CHECK(throws([] { (void)parse_safetensors_header(image(R"({"a":{"dtype":"BF16","shape":[-2],"data_offsets":[0,4]}})", 4)); }));
+    CHECK(throws([] { (void)parse_safetensors_header(image(R"({"a":{"dtype":"BF16","shape":[2],"data_offsets":[4,0]}})", 4)); }));
+    CHECK(throws([] { (void)parse_safetensors_header(image(R"({"a":{"dtype":"BF16","shape":[2]}})", 4)); }));
+    CHECK(throws([] { (void)parse_safetensors_header(image(R"({"a":[1,2]})", 4)); }));
+    CHECK(throws([] { (void)parse_safetensors_header(image("{oops", 4)); }));
+    // The data section must be the tensors back to back: no overlap, no gap, nothing after the last, BF16 at even offsets.
+    // Headers padded to an even length (JSON whitespace), so BF16 at even data offsets is aligned unless a test wants otherwise.
+    const auto rejects_st = [](std::string header, std::size_t data, const std::string& why, bool even = true) {
+        if (even && header.size() % 2) header += ' ';
+        bool named = false;
+        try {
+            (void)parse_safetensors_header(image(header, data));
+        } catch (const std::invalid_argument& e) {
+            named = std::string(e.what()).find(why) != std::string::npos;
+            if (!named) std::fprintf(stderr, "  safetensors error without '%s': %s\n", why.c_str(), e.what());
+        }
+        CHECK(named);
+    };
+    rejects_st(R"({"a":{"dtype":"BF16","shape":[2],"data_offsets":[0,4]},"b":{"dtype":"BF16","shape":[2],"data_offsets":[0,4]}})", 4,
+               "overlap"); // two tensors on the same bytes
+    rejects_st(R"({"a":{"dtype":"BF16","shape":[4],"data_offsets":[0,8]},"b":{"dtype":"BF16","shape":[2],"data_offsets":[4,8]}})", 8,
+               "overlap"); // one inside the other
+    rejects_st(R"({"a":{"dtype":"BF16","shape":[2],"data_offsets":[0,4]},"b":{"dtype":"BF16","shape":[2],"data_offsets":[6,10]}})", 10,
+               "gap");
+    rejects_st(R"({"a":{"dtype":"BF16","shape":[2],"data_offsets":[2,6]}})", 6, "gap");                     // not from 0
+    rejects_st(R"({"a":{"dtype":"BF16","shape":[2],"data_offsets":[0,4]}})", 6, "data section");            // bytes after the last
+    rejects_st(R"({"a":{"dtype":"U8","shape":[1],"data_offsets":[0,1]},"b":{"dtype":"BF16","shape":[2],"data_offsets":[1,5]}})", 5,
+               "odd"); // BF16 at an odd offset in the data
+    {
+        // An odd header length puts BF16 at offset 0 of the data on an odd file offset.
+        std::string odd = R"({"a":{"dtype":"BF16","shape":[2],"data_offsets":[0,4]}})";
+        if ((8 + odd.size()) % 2 == 0) odd += ' ';
+        rejects_st(odd, 4, "odd", false);
+        odd += ' ';
+        CHECK(parse_safetensors_header(image(odd, 4)).tensors.size() == 1);
+    }
+    // The drafter contract: 81 tensors, BF16, exact shapes.
+    const auto expected = nemo_df2_expected_tensors();
+    CHECK(expected.size() == 81);
+    SafeTensorsHeader full;
+    std::size_t at = 0;
+    for (const auto& e : expected) {
+        SafeTensorInfo t{"BF16", e.shape, at, 0};
+        t.end = at + t.elements() * 2;
+        at = t.end;
+        full.tensors.emplace(e.name, t);
+    }
+    validate_nemo_df2(full); // no throw
+    auto wrong = full;
+    wrong.tensors["layers.2.self_attn.k_proj.weight"].shape = {3072, 1024};
+    CHECK(throws([&] { validate_nemo_df2(wrong); }));
+    wrong = full;
+    wrong.tensors["norm.weight"].dtype = "F32";
+    CHECK(throws([&] { validate_nemo_df2(wrong); }));
+    wrong = full;
+    wrong.tensors.erase("candidate_selector.successor_codebook");
+    CHECK(throws([&] { validate_nemo_df2(wrong); }));
+    wrong = full;
+    wrong.tensors["extra.weight"] = {"BF16", {1}, 0, 2};
+    CHECK(throws([&] { validate_nemo_df2(wrong); }));
+    // Through a mapped temporary file.
+    const fs::path file = fs::temp_directory_path() / ("mofu_df2_st_" + std::to_string(std::random_device{}()) + ".safetensors");
+    {
+        auto bytes = image(h, 20);
+        bytes[8 + h.size()] = 0x80; // a[0] = BF16 0x3f80 little-endian
+        bytes[8 + h.size() + 1] = 0x3f;
+        std::ofstream(file, std::ios::binary).write(reinterpret_cast<const char*>(bytes.data()), std::streamsize(bytes.size()));
+    }
+    {
+        MappedReadOnly m(file);
+        CHECK(m.size() == 8 + h.size() + 20);
+        const auto hdr = parse_safetensors_header(m.bytes());
+        std::uint16_t first = 0;
+        std::memcpy(&first, m.data() + hdr.data_offset + hdr.tensors.at("a").begin, 2);
+        CHECK(bf16_to_f32(first) == 1.0f);
+        MappedReadOnly moved = std::move(m);
+        CHECK(moved.size() == 8 + h.size() + 20 && m.data() == nullptr);
+        CHECK(throws([&] { DflashWeights w(file); })); // not the drafter
+    }
+    std::error_code ec;
+    fs::remove(file, ec);
+    CHECK(throws([] { MappedReadOnly m("Z:/no/such/file.safetensors"); }));
+    // The real drafter's header, when present (only the header pages are touched).
+    const fs::path real = "D:/llm-models/dflash2/NemoChonk-Nano-95B-A7B-DFlash2/model.safetensors";
+    if (fs::is_regular_file(real, ec)) {
+        DflashWeights w(real);
+        CHECK(w.header().tensors.size() == 81 && w.elements("fc.weight") == std::size_t(kHidden) * kTapWidth);
+    }
+}
+
+} // namespace df2t
+
+void test_df2_policies() {
+    df2t::test_config();
+    df2t::test_classify();
+    df2t::test_options();
+    df2t::test_vram();
+    df2t::test_flush_rows();
+    df2t::test_window();
+    df2t::test_pacer();
+    df2t::test_conv4();
+    df2t::test_top32();
+    df2t::test_quant();
+    df2t::test_safetensors();
+}
+
 } // namespace
 
 int main() {
+    test_df2_policies();
     test_kv_q8();
     test_indexer_topk_select();
     test_exact_zero_neuron_scan();
@@ -1326,7 +2506,11 @@ int main() {
     test_variable_expert_pool_accounting();
     test_prefill_peer_policy();
     test_pinned_experts();
+    test_host_pages();
+    test_cpu_pool_dynamic();
     test_expert_moves();
+    test_move_budget();
+    test_move_scan();
     test_bucket_partition();
     test_adaptive_prefill_stream();
     test_draft_expert_ranking();
@@ -1338,6 +2522,9 @@ int main() {
     test_peer_q8_parity();
     test_scheduler();
     test_gemm_nt();
+    test_gemvn();
+    test_verify_expert_rows();
+    test_verify_policy();
     test_decode_pair_expert();
     test_expert_major();
     test_mxfp4_isa_parity();

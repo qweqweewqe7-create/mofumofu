@@ -512,6 +512,24 @@ void api_tests() {
     for (const auto* bad : {R"(,"reasoning_effort":"huge")", R"(,"reasoning_effort":1)", R"(,"reasoning_effort":[])"})
         REQUIRE(std::get<HttpResponse>(prepare(bad)).status == 400);
 
+    // Without thoughts the prompt opens the answer, unless the model has to be free to call a tool (#7).
+    const std::string schema = R"(,"response_format":{"type":"json_schema","json_schema":{"name":"r","strict":true,"schema":
+        {"type":"object","properties":{"n":{"type":"integer"}},"required":["n"],"additionalProperties":false}}})";
+    for (const std::string none : {R"(,"reasoning_effort":"none")", R"(,"reasoning_effort":0)", R"(,"chat_template_kwargs":{"enable_thinking":false})"}) {
+        REQUIRE(shown(none).ends_with("level: 0" + end + "<|message_user|><|content_text|>hi" + end + say));
+        request = accepted(prepare(none));
+        answer = complete(request, "답" + end + stop);
+        REQUIRE(answer.content == "답" && answer.reasoning == "(none)" && answer.finish == "stop");
+        request = accepted(prepare(none + schema));
+        REQUIRE(request.generation.json_closing_tokens == Ids{t_end});
+        for (const bool streamed : {false, true}) {
+            answer = streamed ? stream(request, R"({"n":7})" + end) : complete(request, R"({"n":7})" + end);
+            REQUIRE(answer.content == R"({"n":7})" && answer.reasoning == (streamed ? "" : "(none)") && answer.finish == "stop");
+        }
+        REQUIRE(shown(none + ",\"tools\":" + json::serialize(Value(Value::Array(weather_tools())))).ends_with("hi" + end));
+    }
+    REQUIRE(!shown(R"(,"reasoning_effort":0.01)").ends_with(say));
+
     // Tools, free and demanded.
     const std::string tools = ",\"tools\":" + json::serialize(Value(Value::Array(weather_tools())));
     const auto call = model + "get_weather" + json_call + R"({"name":"get_weather","args":{"city":"Oslo"}})" + end;

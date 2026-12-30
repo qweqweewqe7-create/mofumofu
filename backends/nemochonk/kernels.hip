@@ -6,6 +6,8 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <stdexcept>
+#include <string>
 #include <type_traits>
 
 namespace nc {
@@ -450,12 +452,38 @@ __global__ __launch_bounds__(128) void k_dense_gemv_m1_4row(
                                      y + size_t(blockIdx.y) * w.N, row, add, clamp);
 }
 
-template<bool Q8, bool Activate = false>
-__global__ __launch_bounds__(128) void k_dense_gemv_m2_4row(
+// Tokens rows share every weight load. dense_gemv_4row keeps one accumulator chain a token in the M = 1 order, so each row is
+// bit for bit what k_dense_gemv_m1_4row gives it.
+template<bool Q8, int Tokens, bool Activate = false>
+__global__ __launch_bounds__(128) void k_dense_gemv_mN_4row(
     DenseView w, const float* x, float* y, bool add, float clamp) {
     const int row = 16 * blockIdx.x + 4 * (threadIdx.x >> 5);
-    if (row < w.N) dense_gemv_4row<Q8, 2, Activate>(w, x, y, row, add, clamp);
+    if (row < w.N) dense_gemv_4row<Q8, Tokens, Activate>(w, x, y, row, add, clamp);
 }
+
+static void require_rows(int M, const char* what) {
+    if (M < 1 || M > kVerifyMax)
+        throw std::invalid_argument(std::string("NemoChonk ") + what + ": " + std::to_string(M) + " rows (1.." +
+                                    std::to_string(kVerifyMax) + ")");
+}
+
+// Explicit widths only: a width without its own instantiation must never fall back to the one-row kernel.
+template<bool Q8, bool Activate>
+static void launch_dense_rows(hipStream_t stream, DenseView w, const float* x, float* y, int M, bool add, float clamp) {
+    const int blocks = (w.N + 15) / 16;
+    switch (M) {
+    case 2: k_dense_gemv_mN_4row<Q8, 2, Activate><<<blocks, 128, 0, stream>>>(w, x, y, add, clamp); return;
+    case 3: k_dense_gemv_mN_4row<Q8, 3, Activate><<<blocks, 128, 0, stream>>>(w, x, y, add, clamp); return;
+    case 4: k_dense_gemv_mN_4row<Q8, 4, Activate><<<blocks, 128, 0, stream>>>(w, x, y, add, clamp); return;
+    case 5: k_dense_gemv_mN_4row<Q8, 5, Activate><<<blocks, 128, 0, stream>>>(w, x, y, add, clamp); return;
+    case 6: k_dense_gemv_mN_4row<Q8, 6, Activate><<<blocks, 128, 0, stream>>>(w, x, y, add, clamp); return;
+    case 7: k_dense_gemv_mN_4row<Q8, 7, Activate><<<blocks, 128, 0, stream>>>(w, x, y, add, clamp); return;
+    case 8: k_dense_gemv_mN_4row<Q8, 8, Activate><<<blocks, 128, 0, stream>>>(w, x, y, add, clamp); return;
+    default: break;
+    }
+    require_rows(M == 1 ? 0 : M, "dense rows"); // M == 1 has its own kernel.
+}
+static_assert(kVerifyMax == 8, "add instantiations to launch_dense_rows and launch_dense_multi");
 
 template<int Tokens>
 __global__ __launch_bounds__(128) void k_dense_gemv_multi(Multi multi, const float* x) {
@@ -582,11 +610,10 @@ __global__ __launch_bounds__(128) void k_dense_gemm_wmma(
 }
 
 void launch_dense(hipStream_t stream, DenseView w, const float* x, float* y, int M, bool add) {
-    if (M == 2 && w.K % 8 == 0) {
-        if (w.kind == DenseKind::Q8)
-            k_dense_gemv_m2_4row<true><<<(w.N + 15) / 16, 128, 0, stream>>>(w, x, y, add, 0.f);
-        else
-            k_dense_gemv_m2_4row<false><<<(w.N + 15) / 16, 128, 0, stream>>>(w, x, y, add, 0.f);
+    // Verification widths read every weight once. Q8 rows equal the M = 1 kernel's bit for bit.
+    if (M >= 2 && M <= kVerifyMax && w.K % 8 == 0) {
+        if (w.kind == DenseKind::Q8) launch_dense_rows<true, false>(stream, w, x, y, M, add, 0.f);
+        else launch_dense_rows<false, false>(stream, w, x, y, M, add, 0.f);
     } else if (w.kind == DenseKind::BF16) {
         launch_bf16_linear(stream, static_cast<const uint16_t*>(w.data), x, y, M, w.N, w.K, add);
     } else if (M >= 16 && w.K % 64 == 0) {
@@ -599,22 +626,31 @@ void launch_dense(hipStream_t stream, DenseView w, const float* x, float* y, int
 }
 
 void launch_dense_q8_up_act(hipStream_t stream, DenseView w, const float* x, float* y, int M, float clamp) {
-    const int blocks = (w.N + 15) / 16;
-    if (M == 2)
-        k_dense_gemv_m2_4row<true, true><<<blocks, 128, 0, stream>>>(w, x, y, false, clamp);
-    else
-        k_dense_gemv_m1_4row<true><<<blocks, 128, 0, stream>>>(w, x, y, false, clamp);
+    require_rows(M, "dense up+activation");
+    if (w.kind != DenseKind::Q8) throw std::invalid_argument("NemoChonk dense up+activation needs Q8 weights");
+    if (M == 1) k_dense_gemv_m1_4row<true><<<(w.N + 15) / 16, 128, 0, stream>>>(w, x, y, false, clamp);
+    else launch_dense_rows<true, true>(stream, w, x, y, M, false, clamp);
 }
 
 void launch_dense_multi(hipStream_t stream, Multi multi, const float* x, int M) {
+    require_rows(M, "fused projections");
     if (multi.count <= 0) return;
     uint32_t end4 = 0;
     for (int i = 0; i < multi.count; ++i) {
         end4 += (multi.p[i].w.N + 3) / 4;
         multi.p[i].end4 = end4;
     }
-    if (M == 2) k_dense_gemv_multi<2><<<(end4 + 3) / 4, 128, 0, stream>>>(multi, x);
-    else        k_dense_gemv_multi<1><<<(end4 + 3) / 4, 128, 0, stream>>>(multi, x);
+    const int blocks = (end4 + 3) / 4;
+    switch (M) {
+    case 1: k_dense_gemv_multi<1><<<blocks, 128, 0, stream>>>(multi, x); return;
+    case 2: k_dense_gemv_multi<2><<<blocks, 128, 0, stream>>>(multi, x); return;
+    case 3: k_dense_gemv_multi<3><<<blocks, 128, 0, stream>>>(multi, x); return;
+    case 4: k_dense_gemv_multi<4><<<blocks, 128, 0, stream>>>(multi, x); return;
+    case 5: k_dense_gemv_multi<5><<<blocks, 128, 0, stream>>>(multi, x); return;
+    case 6: k_dense_gemv_multi<6><<<blocks, 128, 0, stream>>>(multi, x); return;
+    case 7: k_dense_gemv_multi<7><<<blocks, 128, 0, stream>>>(multi, x); return;
+    case 8: k_dense_gemv_multi<8><<<blocks, 128, 0, stream>>>(multi, x); return;
+    }
 }
 
 void launch_bf16_linear_multi(
@@ -759,14 +795,29 @@ __global__ __launch_bounds__(256) void k_hc_step(float* __restrict__ streams, Hc
             sum_sq = fmaf(v[i], v[i], sum_sq);
         }
         float* out = to.out + tok * kHcDim + threadIdx.x;
+        __half* copy = to.copy16 ? reinterpret_cast<__half*>(to.copy16) + tok * to.copy_stride + threadIdx.x : nullptr;
         if (!to.norm) {
             #pragma unroll
             for (int i = 0; i < kEach; ++i) out[256 * i] = v[i];
+            if (copy) {
+                #pragma unroll
+                for (int i = 0; i < kEach; ++i) copy[256 * i] = __float2half(v[i]);
+            }
             continue;
         }
         #pragma unroll
         for (int i = 0; i < kEach; ++i) norm[i] = to.norm[threadIdx.x + 256 * i];
         const float scale = rsqrtf(block_sum256(sum_sq, smem[p]) / width + rms_eps);
+        if (copy) {
+            // The drafter's tap: the very values the target reads, rounded to FP16.
+            #pragma unroll
+            for (int i = 0; i < kEach; ++i) {
+                const float value = v[i] * scale * norm[i];
+                out[256 * i] = value;
+                copy[256 * i] = __float2half(value);
+            }
+            continue;
+        }
         #pragma unroll
         for (int i = 0; i < kEach; ++i) out[256 * i] = v[i] * scale * norm[i];
     }
@@ -949,6 +1000,60 @@ void launch_reduce_local_rmsnorm_f32(
     k_reduce_local_rmsnorm_f32<<<1, 256, 0, stream>>>(host_sum, local_parts, n_local, norm_w, out, dim, eps);
 }
 
+// k_reduce_local_rmsnorm_f32 for each of M rows (block = row): row t starts from its host sum and adds its GPU 0 partials
+// in rank order, the order a one-token decode adds them in, then normalizes exactly as that kernel does.
+__global__ __launch_bounds__(256) void k_reduce_local_rmsnorm_rows(
+    const float * __restrict__ host_sum,
+    const float * __restrict__ local_parts,
+    VerifyLocalMap map, int32_t k,
+    const float * __restrict__ norm_w,
+    float * __restrict__ out,
+    int32_t dim,
+    float eps) {
+    constexpr int kMost = 4;
+    const int row = blockIdx.x;
+    host_sum += static_cast<size_t>(row) * dim;
+    out += static_cast<size_t>(row) * dim;
+    const int count = (dim - static_cast<int>(threadIdx.x) + 255) / 256;
+    float vals[kMost];
+    #pragma unroll
+    for (int i = 0; i < kMost; ++i) vals[i] = i < count ? host_sum[threadIdx.x + 256 * i] : 0.0f;
+    for (int r = 0; r < k; ++r) {
+        const int j = map.index[row * k + r];
+        if (j < 0) continue;
+        const float* part = local_parts + static_cast<size_t>(j) * dim + threadIdx.x;
+        #pragma unroll
+        for (int i = 0; i < kMost; ++i)
+            if (i < count) vals[i] += part[256 * i];
+    }
+    float sum_sq = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < kMost; ++i) sum_sq = fmaf(vals[i], vals[i], sum_sq);
+    sum_sq = warp_sum32(sum_sq);
+    __shared__ float smem[8];
+    if ((threadIdx.x & 31) == 0) smem[threadIdx.x >> 5] = sum_sq;
+    __syncthreads();
+    if (threadIdx.x < 32) {
+        float s = (threadIdx.x < 8) ? smem[threadIdx.x] : 0.0f;
+        s = warp_sum32(s);
+        if (threadIdx.x == 0) smem[0] = rsqrtf(s / static_cast<float>(dim) + eps);
+    }
+    __syncthreads();
+    const float scale = smem[0];
+    int idx = 0;
+    for (int d = threadIdx.x; d < dim; d += 256) {
+        out[d] = vals[idx++] * scale * norm_w[d];
+    }
+}
+
+void launch_reduce_local_rmsnorm_rows(
+    hipStream_t stream, const float * host_sum, const float * local_parts, const VerifyLocalMap & map, int32_t M,
+    int32_t k, const float * norm_w, float * out, int32_t dim, float eps) {
+    require_rows(M, "reduce rows");
+    if (M * k > kVerifyRoutesMax || dim > 4 * 256) throw std::invalid_argument("NemoChonk reduce rows shape");
+    k_reduce_local_rmsnorm_rows<<<M, 256, 0, stream>>>(host_sum, local_parts, map, k, norm_w, out, dim, eps);
+}
+
 // ============================================================================
 // 4. Gated Delta Product (GDP / SSM): Conv1D + L2Norm + VGPR Rectangular Recurrence
 // ============================================================================
@@ -964,7 +1069,7 @@ __global__ __launch_bounds__(256) void k_ssm_conv1d_silu(
     float * __restrict__ q_out,        // [M, 3072]
     float * __restrict__ k_out,        // [M, 9216]
     float * __restrict__ v_out,        // [M, 4608]
-    int32_t M, float * __restrict__ first_state) {
+    int32_t M, float * __restrict__ snaps, size_t snap_stride) {
     constexpr int kC = 16896;
     const int c = blockIdx.x * 256 + threadIdx.x;
     if (c >= kC) return;
@@ -992,11 +1097,13 @@ __global__ __launch_bounds__(256) void k_ssm_conv1d_silu(
         h1 = h2;
         h2 = cur;
 
+        // Slot t holds the state after row t, which a verification that keeps t + 1 rows restores.
         if constexpr (Snapshot) {
-            if (t == 0) {
-                first_state[c] = h0;
-                first_state[kC + c] = h1;
-                first_state[2 * kC + c] = h2;
+            if (t + 1 < M) {
+                float* snap = snaps + size_t(t) * snap_stride;
+                snap[c] = h0;
+                snap[kC + c] = h1;
+                snap[2 * kC + c] = h2;
             }
         }
 
@@ -1047,23 +1154,24 @@ void launch_ssm_conv1d_silu(
     hipStream_t stream,
     const float * q_in, const float * k_in, const float * v_in,
     const float * conv_w, float * conv_state,
-    float * q_out, float * k_out, float * v_out, int32_t M, float * first_state) {
+    float * q_out, float * k_out, float * v_out, int32_t M, float * snaps, size_t snap_stride, bool normalize) {
     constexpr int blocks = (16896 + 255) / 256;
-    if (M <= 2) {
-        if (first_state)
+    if (normalize) {
+        require_rows(M, "conv1d rows");
+        if (snaps)
             k_ssm_conv1d_silu<true, true><<<blocks, 256, 0, stream>>>(
-                q_in, k_in, v_in, conv_w, conv_state, q_out, k_out, v_out, M, first_state);
+                q_in, k_in, v_in, conv_w, conv_state, q_out, k_out, v_out, M, snaps, snap_stride);
         else
             k_ssm_conv1d_silu<false, true><<<blocks, 256, 0, stream>>>(
-                q_in, k_in, v_in, conv_w, conv_state, q_out, k_out, v_out, M, nullptr);
+                q_in, k_in, v_in, conv_w, conv_state, q_out, k_out, v_out, M, nullptr, 0);
         return;
     }
-    if (first_state)
+    if (snaps)
         k_ssm_conv1d_silu<true, false><<<blocks, 256, 0, stream>>>(
-            q_in, k_in, v_in, conv_w, conv_state, q_out, k_out, v_out, M, first_state);
+            q_in, k_in, v_in, conv_w, conv_state, q_out, k_out, v_out, M, snaps, snap_stride);
     else
         k_ssm_conv1d_silu<false, false><<<blocks, 256, 0, stream>>>(
-            q_in, k_in, v_in, conv_w, conv_state, q_out, k_out, v_out, M, nullptr);
+            q_in, k_in, v_in, conv_w, conv_state, q_out, k_out, v_out, M, nullptr, 0);
     // L2 normalize q [M*24, 128] and k [M*72, 128]
     const int32_t nq = M * 24;
     const int32_t nk = M * 72;
@@ -1113,7 +1221,7 @@ __global__ __launch_bounds__(128) void k_gdp_recurrence(
     const float * __restrict__ beta, // [M, 3, 24]
     float * __restrict__ state,      // [24, 64, 128]
     float * __restrict__ out,        // [M, 24, 64]
-    int32_t M, float * __restrict__ first_state,
+    int32_t M, float * __restrict__ snaps, size_t snap_stride,
     const float* dt_bias, const float* ssm_a, float decay_min) {
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
@@ -1175,8 +1283,8 @@ __global__ __launch_bounds__(128) void k_gdp_recurrence(
             out[(static_cast<size_t>(t) * 24 + h) * 64 + j] = o;
         }
         if constexpr (Snapshot) {
-            if (t == 0) {
-                float * snap = first_state + (static_cast<size_t>(h) * 64 + j) * 128;
+            if (t + 1 < M) {
+                float * snap = snaps + size_t(t) * snap_stride + (static_cast<size_t>(h) * 64 + j) * 128;
                 snap[lane + 0] = s0;
                 snap[lane + 32] = s1;
                 snap[lane + 64] = s2;
@@ -1195,25 +1303,27 @@ void launch_gdp_recurrence(
     hipStream_t stream,
     const float * q, const float * k, const float * v,
     const float * g, const float * beta,
-    float * state, float * out, int32_t M, float * first_state) {
+    float * state, float * out, int32_t M, float * snaps, size_t snap_stride) {
     dim3 grid(16, 24);
-    if (first_state)
-        k_gdp_recurrence<true><<<grid, 128, 0, stream>>>(q, k, v, g, beta, state, out, M, first_state, nullptr, nullptr, 0.f);
+    if (snaps)
+        k_gdp_recurrence<true><<<grid, 128, 0, stream>>>(q, k, v, g, beta, state, out, M, snaps, snap_stride,
+                                                         nullptr, nullptr, 0.f);
     else
-        k_gdp_recurrence<false><<<grid, 128, 0, stream>>>(q, k, v, g, beta, state, out, M, nullptr, nullptr, nullptr, 0.f);
+        k_gdp_recurrence<false><<<grid, 128, 0, stream>>>(q, k, v, g, beta, state, out, M, nullptr, 0,
+                                                          nullptr, nullptr, 0.f);
 }
 
 void launch_gdp_recurrence_fused(
     hipStream_t stream, const float* q, const float* k, const float* v,
     const float* alpha_raw, const float* beta_raw, const float* dt_bias, const float* ssm_a,
-    float decay_min, float* state, float* out, int32_t M, float* first_state) {
+    float decay_min, float* state, float* out, int32_t M, float* snaps, size_t snap_stride) {
     const dim3 grid(16, 24);
-    if (first_state)
+    if (snaps)
         k_gdp_recurrence<true, true><<<grid, 128, 0, stream>>>(
-            q, k, v, alpha_raw, beta_raw, state, out, M, first_state, dt_bias, ssm_a, decay_min);
+            q, k, v, alpha_raw, beta_raw, state, out, M, snaps, snap_stride, dt_bias, ssm_a, decay_min);
     else
         k_gdp_recurrence<false, true><<<grid, 128, 0, stream>>>(
-            q, k, v, alpha_raw, beta_raw, state, out, M, nullptr, dt_bias, ssm_a, decay_min);
+            q, k, v, alpha_raw, beta_raw, state, out, M, nullptr, 0, dt_bias, ssm_a, decay_min);
 }
 
 // Per-head (64-dim) RMSNorm after gating: rms_norm(gdp_out * silu(gate), 1e-5) * ssm_norm
@@ -1901,7 +2011,7 @@ void launch_indexer_topk(
     if (scored) scored();
     // Graph steps replay with a device-side pos, so the path and grid depend only on the static context.
     const int32_t span = step ? context : max_kv;
-    const bool multi = select_scratch && top_k > 0 && M <= topk::kMaxRows && (!step || M <= 2) &&
+    const bool multi = select_scratch && top_k > 0 && M <= topk::kMaxRows && (!step || M <= kVerifyMax) &&
                        span > topk::kMultiMinKv && topk_multi_enabled();
     if (!multi) {
         k_indexer_select_topk<<<dim3(M), 256, 0, stream>>>(score_scratch, out_indices, pos, M, max_kv, top_k, step);
@@ -1927,7 +2037,9 @@ void launch_indexer_topk(
 // 256 threads = 8 warps, each warp holds 2 Q heads -> ALL 16 Q heads in ONE block sharing 1 KV read!
 // 8-token LDS tiling: 256 threads x uint4 (8 FP16s) = 8 x 256 FP16s in 1 coalesced load per K and 1 per V!
 // Q8 = Q8_0 cache: the load reads 8 codes + the group scale and expands them to the same FP16 tile.
-// Graph launches select the same split count on the device as the eager launcher.
+// Dynamic launches (graphs, and verification rows) choose each row's path on the device: a row of logical length
+// pos + row + 1 attends sparsely only past top_k, and splits by its own key count exactly as a one-row launch does,
+// so every row is bit for bit the decode of that position. Dynamic partials use the fixed stride kMqaMaxSplits.
 template <bool SPLIT, bool Dynamic, bool Q8>
 __global__ __launch_bounds__(256) void k_mqa_attn_d256_fast(
     const float * __restrict__ q,           // [M, 16, 256]
@@ -1939,17 +2051,21 @@ __global__ __launch_bounds__(256) void k_mqa_attn_d256_fast(
     int32_t pos, int32_t M, int32_t top_k, int32_t n_splits,
     const DecodeStepArgs* step, float* direct_out) {
     bool split = SPLIT;
-    if constexpr (Dynamic) {
-        pos = step->pos;
-        const int max_kv = sparse_idx ? top_k : pos + M;
-        split = max_kv >= 128;
-        n_splits = max_kv >= 512 ? 32 : split ? 16 : 1;
-        if (blockIdx.x >= n_splits) return;
-        if (!split) out = direct_out;
-    }
     const int sp = blockIdx.x;
     const int tok = blockIdx.y;
     if (tok >= M) return;
+    int stride = n_splits;
+    if constexpr (Dynamic) {
+        if (step) pos = step->pos;
+        const bool sparse = sparse_idx && pos + tok + 1 > top_k;
+        if (!sparse) sparse_idx = nullptr;
+        const int row_kv = sparse ? top_k : pos + tok + 1;
+        split = row_kv >= 128;
+        n_splits = row_kv >= 512 ? 32 : split ? 16 : 1;
+        stride = kMqaMaxSplits;
+        if (sp >= n_splits) return;
+        if (!split) out = direct_out;
+    }
 
     const int tid = threadIdx.x;
     const int wid = tid >> 5;   // 0..7
@@ -1965,8 +2081,8 @@ __global__ __launch_bounds__(256) void k_mqa_attn_d256_fast(
     const int d0 = lane * 8; // contiguous 8 dims per lane (4 x uint2 in LDS!)
     if (split) {
         if (s_begin >= s_end) {
-            float * p0 = out + ((static_cast<size_t>(tok) * n_splits + sp) * 16 + h0) * 258;
-            float * p1 = out + ((static_cast<size_t>(tok) * n_splits + sp) * 16 + h1) * 258;
+            float * p0 = out + ((static_cast<size_t>(tok) * stride + sp) * 16 + h0) * 258;
+            float * p1 = out + ((static_cast<size_t>(tok) * stride + sp) * 16 + h1) * 258;
             #pragma unroll
             for (int i = 0; i < 8; ++i) { p0[d0 + i] = 0.0f; p1[d0 + i] = 0.0f; }
             if (lane == 0) { p0[256] = -1e30f; p0[257] = 0.0f; p1[256] = -1e30f; p1[257] = 0.0f; }
@@ -2058,8 +2174,8 @@ __global__ __launch_bounds__(256) void k_mqa_attn_d256_fast(
     }
 
     if (split) {
-        float * p0 = out + ((static_cast<size_t>(tok) * n_splits + sp) * 16 + h0) * 258;
-        float * p1 = out + ((static_cast<size_t>(tok) * n_splits + sp) * 16 + h1) * 258;
+        float * p0 = out + ((static_cast<size_t>(tok) * stride + sp) * 16 + h0) * 258;
+        float * p1 = out + ((static_cast<size_t>(tok) * stride + sp) * 16 + h1) * 258;
         #pragma unroll
         for (int i = 0; i < 8; ++i) { p0[d0 + i] = o0v[i]; p1[d0 + i] = o1v[i]; }
         if (lane == 0) { p0[256] = m0; p0[257] = l0; p1[256] = m1; p1[257] = l1; }
@@ -2077,25 +2193,30 @@ template<bool Dynamic = false>
 __global__ __launch_bounds__(256) void k_mqa_attn_d256_merge(
     const float * __restrict__ partial, // [M, n_splits, 16, 258]
     float * __restrict__ out,           // [M, 16, 256]
-    int32_t M, int32_t n_splits, const DecodeStepArgs* step, int32_t sparse_top_k) {
-    if constexpr (Dynamic) {
-        const int max_kv = sparse_top_k ? sparse_top_k : step->pos + M;
-        if (max_kv < 128) return;
-        n_splits = max_kv >= 512 ? 32 : 16;
-    }
+    int32_t M, int32_t n_splits, const DecodeStepArgs* step, int32_t pos, int32_t sparse_top_k) {
     const int head = blockIdx.x; // 0..15
     const int tok = blockIdx.y;
     const int d = threadIdx.x;   // 0..255
     if (tok >= M || head >= 16) return;
+    int stride = n_splits;
+    if constexpr (Dynamic) {
+        // The row's split count, as k_mqa_attn_d256_fast chose it; unsplit rows were written directly.
+        if (step) pos = step->pos;
+        const int logical = pos + tok + 1;
+        const int row_kv = sparse_top_k && logical > sparse_top_k ? sparse_top_k : logical;
+        if (row_kv < 128) return;
+        n_splits = row_kv >= 512 ? 32 : 16;
+        stride = kMqaMaxSplits;
+    }
 
     float m_max = -1e30f;
     for (int sp = 0; sp < n_splits; ++sp) {
-        const float * p = partial + ((static_cast<size_t>(tok) * n_splits + sp) * 16 + head) * 258;
+        const float * p = partial + ((static_cast<size_t>(tok) * stride + sp) * 16 + head) * 258;
         if (p[257] > 0.0f) m_max = fmaxf(m_max, p[256]);
     }
     float o = 0.0f, l = 0.0f;
     for (int sp = 0; sp < n_splits; ++sp) {
-        const float * p = partial + ((static_cast<size_t>(tok) * n_splits + sp) * 16 + head) * 258;
+        const float * p = partial + ((static_cast<size_t>(tok) * stride + sp) * 16 + head) * 258;
         const float ls = p[257];
         if (ls > 0.0f) {
             const float w = __expf(p[256] - m_max);
@@ -2112,13 +2233,15 @@ static void launch_mqa_attn_d256_fmt(
     const float * q, const void * k_cache, const void * v_cache, int32_t q8_cells,
     const int32_t * sparse_idx, float * out,
     int32_t pos, int32_t M, int32_t top_k,
-    float * partial_scratch, const DecodeStepArgs* step) {
-    if (step) {
-        // Keep one graph shape across the two dense split-K thresholds.
-        k_mqa_attn_d256_fast<true, true, Q8><<<dim3(32, M), 256, 0, stream>>>(
-            q, k_cache, v_cache, q8_cells, sparse_idx, partial_scratch, pos, M, top_k, 32, step, out);
+    float * partial_scratch, const DecodeStepArgs* step, bool per_row) {
+    if (step || per_row) {
+        // One launch shape across the split-K thresholds; each row picks its own path on the device.
+        if (!partial_scratch) throw std::invalid_argument("NemoChonk MQA rows need the split-K scratch");
+        require_rows(M, "MQA rows");
+        k_mqa_attn_d256_fast<true, true, Q8><<<dim3(kMqaMaxSplits, M), 256, 0, stream>>>(
+            q, k_cache, v_cache, q8_cells, sparse_idx, partial_scratch, pos, M, top_k, kMqaMaxSplits, step, out);
         k_mqa_attn_d256_merge<true><<<dim3(16, M), 256, 0, stream>>>(
-            partial_scratch, out, M, 32, step, sparse_idx ? top_k : 0);
+            partial_scratch, out, M, kMqaMaxSplits, step, pos, sparse_idx ? top_k : 0);
         return;
     }
     const int32_t max_kv = sparse_idx ? top_k : (pos + M);
@@ -2126,7 +2249,7 @@ static void launch_mqa_attn_d256_fmt(
         const int32_t n_splits = (max_kv >= 512) ? 32 : 16;
         k_mqa_attn_d256_fast<true, false, Q8><<<dim3(n_splits, M), 256, 0, stream>>>(
             q, k_cache, v_cache, q8_cells, sparse_idx, partial_scratch, pos, M, top_k, n_splits, nullptr, nullptr);
-        k_mqa_attn_d256_merge<><<<dim3(16, M), 256, 0, stream>>>(partial_scratch, out, M, n_splits, nullptr, 0);
+        k_mqa_attn_d256_merge<><<<dim3(16, M), 256, 0, stream>>>(partial_scratch, out, M, n_splits, nullptr, pos, 0);
     } else {
         k_mqa_attn_d256_fast<false, false, Q8><<<dim3(1, M), 256, 0, stream>>>(
             q, k_cache, v_cache, q8_cells, sparse_idx, out, pos, M, top_k, 1, nullptr, nullptr);
@@ -2138,11 +2261,13 @@ void launch_mqa_attn_d256(
     const float * q, const void * k_cache, const void * v_cache, int32_t q8_cells,
     const int32_t * sparse_idx, float * out,
     int32_t pos, int32_t M, int32_t top_k,
-    float * partial_scratch, const DecodeStepArgs* step) {
+    float * partial_scratch, const DecodeStepArgs* step, bool per_row) {
     if (q8_cells > 0)
-        launch_mqa_attn_d256_fmt<true>(stream, q, k_cache, v_cache, q8_cells, sparse_idx, out, pos, M, top_k, partial_scratch, step);
+        launch_mqa_attn_d256_fmt<true>(stream, q, k_cache, v_cache, q8_cells, sparse_idx, out, pos, M, top_k,
+                                       partial_scratch, step, per_row);
     else
-        launch_mqa_attn_d256_fmt<false>(stream, q, k_cache, v_cache, 0, sparse_idx, out, pos, M, top_k, partial_scratch, step);
+        launch_mqa_attn_d256_fmt<false>(stream, q, k_cache, v_cache, 0, sparse_idx, out, pos, M, top_k,
+                                        partial_scratch, step, per_row);
 }
 
 // ============================================================================
@@ -2246,23 +2371,38 @@ void launch_router_latent(hipStream_t stream, const float* router, DenseView dow
     k_router_latent<<<dim3(128 + (down.N + 15) / 16, M), 128, 0, stream>>>(router, down, x, logits, latent);
 }
 
-// The routes of up to two tokens, sent to the host with the latent input. The flag goes up once all of it is there.
+// The routes of the tokens, sent to the host with the latent input. The flag goes up once all of it is there.
+// With to.done, block b publishes token b and the last block to finish raises the flag (and rearms the counter).
 __global__ __launch_bounds__(256) void k_route_and_publish(const float* __restrict__ logits, const float* __restrict__ bias,
                                                            const float* __restrict__ latent, RouteToHost to, int32_t M, int32_t L,
                                                            float weight_scale, bool bias_on_logits, int32_t seq,
                                                            const DecodeStepArgs* step) {
     __shared__ float s_probs[512], s_best[10][8];
     __shared__ int s_id[10][8];
+    __shared__ bool s_last;
     const int tid = threadIdx.x;
-    for (int i = tid; i < M * L / 4; i += 256)
+    const int first = to.done ? blockIdx.x : 0, last = to.done ? blockIdx.x + 1 : M;
+    for (int i = first * L / 4 + tid; i < last * L / 4; i += 256)
         reinterpret_cast<float4*>(to.latent)[i] = reinterpret_cast<const float4*>(latent)[i];
-    for (int tok = 0; tok < M; ++tok) {
+    for (int tok = first; tok < last; ++tok) {
         int ids[10];
         router_top10(logits + tok * 512, bias, bias_on_logits, s_probs, s_best, s_id, ids);
         if (tid == 0) router_store(ids, s_probs, weight_scale, to.ids + tok * 10, to.weights + tok * 10);
         __syncthreads();
     }
+    if (to.done) {
+        if (tid == 0) {
+            __threadfence_system();
+            s_last = atomicAdd(to.done, 1u) == unsigned(M - 1);
+        }
+        __syncthreads();
+        if (!s_last) return;
+    }
     if (tid == 0) {
+        if (to.done) {
+            __threadfence_system();
+            *to.done = 0u;
+        }
         if (step) seq += step->ready_base;
         __threadfence_system();
         *to.flag = seq;
@@ -2271,7 +2411,10 @@ __global__ __launch_bounds__(256) void k_route_and_publish(const float* __restri
 
 void launch_route_and_publish(hipStream_t stream, const float* logits, const float* bias, const float* latent, const RouteToHost& to,
                               int32_t M, int32_t L, float weight_scale, bool bias_on_logits, int32_t seq, const DecodeStepArgs* step) {
-    k_route_and_publish<<<1, 256, 0, stream>>>(logits, bias, latent, to, M, L, weight_scale, bias_on_logits, seq, step);
+    RouteToHost one = to;
+    if (M < 2) one.done = nullptr;
+    k_route_and_publish<<<one.done ? M : 1, 256, 0, stream>>>(logits, bias, latent, one, M, L, weight_scale, bias_on_logits,
+                                                             seq, step);
 }
 
 // ============================================================================
@@ -2650,6 +2793,83 @@ void launch_mxfp4_peer_grouped(hipStream_t stream, const uint8_t* base, size_t s
     else launch_grouped<false>(stream, base, stride, up_bytes, routes, count, x, h, partial, latent, ff, clamp);
 }
 
+// k_grouped_up for one token, latent 768 and ff 4096 in dense slots, with the same result bit for bit: every row still sums
+// its 24 blocks on 8 lanes (blocks s, s + 8, s + 16 of lane s, in that order, each a bsum chain of 32 FMAs and then
+// acc = fmaf(d, bsum, acc)) and reduces with XOR 4, 2, 1. It runs at about 2.3x the speed (24.5 against 57.5 us for 8
+// experts on an RX 9070 XT) because
+//   * x sits in LDS permuted so that the 8 lanes of a row read 128 contiguous bytes; in its plain order they read 8 floats 128
+//     bytes apart, all in one bank;
+//   * the sizes are known, so all loads of a lane are issued before the math;
+//   * a lane carries two rows, which share their reads of x.
+constexpr int kUpLatent = 768, kUpFf = 4096, kUpRows = 2, kUpThreads = 256;
+__global__ __launch_bounds__(kUpThreads) void k_decode_up_768x4096(
+    const uint8_t* __restrict__ base, size_t stride, DecodeExpertRoutes routes, const float* __restrict__ x,
+    float* __restrict__ h, float clamp) {
+    constexpr int nb = kUpLatent / 32, groups = kUpThreads / 8, rows = groups * kUpRows;
+    static_assert(kUpFf % rows == 0);
+    const int j = blockIdx.y;
+    const ExpertRoute route = routes[j];
+    const uint8_t* w_up = base + static_cast<size_t>(route.slot) * stride;
+    // Float4 q of block b goes to ((b / 8) * 8 + q) * 8 + b % 8: lane b % 8 reads it on its pass b / 8.
+    __shared__ float4 sx4[kUpLatent / 4];
+    const float4* x4 = reinterpret_cast<const float4*>(x + static_cast<size_t>(route.token) * kUpLatent);
+    for (int f = threadIdx.x; f < kUpLatent / 4; f += kUpThreads) {
+        const int b = f >> 3, q = f & 7;
+        sx4[((b >> 3) * 8 + q) * 8 + (b & 7)] = x4[f];
+    }
+    __syncthreads();
+    const int group = threadIdx.x >> 3, s = threadIdx.x & 7;
+    const uint4* qs = reinterpret_cast<const uint4*>(w_up);
+    const uint8_t* es = w_up + static_cast<size_t>(kUpFf) * nb * 16;
+    int row[kUpRows];
+    uint4 q4[kUpRows][3];
+    uint8_t e[kUpRows][3];
+    #pragma unroll
+    for (int r = 0; r < kUpRows; ++r) {
+        row[r] = blockIdx.x * rows + r * groups + group;
+        #pragma unroll
+        for (int k = 0; k < 3; ++k) {
+            q4[r][k] = qs[static_cast<size_t>(row[r]) * nb + s + 8 * k];
+            e[r][k] = es[static_cast<size_t>(row[r]) * nb + s + 8 * k];
+        }
+    }
+    float acc[kUpRows];
+    #pragma unroll
+    for (int r = 0; r < kUpRows; ++r) acc[r] = 0.0f;
+    #pragma unroll
+    for (int k = 0; k < 3; ++k) {
+        float4 lo[4], hi[4];
+        #pragma unroll
+        for (int g = 0; g < 4; ++g) lo[g] = sx4[(k * 8 + g) * 8 + s], hi[g] = sx4[(k * 8 + 4 + g) * 8 + s];
+        #pragma unroll
+        for (int r = 0; r < kUpRows; ++r) {
+            const uint32_t w[4] = {q4[r][k].x, q4[r][k].y, q4[r][k].z, q4[r][k].w};
+            float bsum = 0.0f;
+            #pragma unroll
+            for (int g = 0; g < 4; ++g) {
+                const uint32_t u = w[g];
+                bsum = fmaf(mxfp4_nib_to_f32((u >>  0) & 0xFu), lo[g].x, bsum);
+                bsum = fmaf(mxfp4_nib_to_f32((u >>  4) & 0xFu), hi[g].x, bsum);
+                bsum = fmaf(mxfp4_nib_to_f32((u >>  8) & 0xFu), lo[g].y, bsum);
+                bsum = fmaf(mxfp4_nib_to_f32((u >> 12) & 0xFu), hi[g].y, bsum);
+                bsum = fmaf(mxfp4_nib_to_f32((u >> 16) & 0xFu), lo[g].z, bsum);
+                bsum = fmaf(mxfp4_nib_to_f32((u >> 20) & 0xFu), hi[g].z, bsum);
+                bsum = fmaf(mxfp4_nib_to_f32((u >> 24) & 0xFu), lo[g].w, bsum);
+                bsum = fmaf(mxfp4_nib_to_f32((u >> 28) & 0xFu), hi[g].w, bsum);
+            }
+            acc[r] = fmaf(e8m0_to_f32_half_dev(e[r][k]), bsum, acc[r]);
+        }
+    }
+    #pragma unroll
+    for (int r = 0; r < kUpRows; ++r) {
+        float a = acc[r];
+        a += __shfl_xor(a, 4, 32);
+        a += __shfl_xor(a, 2, 32);
+        a += __shfl_xor(a, 1, 32);
+        if (s == 0) h[static_cast<size_t>(j) * kUpFf + row[r]] = relu_clamp_sqr_dev(a, clamp);
+    }
+}
+
 void launch_mxfp4_decode_grouped(hipStream_t stream, const uint8_t* base, size_t stride, size_t up_bytes,
                                  const ExpertRoute* host_routes, int count, const float* x, float* h,
                                  float* partial, int latent, int ff, float clamp, const ExpertSlotDesc* slots) {
@@ -2657,8 +2877,184 @@ void launch_mxfp4_decode_grouped(hipStream_t stream, const uint8_t* base, size_t
     // Each CTA takes its route from the kernel arguments and avoids mapped PCIe reads.
     DecodeExpertRoutes routes{};
     for (int i = 0; i < count; ++i) routes.entries[i] = {host_routes[i].slot, host_routes[i].weight};
-    if (slots) launch_grouped<false>(stream, base, slots, up_bytes, routes, count, x, h, partial, latent, ff, clamp);
-    else launch_grouped<false>(stream, base, stride, up_bytes, routes, count, x, h, partial, latent, ff, clamp);
+    if (slots) {
+        launch_grouped<false>(stream, base, slots, up_bytes, routes, count, x, h, partial, latent, ff, clamp);
+    } else if (latent == kUpLatent && ff == kUpFf) {
+        k_decode_up_768x4096<<<dim3(kUpFf / (kUpThreads / 8 * kUpRows), count), kUpThreads, 0, stream>>>(
+            base, stride, routes, x, h, clamp);
+        k_grouped_down<false><<<dim3((latent + 3) / 4, count), 128, 0, stream>>>(
+            base, stride, up_bytes, routes, h, partial, latent, ff);
+    } else {
+        launch_grouped<false>(stream, base, stride, up_bytes, routes, count, x, h, partial, latent, ff, clamp);
+    }
+}
+
+// ---- Verification rows on GPU 0: each resident expert read once for all the tokens that route to it ----
+
+struct VerifyRoutes {
+    ExpertRoute entries[kVerifyRoutesMax];
+    __device__ ExpertRoute operator[](int i) const { return entries[i]; }
+};
+
+// k_decode_up_768x4096 for the count tokens of one expert. The weights of a lane are loaded once; each token then runs the
+// decode kernel's arithmetic unchanged (same LDS permutation, bsum chains, acc = fmaf(d, bsum, acc), XOR 4, 2, 1), so its
+// hidden row is bit for bit the one a one-token decode computes.
+// Passing groups via device-visible pointer (instead of 1.6 KB by-value struct) and staging one token in 3 KB LDS keeps
+// register pressure low (0 VGPR spills) and occupancy identical to k_decode_up_768x4096.
+__global__ __launch_bounds__(kUpThreads) void k_verify_up_768x4096(
+    const uint8_t* __restrict__ base, size_t stride, const VerifyExpertGroups* __restrict__ groups,
+    const float* __restrict__ x, float* __restrict__ h, float clamp) {
+    constexpr int nb = kUpLatent / 32, n_groups = kUpThreads / 8, rows = n_groups * kUpRows;
+    static_assert(kUpFf % rows == 0);
+    const VerifyExpertGroups::Group group_desc = groups->groups[blockIdx.y];
+    const int count = group_desc.count;
+    const uint8_t* w_up = base + static_cast<size_t>(group_desc.slot) * stride;
+    const int group = threadIdx.x >> 3, s = threadIdx.x & 7;
+    const uint4* qs = reinterpret_cast<const uint4*>(w_up);
+    const uint8_t* es = w_up + static_cast<size_t>(kUpFf) * nb * 16;
+    int row[kUpRows];
+    uint4 q4[kUpRows][3];
+    float d[kUpRows][3];
+    #pragma unroll
+    for (int r = 0; r < kUpRows; ++r) {
+        row[r] = blockIdx.x * rows + r * n_groups + group;
+        #pragma unroll
+        for (int k = 0; k < 3; ++k) {
+            q4[r][k] = qs[static_cast<size_t>(row[r]) * nb + s + 8 * k];
+            d[r][k] = e8m0_to_f32_half_dev(es[static_cast<size_t>(row[r]) * nb + s + 8 * k]);
+        }
+    }
+    __shared__ float4 sx4[kUpLatent / 4];
+    #pragma unroll 1
+    for (int t = 0; t < count; ++t) {
+        if (t > 0) __syncthreads();
+        const int j = group_desc.first + t;
+        const float4* x4 = reinterpret_cast<const float4*>(
+            x + static_cast<size_t>(groups->routes[j].token) * kUpLatent);
+        for (int f = threadIdx.x; f < kUpLatent / 4; f += kUpThreads) {
+            const int b = f >> 3, q = f & 7;
+            sx4[((b >> 3) * 8 + q) * 8 + (b & 7)] = x4[f];
+        }
+        __syncthreads();
+        float acc[kUpRows];
+        #pragma unroll
+        for (int r = 0; r < kUpRows; ++r) acc[r] = 0.0f;
+        #pragma unroll
+        for (int k = 0; k < 3; ++k) {
+            float4 lo[4], hi[4];
+            #pragma unroll
+            for (int g = 0; g < 4; ++g) lo[g] = sx4[(k * 8 + g) * 8 + s], hi[g] = sx4[(k * 8 + 4 + g) * 8 + s];
+            #pragma unroll
+            for (int r = 0; r < kUpRows; ++r) {
+                const uint32_t w[4] = {q4[r][k].x, q4[r][k].y, q4[r][k].z, q4[r][k].w};
+                float bsum = 0.0f;
+                #pragma unroll
+                for (int g = 0; g < 4; ++g) {
+                    uint32_t u = w[g];
+                    // Stop LICM from unpacking all 192 nibbles to FP32 outside the token loop (prevents 169 VGPR spills).
+                    asm volatile("" : "+v"(u));
+                    bsum = fmaf(mxfp4_nib_to_f32((u >>  0) & 0xFu), lo[g].x, bsum);
+                    bsum = fmaf(mxfp4_nib_to_f32((u >>  4) & 0xFu), hi[g].x, bsum);
+                    bsum = fmaf(mxfp4_nib_to_f32((u >>  8) & 0xFu), lo[g].y, bsum);
+                    bsum = fmaf(mxfp4_nib_to_f32((u >> 12) & 0xFu), hi[g].y, bsum);
+                    bsum = fmaf(mxfp4_nib_to_f32((u >> 16) & 0xFu), lo[g].z, bsum);
+                    bsum = fmaf(mxfp4_nib_to_f32((u >> 20) & 0xFu), hi[g].z, bsum);
+                    bsum = fmaf(mxfp4_nib_to_f32((u >> 24) & 0xFu), lo[g].w, bsum);
+                    bsum = fmaf(mxfp4_nib_to_f32((u >> 28) & 0xFu), hi[g].w, bsum);
+                }
+                acc[r] = fmaf(d[r][k], bsum, acc[r]);
+            }
+        }
+        #pragma unroll
+        for (int r = 0; r < kUpRows; ++r) {
+            float a = acc[r];
+            a += __shfl_xor(a, 4, 32);
+            a += __shfl_xor(a, 2, 32);
+            a += __shfl_xor(a, 1, 32);
+            if (s == 0) h[static_cast<size_t>(j) * kUpFf + row[r]] = relu_clamp_sqr_dev(a, clamp);
+        }
+    }
+}
+
+// k_grouped_down<false> (dense slots) for the count tokens of one expert: a wave keeps its row's 4 blocks in registers and
+// runs expert_down_dot_split's chain for each token, writing weight * value to the route's own partial.
+constexpr int kDownLatent = 768, kDownFf = 4096;
+__global__ __launch_bounds__(128) void k_verify_down_768x4096(
+    const uint8_t* __restrict__ base, size_t stride, size_t up_bytes,
+    const VerifyExpertGroups* __restrict__ groups,
+    const float* __restrict__ h, float* __restrict__ partial) {
+    constexpr int nb = kDownFf / 32, per_lane = nb / 32;
+    const VerifyExpertGroups::Group group_desc = groups->groups[blockIdx.y];
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x * 4 + (threadIdx.x >> 5);
+    if (row >= kDownLatent) return;
+    const uint8_t* dn_plane = base + static_cast<size_t>(group_desc.slot) * stride + up_bytes;
+    const uint4* qs_row = reinterpret_cast<const uint4*>(dn_plane) + static_cast<size_t>(row) * nb;
+    const uint8_t* e_row = dn_plane + static_cast<size_t>(kDownLatent) * nb * 16u + static_cast<size_t>(row) * nb;
+    uint4 q4[per_lane];
+    float d[per_lane];
+    #pragma unroll
+    for (int i = 0; i < per_lane; ++i) {
+        q4[i] = qs_row[lane + 32 * i];
+        d[i] = e8m0_to_f32_half_dev(e_row[lane + 32 * i]);
+    }
+    #pragma unroll 1
+    for (int t = 0; t < group_desc.count; ++t) {
+        const int j = group_desc.first + t;
+        const float* hj = h + static_cast<size_t>(j) * kDownFf;
+        float acc = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < per_lane; ++i) {
+            const float* hb = hj + (lane + 32 * i) * 32;
+            const uint32_t w[4] = {q4[i].x, q4[i].y, q4[i].z, q4[i].w};
+            float bsum = 0.0f;
+            #pragma unroll
+            for (int g = 0; g < 4; ++g) {
+                uint32_t u = w[g];
+                // Stop LICM from unpacking all 128 nibbles to FP32 outside the token loop (prevents 256-VGPR spill).
+                asm volatile("" : "+v"(u));
+                const int j0 = g * 4;
+                const float4 hlo = *reinterpret_cast<const float4 *>(hb + j0);
+                const float4 hhi = *reinterpret_cast<const float4 *>(hb + j0 + 16);
+                bsum = fmaf(mxfp4_nib_to_f32((u >>  0) & 0xFu), hlo.x, bsum);
+                bsum = fmaf(mxfp4_nib_to_f32((u >>  4) & 0xFu), hhi.x, bsum);
+                bsum = fmaf(mxfp4_nib_to_f32((u >>  8) & 0xFu), hlo.y, bsum);
+                bsum = fmaf(mxfp4_nib_to_f32((u >> 12) & 0xFu), hhi.y, bsum);
+                bsum = fmaf(mxfp4_nib_to_f32((u >> 16) & 0xFu), hlo.z, bsum);
+                bsum = fmaf(mxfp4_nib_to_f32((u >> 20) & 0xFu), hhi.z, bsum);
+                bsum = fmaf(mxfp4_nib_to_f32((u >> 24) & 0xFu), hlo.w, bsum);
+                bsum = fmaf(mxfp4_nib_to_f32((u >> 28) & 0xFu), hhi.w, bsum);
+            }
+            acc = fmaf(d[i], bsum, acc);
+        }
+        const float val = warp_sum32(acc);
+        if (lane == 0) partial[static_cast<size_t>(j) * kDownLatent + row] = groups->routes[j].weight * val;
+    }
+}
+
+void launch_mxfp4_verify_grouped(hipStream_t stream, const uint8_t* base, size_t stride, size_t up_bytes,
+                                 const VerifyExpertGroups& groups, const VerifyExpertGroups* groups_dev,
+                                 const float* x, float* h, float* partial,
+                                 int latent, int ff, float clamp, const ExpertSlotDesc* slots) {
+    if (groups.n_groups <= 0) return;
+    if (groups.n_routes > kVerifyRoutesMax || groups.n_groups > groups.n_routes)
+        throw std::invalid_argument("NemoChonk verification routes exceed kVerifyRoutesMax");
+    if (slots || !groups_dev || latent != kUpLatent || ff != kUpFf) {
+        // The per-route kernels a one-token decode runs for these slots.
+        VerifyRoutes routes{};
+        for (int g = 0; g < groups.n_groups; ++g)
+            for (int t = 0; t < groups.groups[g].count; ++t) {
+                const int j = groups.groups[g].first + t;
+                routes.entries[j] = {groups.groups[g].slot, groups.routes[j].token, groups.routes[j].weight};
+            }
+        if (slots) launch_grouped<false>(stream, base, slots, up_bytes, routes, groups.n_routes, x, h, partial, latent, ff, clamp);
+        else launch_grouped<false>(stream, base, stride, up_bytes, routes, groups.n_routes, x, h, partial, latent, ff, clamp);
+        return;
+    }
+    k_verify_up_768x4096<<<dim3(kUpFf / (kUpThreads / 8 * kUpRows), groups.n_groups), kUpThreads, 0, stream>>>(
+        base, stride, groups_dev, x, h, clamp);
+    k_verify_down_768x4096<<<dim3(kDownLatent / 4, groups.n_groups), 128, 0, stream>>>(
+        base, stride, up_bytes, groups_dev, h, partial);
 }
 
 // ---- GPU Split-Plane Unpack + 8-Token Register-Tiled Bucketed MXFP4 Prefill Kernels ----

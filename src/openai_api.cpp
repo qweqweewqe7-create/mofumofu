@@ -300,11 +300,27 @@ Object call_json(const ToolCall& call) {
             {"function", Object{{"name", call.name}, {"arguments", call.arguments}}}};
 }
 
-// reasoning_effort by name, or as a number like the chat template takes it.
+// How much to think, for a template with levels: reasoning_effort by name and chat_template_kwargs.enable_thinking, which
+// says whether at all. As in llama.cpp and vLLM the effort may stand among the kwargs too. `standard` is for requests
+// that ask for nothing.
+std::string_view requested_level(const Object& request, const ThinkingLevels& levels, std::string_view standard) {
+    const auto* extra = option(request, "chat_template_kwargs");
+    const auto* kwargs = extra ? &require<Object>(extra, "chat_template_kwargs must be an object") : nullptr;
+    const auto* effort = kwargs ? option(*kwargs, "reasoning_effort") : nullptr;
+    if (!effort) effort = option(request, "reasoning_effort");
+    const auto* wish = effort ? effort->get_if<std::string>() : nullptr;
+    const auto* on = kwargs ? option(*kwargs, "enable_thinking") : nullptr;
+    const bool thinking = on && require<bool>(on, "enable_thinking must be a boolean");
+    if (levels.names.empty()) return {};
+    if (on && !thinking) return levels.nearest("off");
+    const auto level = wish ? levels.nearest(*wish) : standard;
+    return thinking && (level == "off" || level == "none") ? levels.on : level;
+}
+
+// Inkling also takes the number that stands in its prompt.
 std::optional<double> requested_effort(const Object& request) {
     const auto* value = option(request, "reasoning_effort");
-    if (!value) return {};
-    if (const auto* level = value->get_if<std::string>()) return thinking_effort(*level);
+    if (!value || value->get_if<std::string>()) return {};
     double effort = 0;
     read_number(request, "reasoning_effort", effort);
     if (effort < 0 || effort > 0.99) throw std::invalid_argument("reasoning_effort must be in [0.0, 0.99]");
@@ -524,7 +540,8 @@ ServerStatusSnapshot ServerTelemetry::snapshot(std::size_t pending_requests) con
 
 std::string status_json(const ServerStatusSnapshot& s) {
     const auto& m = s.model;
-    Array gpu_ids, rationale, gpus, history;
+    Array gpu_ids, rationale, gpus, history, thinking;
+    for (const auto& level : m.thinking) thinking.push_back(level);
     for (const auto id : m.gpu_ids) gpu_ids.push_back(integer(id));
     for (const auto& line : m.rationale) rationale.push_back(line);
     for (const auto& g : s.gpus) {
@@ -536,9 +553,13 @@ std::string status_json(const ServerStatusSnapshot& s) {
             {"wddm_nonlocal_usage", integer(g.wddm_nonlocal_usage)}});
     }
     for (const auto& turn : s.history) history.push_back(turn_json(turn));
+    Array contexts;
+    for (const auto& c : m.contexts)
+        contexts.push_back(Object{{"context", integer(c.context)}, {"vram", integer(c.vram)}, {"lost", real(c.lost)}, {"default", c.standard}});
     Object model{{"name", m.model_name}, {"file", m.file_name.empty() ? m.model_name : m.file_name}, {"family", m.family}, {"context", integer(m.context)},
         {"max_batch", integer(m.max_batch)}, {"vocab_size", integer(m.vocab_size)},
         {"draft_model", m.draft_model}, {"vision_model", m.vision_model}, {"speculative_active", m.speculative_active}, {"mode", m.mode},
+        {"thinking", std::move(thinking)}, {"thinking_default", m.thinking_default}, {"contexts", std::move(contexts)},
         {"threads", integer(m.threads)}, {"cpu_isa", m.cpu_isa}, {"gpu_ids", std::move(gpu_ids)},
         {"rationale", std::move(rationale)}};
     Object hardware{{"known", s.hardware_known}, {"gpus", std::move(gpus)},
@@ -580,12 +601,20 @@ HttpResponse api_error(unsigned status, std::string_view message) {
 }
 
 OpenAiApi::OpenAiApi(const Tokenizer& tokenizer, std::string model, std::size_t context, std::string api_key)
-    : tokenizer_(tokenizer), model_(std::move(model)), api_key_(std::move(api_key)), context_(context) {}
+    : tokenizer_(&tokenizer), model_(std::move(model)), api_key_(std::move(api_key)), context_(context),
+      thinking_(thinking_levels(tokenizer.chat_template(), tokenizer.architecture())), thinking_default_(thinking_.standard) {}
+
+OpenAiApi::OpenAiApi(std::string model, std::string api_key) : model_(std::move(model)), api_key_(std::move(api_key)) {}
+
+void OpenAiApi::set_thinking(std::string_view level) {
+    if (thinking_.names.empty()) throw std::invalid_argument("this model's chat template has no thinking levels");
+    thinking_default_ = thinking_.nearest(level);
+}
 
 void OpenAiApi::set_vision(VisionEncoder* encoder) {
     if (encoder) {
-        const auto ids = tokenizer_.encode(encoder->config().pad, false);
-        if (ids.size() != 1 || !tokenizer_.is_control(ids.front()))
+        const auto ids = tokenizer_->encode(encoder->config().pad, false);
+        if (ids.size() != 1 || !tokenizer_->is_control(ids.front()))
             throw std::invalid_argument("the model's vocabulary has no " + encoder->config().pad +
                                         " token; this mmproj belongs to another model");
         image_token_ = ids.front();
@@ -593,9 +622,7 @@ void OpenAiApi::set_vision(VisionEncoder* encoder) {
     vision_ = encoder;
 }
 
-std::variant<HttpResponse, CompletionRequest> OpenAiApi::prepare(const HttpRequest& request) const {
-    if (request.body.size() > max_body())
-        return api_error(413, "request body exceeds " + std::to_string(max_body() >> 20) + " MiB");
+std::optional<HttpResponse> OpenAiApi::answer(const HttpRequest& request) const {
     if (api_key_.empty()) {
         if (!host_allowed(request))
             return api_error(403, "Host is not localhost or an IP address; set --api-key or --allow-origin");
@@ -613,22 +640,38 @@ std::variant<HttpResponse, CompletionRequest> OpenAiApi::prepare(const HttpReque
         return HttpResponse{200, std::string(retire_service_worker_js), std::string(js_content_type)};
     if (!authorized(request)) return api_error(401, "invalid bearer token");
     if (request.method == "GET" && request.path == "/api/status") {
+        if (status_text_) return HttpResponse{200, status_text_()};
         auto snapshot = status_ ? status_() : ServerStatusSnapshot{};
         if (snapshot.model.model_name.empty()) snapshot.model.model_name = model_;
         if (!snapshot.model.context) snapshot.model.context = context_;
+        snapshot.model.thinking.assign(thinking_.names.begin(), thinking_.names.end());
+        snapshot.model.thinking_default = thinking_default_;
         return HttpResponse{200, status_json(snapshot)};
     }
     if (request.method == "GET" && request.path == "/health")
         return response(200, {{"status", "ok"}, {"model", model_}});
-    if (request.method == "GET" && request.path == "/v1/models")
-        return response(200, {{"object", "list"},
-                             {"data", Array{Object{{"id", model_}, {"object", "model"}, {"owned_by", "mofu"}}}}});
+    if (request.method == "GET" && request.path == "/v1/models") {
+        Object model{{"id", model_}, {"object", "model"}, {"owned_by", "mofu"}};
+        // Not in OpenAI's list. Clients look for one name or the other, and some assume a short context without them.
+        if (const auto context = context_now_ ? context_now_() : context_)
+            for (const auto* name : {"context_length", "max_model_len"}) model[name] = integer(context);
+        return response(200, {{"object", "list"}, {"data", Array{std::move(model)}}});
+    }
+    if (request.method == "POST" && request.path == "/api/context" && context_now_) return {};
+    if (request.method != "POST" ||
+        (request.path != "/v1/chat/completions" && request.path != "/v1/completions" && request.path != "/v1/chat/tokenize"))
+        return api_error(404, "unknown endpoint");
+    return {};
+}
+
+std::variant<HttpResponse, CompletionRequest> OpenAiApi::prepare(const HttpRequest& request) const {
+    if (request.body.size() > max_body())
+        return api_error(413, "request body exceeds " + std::to_string(max_body() >> 20) + " MiB");
+    if (auto done = answer(request)) return *std::move(done);
 
     CompletionRequest completion;
     const bool tokenize = request.path == "/v1/chat/tokenize";
     completion.chat = tokenize || request.path == "/v1/chat/completions";
-    if (request.method != "POST" || (!completion.chat && request.path != "/v1/completions"))
-        return api_error(404, "unknown endpoint");
 
     try {
         const auto root = json::parse(request.body);
@@ -685,11 +728,12 @@ std::variant<HttpResponse, CompletionRequest> OpenAiApi::prepare(const HttpReque
         std::string text;
         std::vector<ChatMessage> chat;
         std::optional<double> effort;
+        std::string_view level;
         if (completion.chat) {
             const auto& messages = require<Array>(field(object, "messages"), "messages must be an array");
             if (messages.empty()) throw std::invalid_argument("messages must not be empty");
             chat.reserve(messages.size());
-            completion.style = reply_style(tokenizer_);
+            completion.style = reply_style(*tokenizer_);
             const bool inkling = completion.style == ReplyStyle::Inkling2;
             if (inkling) effort = requested_effort(object);
             if (const auto* choice = option(object, "tool_choice")) {
@@ -733,23 +777,22 @@ std::variant<HttpResponse, CompletionRequest> OpenAiApi::prepare(const HttpReque
                 }
             }
             match_answers(chat, answered);
-            // As in llama.cpp and vLLM. Templates without the switch ignore it.
-            std::optional<bool> thinking;
-            if (const auto* extra = option(object, "chat_template_kwargs"))
-                if (const auto* on = option(require<Object>(extra, "chat_template_kwargs must be an object"), "enable_thinking"))
-                    thinking = require<bool>(on, "enable_thinking must be a boolean");
-            if (!completion.opening.empty()) thinking = false; // A demanded call cannot start inside a thought.
+            level = requested_level(object, thinking_, thinking_default_);
+            if (effort && *effort == 0) level = "none";
+            // A demanded call cannot start inside a thought.
+            if (!completion.opening.empty() && !level.empty() && thinking_.names.front() == "off") level = "off";
+            completion.headers = completion.style == ReplyStyle::Muse && !level.empty() && level != "off";
             std::size_t assistant_begin = std::string::npos;
-            text = format_chat(tokenizer_, chat, true, completion.tools, &assistant_begin, effort, thinking);
+            text = format_chat(*tokenizer_, chat, true, completion.tools, &assistant_begin, effort, level);
             const auto envelope = json_reply_envelope(completion.style, assistant_begin == std::string::npos
                 ? std::string_view{} : std::string_view(text).substr(assistant_begin));
             if (envelope.reasoning == ReasoningStart::Open) completion.thought = envelope.opener;
             text += completion.opening;
             const auto ids = [&](const std::vector<std::string_view>& markers, std::vector<std::int32_t>& out) {
                 for (const auto marker : markers)
-                    if (const auto id = tokenizer_.encode(marker, false); id.size() == 1) out.push_back(id.front());
+                    if (const auto id = tokenizer_->encode(marker, false); id.size() == 1) out.push_back(id.front());
             };
-            ids(ReplyParser::visible(completion.style, !completion.tools.empty()), generation.visible_tokens);
+            ids(ReplyParser::visible(completion.style, !completion.tools.empty(), completion.headers), generation.visible_tokens);
             ids(ReplyParser::stop(completion.style, !completion.tools.empty()), generation.stop_tokens);
             if (generation.json_grammar) {
                 generation.json_reply = envelope;
@@ -766,8 +809,9 @@ std::variant<HttpResponse, CompletionRequest> OpenAiApi::prepare(const HttpReque
             }
             text = require<std::string>(prompt, "prompt must be a string");
         }
-        generation.prompt_tokens = tokenizer_.encode_prompt(text);
-        if (completion.chat) generation.reply_header = reply_header_tokens(tokenizer_, chat, text, generation.prompt_tokens, completion.tools, effort);
+        generation.prompt_tokens = tokenizer_->encode_prompt(text);
+        if (completion.chat) generation.reply_header = reply_header_tokens(*tokenizer_, chat, text, generation.prompt_tokens, completion.tools,
+                                                                              effort, level);
         if (vision_) place_images(generation, image_token_);
         const auto prompt = generation.prompt_tokens.size();
         if (tokenize) return response(200, {{"prompt_tokens", integer(prompt)}});
@@ -839,7 +883,7 @@ std::string OpenAiApi::cors_origin(const HttpRequest& request) const {
 
 HttpResponse OpenAiApi::complete(Session& session, SpeculativeSession* spec, const CompletionRequest& request,
                                const std::atomic<bool>& cancel, ServerTurn* turn) const {
-    const auto result = generate(session, tokenizer_, request.generation, {}, &cancel, spec, vision_);
+    const auto result = generate(session, *tokenizer_, request.generation, {}, &cancel, spec, vision_);
     const auto metrics = make_turn(result, request.generation.prompt_tokens.size(), request.chat, false);
     if (turn) *turn = metrics;
     auto body = completion_base(model_, request.chat, false);
@@ -853,7 +897,7 @@ HttpResponse OpenAiApi::complete(Session& session, SpeculativeSession* spec, con
         Array calls;
         ReplyParser reply(request.style, request.tools,
                           {[&](std::string_view piece) { text += piece; }, [&](std::string_view piece) { reasoning += piece; },
-                           [&](const ToolCall& call) { calls.push_back(call_json(call)); }});
+                           [&](const ToolCall& call) { calls.push_back(call_json(call)); }}, request.headers);
         reply.push(request.thought);
         reply.push(request.opening);
         reply.push(result.text);
@@ -906,7 +950,7 @@ void OpenAiApi::stream(Session& session, SpeculativeSession* spec, const Complet
                            auto item = call_json(call);
                            item["index"] = integer(calls++);
                            delta({{"tool_calls", Array{std::move(item)}}});
-                       }});
+                       }}, request.headers);
     const bool structured = bool(request.generation.json_grammar);
     if (request.chat && !structured) {
         reply.push(request.thought);
@@ -918,7 +962,7 @@ void OpenAiApi::stream(Session& session, SpeculativeSession* spec, const Complet
         if (request.chat) reply.push(piece);
         else chunk({{"text", piece}, {"logprobs", nullptr}, {"finish_reason", nullptr}});
     };
-    const auto result = generate(session, tokenizer_, request.generation, std::move(content), &cancel, spec, vision_,
+    const auto result = generate(session, *tokenizer_, request.generation, std::move(content), &cancel, spec, vision_,
                                  [&](std::string_view piece) { delta({{"reasoning_content", piece}}); });
     const auto metrics = make_turn(result, request.generation.prompt_tokens.size(), request.chat, true);
     if (turn) *turn = metrics;

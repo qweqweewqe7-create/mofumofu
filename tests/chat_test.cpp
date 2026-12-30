@@ -18,13 +18,13 @@ const json::Array tools = *json::parse(R"([{"type":"function","function":{"name"
     {"type":"function","function":{"name":"g"}}])").get_if<json::Array>();
 
 // The result must not depend on where the stream is cut.
-Reply parse(ReplyStyle style, std::string_view input, std::span<const json::Value> with = tools) {
+Reply parse(ReplyStyle style, std::string_view input, std::span<const json::Value> with = tools, bool headers = false) {
     Reply first;
     for (std::size_t width : {input.size() + 1, std::size_t{1}, std::size_t{3}, std::size_t{7}}) {
         Reply out;
         ReplyParser parser(style, with, {[&](std::string_view s) { REQUIRE(!s.empty()); out.text += s; },
                                          [&](std::string_view s) { REQUIRE(!s.empty()); out.reasoning += s; },
-                                         [&](ToolCall c) { out.calls.push_back(std::move(c)); }});
+                                         [&](ToolCall c) { out.calls.push_back(std::move(c)); }}, headers);
         for (std::size_t i = 0; i < input.size(); i += width) parser.push(input.substr(i, width));
         parser.finish();
         if (width > input.size()) { first = std::move(out); continue; }
@@ -118,8 +118,80 @@ void prompt_tests() {
     }
 }
 
+// The parts of the published templates that mofu goes by.
+constexpr std::string_view gemma = "<|turn><|think|>enable_thinking<|channel>thought ns.prev_message_type == 'tool_response' and enable_thinking",
+    qwen4 = "<|im_start|>tool '<think>' ('xhigh', 'high', 'low', 'off') Reasoning effort is set to <function=",
+    qwen38 = "<|im_start|><function= last_query_index <tool_response> enable_thinking is defined and enable_thinking is false "
+             "preserve_thinking is undefined or preserve_thinking is true "
+             "Reasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible "
+             "alternatives, and prioritize correctness, consistency, and clarity in the final answer. "
+             "Reasoning effort is set to low. Keep your thinking brief and focused, moving directly to the conclusion without unnecessary elaboration.",
+    nemo = "[INST][MODEL_SETTINGS] ['low', 'high', 'max']",
+    muse = "<|start|><|message|> {'low': 8, 'medium': 32, 'high': 256, 'xhigh': 512}",
+    deepseek = "<｜User｜> thinking_mode DSML (range 1-100, the higher the value";
+
+void thinking_tests() {
+    const auto near = [](std::string_view jinja, std::string_view wish) { return thinking_levels(jinja, "").nearest(wish); };
+    REQUIRE(thinking_levels(gemma, "").names == (std::vector<std::string_view>{"off", "on"}) && thinking_levels(gemma, "").standard == "off");
+    REQUIRE(thinking_levels(qwen4, "").standard == "off" && thinking_levels(qwen38, "").standard == "medium");
+    REQUIRE(thinking_levels(nemo, "").standard == "high" && thinking_levels(muse, "").standard == "off");
+    REQUIRE(thinking_levels("", "inkling2_loop").standard == "high" && thinking_levels("<|im_start|>", "").names.empty());
+    // OpenAI's words go to the closest level, and never to off unless they say so.
+    REQUIRE(near(gemma, "none") == "off" && near(gemma, "minimal") == "on" && near(gemma, "max") == "on");
+    REQUIRE(near(qwen4, "minimal") == "low" && near(qwen4, "medium") == "high" && near(qwen4, "on") == "high" && near(qwen4, "max") == "xhigh");
+    REQUIRE(near(qwen38, "high") == "xhigh" && near(nemo, "off") == "low" && near(nemo, "medium") == "high");
+    REQUIRE(near(deepseek, "medium") == "high" && near(deepseek, "max") == "max" && near("", "low").empty());
+    REQUIRE(thinking_levels("", "inkling").nearest("off") == "none" && thinking_levels("", "inkling").nearest("max") == "xhigh");
+    bool threw = false;
+    try { (void)near(gemma, "lots"); } catch (const std::invalid_argument&) { threw = true; }
+    REQUIRE(threw);
+    threw = false;
+    try { (void)format_chat(std::vector<ChatMessage>{{"user", "q"}}, gemma, "", true, {}, nullptr, {}, "low"); }
+    catch (const std::invalid_argument&) { threw = true; }
+    REQUIRE(threw);
+
+    const std::vector<ChatMessage> chat{{"system", "S"}, {"user", "q"}, {"assistant", "a", {}, "", "old"}, {"user", "r"}};
+    const auto prompt = [&](std::string_view jinja, std::string_view level) { return format_chat(chat, jinja, "", true, {}, nullptr, {}, level); };
+    REQUIRE(prompt(gemma, "on") == "<bos><|turn>system\n<|think|>\nS<turn|>\n<|turn>user\nq<turn|>\n<|turn>model\na<turn|>\n"
+                                   "<|turn>user\nr<turn|>\n<|turn>model\n");
+    REQUIRE(prompt(gemma, "off") == prompt(gemma, "") && prompt(gemma, "").ends_with("<|turn>model\n<|channel>thought\n<channel|>"));
+    REQUIRE(prompt(qwen4, "low").starts_with("<|im_start|>system\nReasoning effort is set to low.<|im_end|>\n"));
+    REQUIRE(prompt(qwen4, "low").ends_with("assistant\n<think>old</think>a<|im_end|>\n<|im_start|>user\nr<|im_end|>\n<|im_start|>assistant\n<think>"));
+    REQUIRE(prompt(qwen4, "").ends_with("<|im_start|>assistant\n<think></think>"));
+    REQUIRE(prompt(qwen38, "low").starts_with("<|im_start|>system\nReasoning effort is set to low. Keep"));
+    REQUIRE(prompt(qwen38, "medium") == prompt(qwen38, "") && prompt(qwen38, "").starts_with("<|im_start|>system\nS<|im_end|>\n"));
+    REQUIRE(prompt(qwen38, "").find("<think>\nold\n</think>\n\na") != std::string::npos && prompt(qwen38, "").ends_with("<think>\n"));
+    REQUIRE(prompt(qwen38, "off").ends_with("<think>\n\n</think>\n\n"));
+    REQUIRE(prompt(nemo, "max").find("{\"reasoning_effort\": \"max\"}") != std::string::npos);
+    REQUIRE(prompt(muse, "medium").find("Reasoning strength: 32.") != std::string::npos && prompt(muse, "medium").ends_with("<|start|>assistant"));
+    REQUIRE(prompt(muse, "off").ends_with("<|start|>assistant to=user<|message|>"));
+    REQUIRE(prompt(deepseek, "max") == "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 100 (range 1-100, the higher the value, the more "
+        "thorough the reasoning)\n\nS<｜User｜>q<｜Assistant｜></think>a<｜end▁of▁sentence｜><｜User｜>r<｜Assistant｜><think>");
+    REQUIRE(prompt(deepseek, "").starts_with("<｜begin▁of▁sentence｜><｜System｜>S<｜User｜>") && prompt(deepseek, "").ends_with("<｜Assistant｜></think>"));
+
+    // Between a call and its answer the thoughts stay, and Gemma goes on with one.
+    const std::vector<ChatMessage> loop{{"user", "q"}, {"assistant", "", {{"1", "g", "{}"}}, "", "why"}, {"tool", "r", {}, "g"}};
+    REQUIRE(format_chat(loop, gemma, "", true, tools, nullptr, {}, "on").ends_with(
+        "<|turn>model\n<|channel>thought\nwhy\n<channel|><|tool_call>call:g{}<tool_call|><|tool_response>response:g{value:<|\"|>r<|\"|>}"
+        "<tool_response|><|channel>thought\n"));
+
+    // The client may leave out the tools when it sends the answer to a call (#7). The prompt then opens the message to the user,
+    // as the parser takes the reply for plain text.
+    REQUIRE(format_chat(loop, muse, "", true, {}, nullptr, {}, "off").ends_with("</tool_output><|eot|><|start|>assistant to=user<|message|>"));
+    REQUIRE(format_chat(loop, muse, "", true, {}, nullptr, {}, "").ends_with("<|start|>assistant to=user<|message|>"));
+    REQUIRE(format_chat(loop, muse, "", true, {}, nullptr, {}, "low").ends_with("<|eot|><|start|>assistant"));
+    REQUIRE(format_chat(loop, muse, "", true, tools, nullptr, {}, "off").ends_with("<|eot|><|start|>assistant"));
+
+    // Muse may think even without tools: the reply opens with a header, and prose in any message is text.
+    const auto r = parse(ReplyStyle::Muse, " to=self<|message|>why<|eom|><|start|>assistant to=user<|message|>Hi", {}, true);
+    REQUIRE(r.reasoning == "why" && r.text == "Hi" && r.calls.empty());
+    REQUIRE(parse(ReplyStyle::Muse, " to=user<|message|>Hi", {}, true).text == "Hi");
+    REQUIRE(ReplyParser::visible(ReplyStyle::Muse, false).empty() && ReplyParser::visible(ReplyStyle::Muse, false, true).size() == 3);
+}
+
 int main() {
     try {
+        thinking_tests();
         call_tests();
         text_tests();
         prompt_tests();

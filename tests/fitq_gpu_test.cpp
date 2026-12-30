@@ -157,6 +157,148 @@ void test_interleave() {
     if (out != ref) throw std::runtime_error("interleave_heads_128 mismatch");
     std::cout << "  PASS interleave_heads_128\n";
 }
+
+void test_fused_multi_and_swiglu(std::mt19937& rng) {
+    // Compare fused linear_prepared_multi and linear_swiglu_prepared directly against sequential linear_prepared + SwiGLU.
+    auto make_mat = [&](const char* code_name, int N, int K, int rot_in, int rot_out,
+                        const std::vector<std::uint8_t>& shared_in_signs,
+                        std::unique_ptr<DevBuf>& d_data, std::unique_ptr<DevBuf>& d_scale,
+                        std::unique_ptr<DevBuf>& d_si, std::unique_ptr<DevBuf>& d_so) -> MatrixDesc {
+        const auto* code = find_code(code_name);
+        const int bits = int(code->kS / 4);
+        const float unit = (bits == 2) ? 0.0188f : (bits == 4) ? 0.1202f : (bits == 5) ? 0.0330f : 0.0155f;
+        const std::size_t tiles = std::size_t(N / 16) * std::size_t(K / 16);
+        std::vector<std::uint8_t> data(tiles * std::size_t(8 * bits) * 4);
+        for (auto& b : data) b = std::uint8_t(rng() & 255u);
+        std::vector<std::uint8_t> scale(std::size_t(N) * 2);
+        std::uniform_real_distribution<float> sdist(0.01f, 0.25f);
+        for (int i = 0; i < N; ++i) {
+            const auto h = f32_to_fp16(sdist(rng));
+            std::memcpy(scale.data() + 2 * i, &h, 2);
+        }
+        std::vector<std::uint8_t> so;
+        if (rot_out > 1) {
+            so.resize(std::size_t(N) / 8);
+            for (auto& b : so) b = std::uint8_t(rng() & 255u);
+        }
+        d_data = std::make_unique<DevBuf>(data.data(), data.size());
+        d_scale = std::make_unique<DevBuf>(scale.data(), scale.size());
+        if (!d_si && !shared_in_signs.empty()) d_si = std::make_unique<DevBuf>(shared_in_signs.data(), shared_in_signs.size());
+        if (!so.empty()) d_so = std::make_unique<DevBuf>(so.data(), so.size());
+        MatrixDesc W;
+        W.data = d_data->p;
+        W.scales = static_cast<const std::uint16_t*>(d_scale->p);
+        W.in_signs = d_si ? static_cast<const std::uint8_t*>(d_si->p) : nullptr;
+        W.out_signs = d_so ? static_cast<const std::uint8_t*>(d_so->p) : nullptr;
+        W.rows = N; W.cols = K; W.bits = bits; W.rot_in = rot_in; W.rot_out = rot_out;
+        W.unit = unit; W.centre = code->centre();
+        return W;
+    };
+
+    std::normal_distribution<float> xdist(0.f, 1.f);
+    for (int rot_out : {1, 128}) {
+        const char* code = rot_out == 1 ? "t2" : "t4";
+        const int K = 512, N0 = 256, N1 = 384;
+        std::vector<std::uint8_t> si(K / 8);
+        for (auto& b : si) b = std::uint8_t(rng() & 255u);
+        std::unique_ptr<DevBuf> d0, s0, dsi, o0, d1, s1, o1, d2, s2, o2;
+        MatrixDesc W0 = make_mat(code, N0, K, 512, rot_out, si, d0, s0, dsi, o0);
+        MatrixDesc W1 = make_mat(code, N1, K, 512, rot_out, si, d1, s1, dsi, o1);
+        MatrixDesc W2 = make_mat(code, N0, K, 512, rot_out, si, d2, s2, dsi, o2);
+
+        const int max_m = 256;
+        const std::size_t sbytes = scratch_bytes(max_m, K);
+        DevBuf d_scratch(sbytes), d_x(std::size_t(max_m) * K * sizeof(float));
+        DevBuf dy0(std::size_t(max_m) * N0 * sizeof(float)), dy1(std::size_t(max_m) * N1 * sizeof(float));
+        DevBuf dr0(std::size_t(max_m) * N0 * sizeof(float)), dr1(std::size_t(max_m) * N1 * sizeof(float));
+        DevBuf dup(std::size_t(max_m) * N0 * sizeof(float));
+
+        for (int M : {1, 2, 4, 5, 8, 17, 128, 256}) {
+            std::vector<float> hx(std::size_t(M) * K);
+            for (float& v : hx) v = xdist(rng);
+            check(hipMemcpy(d_x.p, hx.data(), hx.size() * sizeof(float), hipMemcpyHostToDevice), "copy x");
+            const auto act = prepare(nullptr, static_cast<const float*>(d_x.p), M, K, 512, W0.in_signs, d_scratch.p, sbytes);
+
+            // 1. Multi-output vs separate linear_prepared
+            linear_prepared(nullptr, W0, act, static_cast<float*>(dr0.p));
+            linear_prepared(nullptr, W1, act, static_cast<float*>(dr1.p));
+            const OutputPart parts[2] = {{W0, static_cast<float*>(dy0.p)}, {W1, static_cast<float*>(dy1.p)}};
+            linear_prepared_multi(nullptr, parts, 2, act);
+            check(hipDeviceSynchronize(), "sync multi");
+            std::vector<float> h0(std::size_t(M) * N0), r0(std::size_t(M) * N0);
+            std::vector<float> h1(std::size_t(M) * N1), r1(std::size_t(M) * N1);
+            check(hipMemcpy(h0.data(), dy0.p, h0.size() * sizeof(float), hipMemcpyDeviceToHost), "copy y0");
+            check(hipMemcpy(r0.data(), dr0.p, r0.size() * sizeof(float), hipMemcpyDeviceToHost), "copy r0");
+            check(hipMemcpy(h1.data(), dy1.p, h1.size() * sizeof(float), hipMemcpyDeviceToHost), "copy y1");
+            check(hipMemcpy(r1.data(), dr1.p, r1.size() * sizeof(float), hipMemcpyDeviceToHost), "copy r1");
+            if (h0 != r0 || h1 != r1)
+                throw std::runtime_error("linear_prepared_multi mismatch at M=" + std::to_string(M) + " ro=" + std::to_string(rot_out));
+
+            // 2. Fused SwiGLU vs separate gate + up + host SwiGLU
+            linear_prepared(nullptr, W2, act, static_cast<float*>(dup.p));
+            linear_swiglu_prepared(nullptr, W0, W2, act, static_cast<float*>(dy0.p), static_cast<float*>(dr1.p));
+            check(hipDeviceSynchronize(), "sync swiglu");
+            std::vector<float> hsw(std::size_t(M) * N0), hup(std::size_t(M) * N0);
+            check(hipMemcpy(hsw.data(), dy0.p, hsw.size() * sizeof(float), hipMemcpyDeviceToHost), "copy sw");
+            check(hipMemcpy(hup.data(), dup.p, hup.size() * sizeof(float), hipMemcpyDeviceToHost), "copy up");
+            double max_diff = 0.0;
+            for (std::size_t i = 0; i < hsw.size(); ++i) {
+                const float g = r0[i], u = hup[i];
+                const float ref = (g / (1.0f + std::exp(-g))) * u;
+                max_diff = std::max(max_diff, double(std::fabs(hsw[i] - ref)));
+            }
+            if (!(max_diff < 1e-4))
+                throw std::runtime_error("linear_swiglu_prepared mismatch at M=" + std::to_string(M) +
+                                         " ro=" + std::to_string(rot_out) + " max_diff=" + std::to_string(max_diff));
+        }
+        std::cout << "  PASS fused multi & swiglu (" << code << " ro=" << rot_out << ")\n";
+    }
+}
+
+// The attention output in Q8_1 blocks: decoding, rotation and quantization in one launch give the same codes and scales as
+// prepare() on the decoded rows.
+void test_prepare_q8_1(std::mt19937& rng) {
+    struct Block { float d, s; std::int32_t pad[2]; std::int8_t qs[32]; };
+    static_assert(sizeof(Block) == 48);
+    std::uniform_real_distribution<float> scale(-0.05f, 0.05f);
+    for (const int K : {4096, 8192}) {
+        std::vector<std::uint8_t> signs(K / 8);
+        for (auto& b : signs) b = std::uint8_t(rng() & 255u);
+        DevBuf d_signs(signs.data(), signs.size());
+        const auto* in_signs = static_cast<const std::uint8_t*>(d_signs.p);
+        // A rounding that differs by one ulp moves a code only now and then: M = 8 runs 32 times.
+        std::vector<int> sizes{1, 2, 3, 4, 5, 6, 7};
+        sizes.insert(sizes.end(), 32, 8);
+        for (const int M : sizes) {
+            std::vector<Block> blocks(std::size_t(M) * K / 32);
+            std::vector<float> decoded(std::size_t(M) * K);
+            for (std::size_t b = 0; b < blocks.size(); ++b) {
+                blocks[b] = {scale(rng), 0.f, {0, 0}, {}};
+                for (int i = 0; i < 32; ++i) {
+                    blocks[b].qs[i] = std::int8_t(int(rng() % 255) - 127);
+                    decoded[b * 32 + std::size_t(i)] = blocks[b].d * float(blocks[b].qs[i]);
+                }
+            }
+            const std::size_t bytes = scratch_bytes(M, K);
+            DevBuf d_blocks(blocks.data(), blocks.size() * sizeof(Block)), d_x(decoded.data(), decoded.size() * sizeof(float));
+            DevBuf s0(bytes), s1(bytes);
+            const auto want = prepare(nullptr, static_cast<const float*>(d_x.p), M, K, K, in_signs, s0.p, bytes);
+            if (!prepare_q8_1_fits(M, K, K)) throw std::runtime_error("prepare_q8_1 does not fit");
+            const auto got = prepare_q8_1(nullptr, d_blocks.p, M, K, K, in_signs, s1.p, bytes);
+            check(hipDeviceSynchronize(), "sync prepare_q8_1");
+            std::vector<std::int8_t> qa(std::size_t(M) * K), qb(qa.size());
+            std::vector<float2> ma(static_cast<std::size_t>(M)), mb(ma.size());
+            check(hipMemcpy(qa.data(), want.q, qa.size(), hipMemcpyDeviceToHost), "copy q");
+            check(hipMemcpy(qb.data(), got.q, qb.size(), hipMemcpyDeviceToHost), "copy q");
+            check(hipMemcpy(ma.data(), want.meta, ma.size() * sizeof(float2), hipMemcpyDeviceToHost), "copy meta");
+            check(hipMemcpy(mb.data(), got.meta, mb.size() * sizeof(float2), hipMemcpyDeviceToHost), "copy meta");
+            if (qa != qb || std::memcmp(ma.data(), mb.data(), ma.size() * sizeof(float2)) || got.packed)
+                throw std::runtime_error("prepare_q8_1 differs from prepare at M=" + std::to_string(M) + " K=" + std::to_string(K));
+        }
+    }
+    if (prepare_q8_1_fits(9, 4096, 4096) || prepare_q8_1_fits(1, 4096, 512)) throw std::runtime_error("prepare_q8_1_fits too wide");
+    std::cout << "  PASS prepare_q8_1 (K 4096, 8192; M 1..8, M 8 32 times)\n";
+}
 } // namespace
 
 int main() try {
@@ -179,6 +321,8 @@ int main() try {
     test_case("t6_packed", "t6", 256, 512, 256, 128, {1, 5, 128, 256}, rng);
     test_case("plain8_unrotated", "plain8", 256, 6656, 1, 1, {1, 2, 4, 5, 8, 9, 17}, rng);
     test_interleave();
+    test_fused_multi_and_swiglu(rng);
+    test_prepare_q8_1(rng);
     std::cout << "fitq_gpu_test: all passed\n";
     return 0;
 } catch (const std::exception& e) {

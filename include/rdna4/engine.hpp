@@ -52,6 +52,8 @@ std::string qwen35_unavailable(const ModelSpec& model);
 // arithmetic is known to hold there, and the context_length in the GGUF has to cover it.
 inline constexpr unsigned base_context = 262144, longest_context = 1048576;
 unsigned max_context(const WeightIndex& index);
+// The longest one worth offering: also not above the context_length in the GGUF, where max_context() lets --ctx go further.
+unsigned trained_context(const WeightIndex& index);
 // Error text for a context above max_context().
 std::string context_too_long(const WeightIndex& index, unsigned context);
 struct Budget {

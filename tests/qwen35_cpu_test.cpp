@@ -835,8 +835,8 @@ void template_tests(std::string_view jinja, std::string_view family, bool thinks
         REQUIRE(format_chat(messages, jinja, family, false, list) == g.prompt);
         REQUIRE(format_chat(messages, jinja, family, true, list, &begin) == g.prompt + std::string(thinks ? opened : closed));
         REQUIRE(begin == std::string_view(g.prompt).size());
-        REQUIRE(format_chat(messages, jinja, family, true, list, nullptr, std::nullopt, true) == g.prompt + std::string(opened));
-        REQUIRE(format_chat(messages, jinja, family, true, list, nullptr, std::nullopt, false) == g.prompt + std::string(closed));
+        REQUIRE(format_chat(messages, jinja, family, true, list, nullptr, std::nullopt, "on") == g.prompt + std::string(opened));
+        REQUIRE(format_chat(messages, jinja, family, true, list, nullptr, std::nullopt, "off") == g.prompt + std::string(closed));
     }
     REQUIRE(reply_style(jinja, family) == ReplyStyle::QwenXml);
     // What the template refuses.
@@ -972,7 +972,7 @@ void answer_tests(const fs::path& path) {
         const auto start = std::chrono::steady_clock::now();
         model.reset();
         const auto prompt = format_chat(std::vector<ChatMessage>{{"user", question}}, tokenizer.chat_template(), tokenizer.architecture(),
-                                        true, {}, nullptr, false);
+                                        true, {}, nullptr, std::nullopt, "off");
         auto ids = tokenizer.encode_prompt(prompt);
         std::cout << question << " (" << ids.size() << " tokens)\n  ids:";
         std::string text;

@@ -49,6 +49,9 @@ FitqBytes fitq_drafter_bytes(const rdna4::fitq::File&, const dfl::DflashConfig&)
 // Throws std::runtime_error when the drafter was made for another model.
 void fitq_check_pair(const rdna4::fitq::File& target, const rdna4::fitq::File& drafter);
 
+// Why the kernels cannot run a file, or empty. They read the codes t2, t4, t5 and t6.
+std::string fitq_unreadable(const rdna4::fitq::File&);
+
 // What inspect() returns for a FITQ file.
 rdna4::WeightIndex fitq_index(const std::filesystem::path&);
 

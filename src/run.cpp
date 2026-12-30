@@ -1,11 +1,13 @@
 #include <rdna4/engine.hpp>
 #include <rdna4/address_space.hpp>
 #include <rdna4/calibration_v3.hpp>
+#include <rdna4/context_choice.hpp>
 #include <rdna4/generation.hpp>
 #include <rdna4/ngram_drafter.hpp>
 #include <rdna4/server.hpp>
 #include <rdna4/speculative.hpp>
 #include <rdna4/vision.hpp>
+#include "../backends/nemochonk/dflash_policy.hpp"
 #include <hip/hip_runtime_api.h>
 #include <charconv>
 #include <cmath>
@@ -31,6 +33,7 @@
 #else
 #include <spawn.h>
 #include <sys/resource.h>
+#include <poll.h>
 #include <sys/wait.h>
 #include <unistd.h>
 extern char** environ;
@@ -553,6 +556,71 @@ static bool read_chat_line(std::string& line) {
 #endif
 }
 
+// Waits for the first key of an answer. False: nobody typed in time, or there is no console to ask on.
+static bool console_answers(std::chrono::seconds limit) {
+    const auto end=std::chrono::steady_clock::now()+limit;
+#ifdef _WIN32
+    const auto input=GetStdHandle(STD_INPUT_HANDLE);
+    while(std::chrono::steady_clock::now()<end) {
+        INPUT_RECORD event{};
+        DWORD count{};
+        if(!PeekConsoleInputW(input,&event,1,&count)) return false;
+        if(!count) {
+            Sleep(30);
+            continue;
+        }
+        // Mouse, focus and keys such as Alt say nothing. The character itself stays for read_chat_line().
+        if(event.EventType==KEY_EVENT && event.Event.KeyEvent.bKeyDown && event.Event.KeyEvent.uChar.UnicodeChar) return true;
+        ReadConsoleInputW(input,&event,1,&count);
+    }
+    return false;
+#else
+    const auto left=std::chrono::duration_cast<std::chrono::milliseconds>(end-std::chrono::steady_clock::now()).count();
+    pollfd wait{STDIN_FILENO,POLLIN,0};
+    return ::poll(&wait,1,static_cast<int>(left))>0;
+#endif
+}
+static bool has_console() {
+#ifdef _WIN32
+    DWORD mode{};
+    // Status lines go to stderr, which the server points to stdout.
+    const auto out=_get_osfhandle(_fileno(stderr));
+    return GetConsoleMode(GetStdHandle(STD_INPUT_HANDLE),&mode) && out!=-1 && GetConsoleMode(reinterpret_cast<HANDLE>(out),&mode);
+#else
+    return ::isatty(STDIN_FILENO) && ::isatty(STDERR_FILENO);
+#endif
+}
+
+// The context for a server or a chat that was started without --ctx: what the user picks, or the default.
+static unsigned choose_context(const ContextChoices& choices, const ContextPlanner& plan, bool serve) {
+    constexpr std::chrono::seconds time_to_answer{20};
+    const auto standard=choices.fit[choices.standard].context;
+    auto chosen=standard;
+    bool answered=false;
+    if(choices.fit.size()>1 && has_console()) {
+        std::cerr<<context_question(choices,unsigned(time_to_answer.count()))<<std::flush;
+        while(!answered && console_answers(time_to_answer)) {
+            std::string line;
+            if(!read_chat_line(line)) break;
+            try {
+                chosen=context_answer(choices,line);
+                answered=plan(chosen).runnable;
+                if(!answered) std::cerr<<context_text(chosen)<<" does not fit here.\n> "<<std::flush;
+            } catch(const std::invalid_argument& e) {
+                std::cerr<<e.what()<<"\n> "<<std::flush;
+            }
+        }
+        if(!answered) {
+            chosen=standard;
+            std::cerr<<'\n';
+        }
+    }
+    std::cerr<<"Context: "<<context_text(chosen)<<" tokens. "
+             <<(answered?"--ctx "+context_text(chosen)+" skips this question.":std::string("This is the default; --ctx sets another length."))
+             <<(serve?" You can change it in the settings of the web UI.\n":"\n");
+    return chosen;
+}
+
 static void set_text_prompt(GenerationRequest& request, const Tokenizer& tokenizer, std::span<const ChatMessage> messages,
                             bool raw) {
     if(!raw) {
@@ -660,6 +728,8 @@ static int text_console(Session& session, SpeculativeSession* spec, const Tokeni
 
 static std::atomic<bool> stop_server{false};
 static_assert(std::atomic<bool>::is_always_lock_free);
+// In a process that holds the model for another server; see ModelKeeper.
+static std::optional<ModelProcessLink> parent_link;
 
 #ifdef _WIN32
 static BOOL WINAPI handle_server_interrupt(DWORD event) {
@@ -682,17 +752,9 @@ static std::string browse_url(const std::string& host, std::uint16_t port) {
     return "http://"+shown+":"+std::to_string(port)+"/";
 }
 
-static int serve_model(ServerOptions options, Session& session, SpeculativeSession* spec,
-                       const Tokenizer& tokenizer, const fs::path& model, const InferenceOptions& inference) {
-    const auto host=options.host;
-    const bool open_to_network=options.api_key.empty() && host!="127.0.0.1" && host!="localhost" && host!="::1" && host!="[::1]";
-    // Clients see the alias if there is one, the dashboard the file too.
-    options.info.file_name=path_text(model.filename());
-    if(options.info.model_name.empty()) options.info.model_name=options.info.file_name;
-    const auto name=options.info.model_name;
-    options.info.context=inference.context;
-    options.hardware_provider=[] { return hardware(); };
-    Server server(std::move(options),session,tokenizer,name,inference.context,spec);
+// Runs until Ctrl+C, or until the server that started this process lets it go.
+static int run_server(Server& server, const std::string& host, const std::string& name, bool open_to_network,
+                      std::function<void()> initialize_worker, const std::optional<KeepAlive>& keep_alive={}) {
     stop_server.store(false,std::memory_order_relaxed);
 #ifdef _WIN32
     if(!SetConsoleCtrlHandler(handle_server_interrupt,TRUE))
@@ -712,18 +774,66 @@ static int serve_model(ServerOptions options, Session& session, SpeculativeSessi
         ~Unregister() { ::sigaction(SIGINT,&prev_int,nullptr); ::sigaction(SIGTERM,&prev_term,nullptr); }
     } unregister{old_int,old_term};
 #endif
-    server.start([device=inference.primary] {
-        if(hipSetDevice(device)!=hipSuccess) throw std::runtime_error("cannot select the inference worker GPU");
-    });
-    std::cerr<<"Listening on "<<host<<':'<<server.port()<<" (Ctrl+C to stop)\n"
-             <<"Web UI and dashboard: "<<browse_url(host,server.port())
-             <<"  |  OpenAI API: "<<browse_url(host,server.port())<<"v1\n"
-             <<"Model name in the API: "<<name<<'\n';
-    if(open_to_network)
-        std::cerr<<"Warning: listening beyond loopback without --api-key; anyone who can reach this port can run prompts.\n";
+    server.start(std::move(initialize_worker));
+    if(parent_link) parent_link->ready(server.port());
+    else {
+        std::cerr<<"Listening on "<<host<<':'<<server.port()<<" (Ctrl+C to stop)\n"
+                 <<"Web UI and dashboard: "<<browse_url(host,server.port())
+                 <<"  |  OpenAI API: "<<browse_url(host,server.port())<<"v1\n"
+                 <<"Model name in the API: "<<name<<'\n';
+        if(keep_alive && *keep_alive)
+            std::cerr<<"The model is unloaded "<<jnum(double((*keep_alive)->count())/1000,0)
+                     <<" s after the last request and loaded again for the next one.\n";
+        if(open_to_network)
+            std::cerr<<"Warning: listening beyond loopback without --api-key; anyone who can reach this port can run prompts.\n";
+    }
     while(!stop_server.load(std::memory_order_relaxed)) std::this_thread::sleep_for(std::chrono::milliseconds(100));
     server.stop();
     return 0;
+}
+
+static bool open_to_network(const ServerOptions& options) {
+    const auto& host=options.host;
+    return options.api_key.empty() && host!="127.0.0.1" && host!="localhost" && host!="::1" && host!="[::1]";
+}
+
+static int serve_model(ServerOptions options, Session& session, SpeculativeSession* spec,
+                       const Tokenizer& tokenizer, const fs::path& model, const InferenceOptions& inference) {
+    const auto host=options.host;
+    const bool open=open_to_network(options);
+    // Clients see the alias if there is one, the dashboard the file too.
+    options.info.file_name=path_text(model.filename());
+    if(options.info.model_name.empty()) options.info.model_name=options.info.file_name;
+    const auto name=options.info.model_name;
+    options.info.context=inference.context;
+    options.hardware_provider=[] { return hardware(); };
+    Server server(std::move(options),session,tokenizer,name,inference.context,spec);
+    return run_server(server,host,name,open,[device=inference.primary] {
+        if(hipSetDevice(device)!=hipSuccess) throw std::runtime_error("cannot select the inference worker GPU");
+    });
+}
+
+// This process keeps the port and never touches a GPU. Another one has the model, so that the model can be loaded again with
+// another context, and unloaded if `keep_alive` is given.
+static int serve_apart(ServerOptions options, const std::optional<KeepAlive>& keep_alive, std::vector<std::basic_string<ArgChar>> arguments) {
+    const auto host=options.host;
+    const bool open=open_to_network(options);
+    bool first=true;
+    ModelKeeper keeper([&](const std::atomic<bool>& stop, std::size_t context) {
+        auto given=arguments;
+        // The user is asked and the hardware is measured at the first start only.
+        if(!std::exchange(first,false)) given.push_back(ARG("--skip-calibrate"));
+        if(context) {
+            const auto text=std::to_string(context);
+            given.push_back(ARG("--ctx")); // The last one counts.
+            given.emplace_back(text.begin(),text.end());
+        }
+        return launch_model_process(executable_path(),std::move(given),stop);
+    },keep_alive.value_or(KeepAlive{}),options.api_key,keep_alive.has_value());
+    keeper.load(stop_server);
+    const auto name=keeper.model_name();
+    Server server(std::move(options),keeper);
+    return run_server(server,host,name,open,{},keep_alive);
 }
 
 // The server's status lines go to stdout, those of the backends too: PowerShell ISE and Windows PowerShell with
@@ -781,7 +891,9 @@ static int mofu_main(int argc,ArgChar** argv) try {
                    "mofu serve FIRST.gguf [--host 127.0.0.1] [--port 8080] [--api-key KEY] [--allow-origin URL|*]\n"
                    "     [--alias NAME] [--ctx N] [--batch N] [--threads N] [--primary ID] [--secondary ID|-1]\n"
                    "     [--draft PATH] [--placement frozen|async|epoch] [--host-limit MIB]\n"
+                   "     [--vram-limit MIB] [--pin-limit MIB]\n"
                    "     [--mmproj FILE] [--image-max-tokens N] [--vision-device ID]\n"
+                   "     [--reasoning LEVEL] [--keep-alive TIME]\n"
                    "mofu FIRST.gguf (-p TEXT | --chat [-p TEXT]) [-n N] [--system TEXT] [--no-chat-template]\n"
                    "     [--temp F] [--top-k N] [--top-p F] [--min-p F] [--repeat-penalty F] [--seed N]\n"
                    "mofu FIRST.gguf [--primary ID] [--secondary ID|-1] [--steps N] [--warmup N] [--ctx N]\n"
@@ -791,13 +903,20 @@ static int mofu_main(int argc,ArgChar** argv) try {
                    "mofu FIRST.gguf --plan-only [--primary ID] [--secondary ID|-1] [--json OUT]\n"
                    "  --plan-only        inspect headers and device budgets, print the plan, and exit; also takes\n"
                    "                     Muse Glimmer FITQ files (FILE.fitq or its folder, --draft drafter.fitq)\n"
-                   "  --ctx N            session context in tokens, 1..1048576 (1M), above 262144 only if the model has it\n"
+                   "  --ctx N            session context in tokens, 1..1048576 or 64K, 1M; above 262144 only if the model has it.\n"
+                   "                     Without it serve and --chat ask, and take up to 128K if you do not answer;\n"
+                   "                     default elsewhere: 4096\n"
                    "  --host, --port     serve: listen address; open http://HOST:PORT/ for the web UI\n"
-                   "  --api-key KEY      serve: require Authorization: Bearer KEY (also allows any browser origin)\n"
+                   "  --api-key KEY      serve: require Authorization: Bearer KEY, also for /health (allows any browser\n"
+                   "                     origin)\n"
                    "  --allow-origin URL serve without a key: let pages from URL (http(s)://host[:port], or *)\n"
                    "                     call the API (repeatable); default: loopback pages and the web UI only\n"
                    "  -a, --alias NAME   serve: name of the model in the API, so that clients can keep their settings\n"
                    "                     when you load another file (default: the file name)\n"
+                   "  --reasoning LEVEL  serve: how much the model thinks before it answers if a request does not say:\n"
+                   "                     off, on, low, medium, high, ... - the closest level the model has\n"
+                   "  --keep-alive TIME  serve: unload the model after this time without a request (5m, 1h30m, 90 seconds)\n"
+                   "                     and load it again for the next one; default: it stays loaded\n"
                    "  --mmproj FILE      serve: read images with this encoder (Qwen4 35B, Qwen3.8 Flash Next,\n"
                    "                     Gemma 4 26B and 31B, Muse Glimmer, NemoChonk)\n"
                    "  --image-max-tokens N  tokens a large image may take (default 2048, Muse on one GPU 1024;\n"
@@ -813,7 +932,8 @@ static int mofu_main(int argc,ArgChar** argv) try {
                    "  --secondary ID|-1  second GPU, -1: none. Default: the plan decides. Qwen3.8 Flash Next uses\n"
                    "                     one only if you name it here\n"
                    "  --draft PATH       model drafter for Gemma 31B, Gemma 26B A4B, NemoChonk or\n"
-                   "                     Qwen3.8 Flash Next (GGUF)\n"
+                   "                     Qwen3.8 Flash Next (GGUF). NemoChonk takes it twice: its MTP GGUF and\n"
+                   "                     a DFlash-2 folder (config.json + model.safetensors)\n"
                    "  --draft-lookup     prompt/history n-gram drafting with a batch-verify target\n"
                    "  --draft-topk N     GPU draft candidates (1-64, default 2); greedy uses rank 0\n"
                    "  --muse-split R     Muse/generic TP2 rank-0 share, 0.20..0.50 (overrides MOFU_MUSE_SPLIT)\n"
@@ -824,28 +944,36 @@ static int mofu_main(int argc,ArgChar** argv) try {
                    "  --json OUT         per-step latency, page faults and working set as JSON (no logits)\n"
                    "  --reset-mode       kv: clear KV/position; full: also restore placement state\n"
                    "  --placement        expert placement for DeepSeek (async, epoch, frozen) and NemoChonk (async, frozen)\n"
-                   "  --host-limit MIB   plan for this much RAM (DeepSeek, Qwen 3.8 / 4, Gemma 26B A4B, NemoChonk)\n"
-                   "  --vram-limit MIB   cap the VRAM to plan with on each GPU\n"
+                   "  --host-limit MIB   simulate a PC with this much total RAM (OS reserve is still subtracted;\n"
+                   "                     use --pin-limit to cap pinned experts)\n"
+                   "  --vram-limit MIB   use at most this much VRAM of each GPU. No effect above what is free anyway;\n"
+                   "                     MOFU_DISPLAY_RESERVE_MIB sets what a GPU with a monitor leaves free (1024)\n"
+                   "  --pin-limit MIB    pin at most this much RAM for experts (Task Manager: shared GPU memory), at least\n"
+                   "                     2048; the others stay in ordinary RAM, which is slower (Qwen 3.8 / 4,\n"
+                   "                     Qwen3.5 MoE, NemoChonk)\n"
                    "  --force FILE       teacher forcing: decode step i feeds FILE's token i-1 instead of the greedy\n"
                    "                     prediction (parity against a reference continuation; top1 is still recorded)\n";
         return argc<2 || (serve && argc==2)?2:0;
     }
     const auto model_arg=serve?2:1;
     ServerOptions server_options;
+    std::optional<KeepAlive> keep_alive; // Set: the model may be unloaded.
+    std::vector<int> own;                // Arguments with a value that this process does not get.
     if (serve) {
         if (const auto* key = std::getenv("MOFU_API_KEY"); key && *key) server_options.api_key = key;
     }
     InferenceOptions o;
     o.primary=-1;
     fs::path dump,json_out,tokens_file,draft_path,force_file,mmproj;
+    std::vector<fs::path> more_drafts; // a second --draft (NemoChonk: its MTP GGUF and a DFlash-2 folder)
     std::optional<unsigned> image_max_tokens,vision_device;
     bool explicit_secondary=false,plan_only=false,auto_plan=true,chat=false,raw=false,sampling_flags=false;
-    bool draft_lookup=false,skip_calibrate=false;
+    bool draft_lookup=false,skip_calibrate=false,context_given=false;
     std::optional<std::string> prompt,system;
     std::optional<unsigned> max_tokens;
     GenerationRequest generation;
     std::optional<unsigned> threads;
-    std::optional<Bytes> host_limit,vram_limit;
+    std::optional<Bytes> host_limit,vram_limit,pin_limit;
     std::optional<Placement> placement;
     std::optional<int> draft_topk;
     unsigned steps=1,warmup=0,extra_passes=0;
@@ -888,15 +1016,30 @@ static int mofu_main(int argc,ArgChar** argv) try {
         else if(k==ARG("--force")) force_file=argv[i];
         else if(k==ARG("--draft")) {
             if(v.empty()) throw std::invalid_argument("--draft expects a model path");
-            draft_path=argv[i];
+            if(draft_path.empty()) draft_path=argv[i];
+            else more_drafts.emplace_back(argv[i]);
         }
         else if(k==ARG("--draft-topk")) draft_topk=int(number(argv[i]));
         else if(k==ARG("--muse-split")) o.dense_ratio_small=numeric_arg<double>(v);
         else if(serve && k==ARG("--host")) {
             if(v.empty()) throw std::invalid_argument("--host expects a host name or address");
             server_options.host=utf8_arg(v);
+            own.push_back(i-1);
         }
-        else if(serve && k==ARG("--port")) server_options.port=numeric_arg<std::uint16_t>(v);
+        else if(serve && k==ARG("--port")) {
+            server_options.port=numeric_arg<std::uint16_t>(v);
+            own.push_back(i-1);
+        }
+        else if(serve && k==ARG("--keep-alive")) {
+            keep_alive=parse_keep_alive(utf8_arg(v));
+            own.push_back(i-1);
+        }
+        else if(serve && k==ARG("--model-process"))
+            parent_link.emplace(utf8_arg(v),[] { stop_server.store(true,std::memory_order_relaxed); });
+        else if(serve && k==ARG("--reasoning")) {
+            if(v.empty()) throw std::invalid_argument("--reasoning expects a level, for example off, low or high");
+            server_options.thinking=utf8_arg(v);
+        }
         else if(serve && k==ARG("--api-key")) {
             if(v.empty()) throw std::invalid_argument("--api-key expects a non-empty key");
             server_options.api_key=utf8_arg(v);
@@ -921,11 +1064,12 @@ static int mofu_main(int argc,ArgChar** argv) try {
         else if(k==ARG("--secondary")) {o.secondary=v==ARG("-1")?-1:int(number(argv[i]));explicit_secondary=true;}
         else if(k==ARG("--steps")) { steps=number(argv[i]); explicit_steps=true; }
         else if(k==ARG("--warmup")) warmup=number(argv[i]);
-        else if(k==ARG("--ctx")) o.context=number(argv[i]);
+        else if(k==ARG("--ctx")) { o.context=parse_context(utf8_arg(v)); context_given=true; }
         else if(k==ARG("--batch")) {o.batch=number(argv[i]);o.explicit_batch=true;}
         else if(k==ARG("--threads")) threads=number(argv[i]);
         else if(k==ARG("--host-limit")) host_limit=Bytes{number(argv[i])}*MiB;
         else if(k==ARG("--vram-limit")) vram_limit=Bytes{number(argv[i])}*MiB;
+        else if(k==ARG("--pin-limit")) pin_limit=Bytes{number(argv[i])}*MiB;
         else if(k==ARG("--reset-mode")) {
             if(v==ARG("kv")) o.reset_mode=ResetMode::Kv;
             else if(v==ARG("full")) o.reset_mode=ResetMode::Full;
@@ -941,6 +1085,16 @@ static int mofu_main(int argc,ArgChar** argv) try {
     if(serve && (text_mode || plan_only || !ids.empty() || !tokens_file.empty() || explicit_steps ||
                  !dump.empty() || !force_file.empty() || !json_out.empty() || warmup || extra_passes))
         throw std::invalid_argument("serve accepts model and server options");
+    if(serve && !parent_link) {
+        std::vector<std::basic_string<ArgChar>> arguments;
+        for(int i=1;i<argc;++i) {
+            if(std::find(own.begin(),own.end(),i)!=own.end()) ++i; // With its value.
+            else arguments.emplace_back(argv[i]);
+        }
+        for(const auto* text:{ARG("--host"),ARG("127.0.0.1"),ARG("--port"),ARG("0")}) arguments.emplace_back(text);
+        server_options.images=!mmproj.empty();
+        return serve_apart(std::move(server_options),keep_alive,std::move(arguments));
+    }
     if(!plan_only && !text_mode && (max_tokens || raw || system || sampling_flags || !generation.stop_strings.empty()))
         throw std::invalid_argument("text options require --prompt or --chat");
     if(text_mode && (!ids.empty() || !tokens_file.empty()))
@@ -982,12 +1136,43 @@ static int mofu_main(int argc,ArgChar** argv) try {
 #ifndef MOFU_QWEN35_HIP
     if(!plan_only && qwen35) throw std::runtime_error(qwen35_unavailable(w.model));
 #endif
-    if(o.context>max_context(w)) throw std::invalid_argument(context_too_long(w,o.context));
+    if(o.context>max_context(w)) {
+        if(context_given) throw std::invalid_argument(context_too_long(w,o.context));
+        o.context=max_context(w);
+    }
+    // A conversation grows. Without --ctx its length is chosen once the hardware is known.
+    const bool open_context=!context_given && (serve || chat) && auto_plan && !plan_only;
+    const auto longest_offered=trained_context(w);
     const auto* draft_env=qwen4exp?ARG("MOFU_QFN_DFLASH2"):gemma_moe?ARG("MOFU_G4MOE_DRAFT"):nemochonk?ARG("MOFU_NEMO_DRAFT"):muse?ARG("MOFU_MUSE_DRAFT"):nullptr;
     if(!draft_path.empty() && !gemma && !draft_env)
         throw std::invalid_argument("--draft requires Gemma 31B, Gemma 26B A4B, Muse, NemoChonk or Qwen3.8 Flash Next");
     if(draft_topk && !gemma) throw std::invalid_argument("--draft-topk applies to Gemma 31B MTP only");
-    if(draft_env) {
+    if(!more_drafts.empty() && (!nemochonk || more_drafts.size()>1))
+        throw std::invalid_argument("--draft is given twice only for NemoChonk: its MTP GGUF and a DFlash-2 folder");
+    // NemoChonk: the native MTP GGUF and/or a DFlash-2 folder, from --draft (up to twice) or MOFU_NEMO_DRAFT / MOFU_NEMO_DFLASH2.
+    // A folder is never sized as a file. The backend reads both variables, set here to what was classified.
+    fs::path nemo_mtp,nemo_dflash;
+    if(nemochonk) {
+        std::vector<fs::path> given;
+        if(!draft_path.empty()) {
+            given.push_back(draft_path);
+            given.insert(given.end(),more_drafts.begin(),more_drafts.end());
+        } else {
+            for(const auto* key:{ARG("MOFU_NEMO_DRAFT"),ARG("MOFU_NEMO_DFLASH2")})
+                if(const auto* value=env_get(key);value && *value) given.emplace_back(value);
+        }
+        nc::df2::NemoDraftSpec drafts;
+        for(const auto& path:given) drafts.add(path);
+        // Read before any GPU work: a wrong DFlash-2 config fails here.
+        if(drafts.dflash) (void)nc::df2::DflashConfig::load(drafts.dflash->config);
+        if(drafts.mtp) nemo_mtp=drafts.mtp->path;
+        if(drafts.dflash) nemo_dflash=drafts.dflash->path;
+        if(!env_set(ARG("MOFU_NEMO_DRAFT"),nemo_mtp.empty()?ARG(""):nemo_mtp.c_str()) ||
+           !env_set(ARG("MOFU_NEMO_DFLASH2"),nemo_dflash.empty()?ARG(""):nemo_dflash.c_str()))
+            throw std::runtime_error("cannot set draft backend environment");
+        draft_path=!nemo_mtp.empty()?nemo_mtp:nemo_dflash;
+    }
+    if(draft_env && !nemochonk) {
         if(!draft_path.empty()) {
             if(!env_set(draft_env,draft_path.c_str())) throw std::runtime_error("cannot set draft backend environment");
         } else if(const auto* value=env_get(draft_env);value && *value) {
@@ -1024,6 +1209,9 @@ static int mofu_main(int argc,ArgChar** argv) try {
     if(host_limit && ((!qwen4exp && !gemma_moe && !deepseek && !nemochonk && !inkling && !qwen35) || (!plan_only && !auto_plan)))
         throw std::invalid_argument("--host-limit requires DeepSeek, Qwen3.8 Flash Next, Qwen4 35B, Qwen3.5, Gemma 26B A4B, NemoChonk or Inkling-2-Mini planning");
     if(vram_limit && !plan_only && !auto_plan) throw std::invalid_argument("--vram-limit requires automatic placement");
+    if(pin_limit && ((!qwen4exp && !qwen35 && !nemochonk) || (!plan_only && !auto_plan)))
+        throw std::invalid_argument("--pin-limit requires Qwen3.8 Flash Next, Qwen4 35B, Qwen3.5 or NemoChonk planning");
+    if(pin_limit && *pin_limit<2048*MiB) throw std::invalid_argument("--pin-limit expects at least 2048 MiB");
     const auto batch_env=o.explicit_batch?std::nullopt:gemma?env_number(ARG("MOFU_G4_UBATCH")):
         deepseek?env_number(ARG("MOFU_DS_PREFILL")):qwen4exp?env_number(ARG("MOFU_QFN_PREFILL")):qwen35?env_number(ARG("MOFU_QWEN35_PREFILL")):
         gemma_moe?env_number(ARG("MOFU_G4MOE_UBATCH")):muse?env_number(ARG("MOFU_MUSE_PREFILL")):
@@ -1052,7 +1240,11 @@ static int mofu_main(int argc,ArgChar** argv) try {
     }
     std::optional<Tokenizer> tokenizer;
     std::vector<ChatMessage> messages;
-    if(serve) tokenizer=Tokenizer::load(w.files.front());
+    if(serve) {
+        tokenizer=Tokenizer::load(w.files.front());
+        // A wrong level fails here rather than after the model has loaded.
+        if(!server_options.thinking.empty()) OpenAiApi(*tokenizer,{},o.context).set_thinking(server_options.thinking);
+    }
     if(text_mode && !plan_only) {
 #ifdef _WIN32
         SetConsoleOutputCP(CP_UTF8);
@@ -1064,7 +1256,7 @@ static int mofu_main(int argc,ArgChar** argv) try {
         if(prompt) {
             messages.push_back({"user",std::move(*prompt)});
             set_text_prompt(generation,*tokenizer,messages,raw);
-            if(generation.prompt_tokens.empty() || generation.prompt_tokens.size()>=o.context)
+            if(generation.prompt_tokens.empty() || generation.prompt_tokens.size()>=(open_context?longest_offered:o.context))
                 throw std::invalid_argument("prompt leaves no room for generation within --ctx");
         } else if(!raw) (void)format_chat(*tokenizer,std::vector<ChatMessage>{{"user",""}});
         generation.context=o.context;
@@ -1081,6 +1273,7 @@ static int mofu_main(int argc,ArgChar** argv) try {
         request.threads=threads;
         request.host_limit=host_limit;
         request.gpu_limit=vram_limit;
+        request.pin_limit=pin_limit;
         // 0: later prompts of any length may follow (serve, --chat).
         request.prompt_tokens=chat?0:static_cast<unsigned>(tokenizer?generation.prompt_tokens.size():ids.size());
         if(o.primary>=0) request.primary=o.primary;
@@ -1106,6 +1299,10 @@ static int mofu_main(int argc,ArgChar** argv) try {
             request.draft_path=draft_path;
             request.draft_topk=draft_topk.value_or(2);
             request.draft_bytes=fs::file_size(draft_path);
+        }
+        if(nemochonk) {
+            request.draft_path=nemo_mtp;
+            request.nemo_dflash_path=nemo_dflash;
         }
         if((qwen4exp || muse) && !draft_path.empty()) {
             std::error_code none;
@@ -1133,7 +1330,26 @@ static int mofu_main(int argc,ArgChar** argv) try {
         }
         const double lookup_ms=std::chrono::duration<double,std::milli>(Clock::now()-lookup_start).count();
         const bool cached=!calibration.cpu.empty();
-        planned=make_plan(h,cached?&calibration:nullptr,w,request);
+        const auto plan_with=[&](unsigned context) {
+            auto asked=request;
+            asked.context=context;
+            return make_plan(h,cached?&calibration:nullptr,w,asked);
+        };
+        ContextChoices choices;
+        if(serve && !plan_only) {
+            choices=context_choices(longest_offered,plan_with);
+            for(std::size_t i=0;i<choices.fit.size();++i)
+                server_options.info.contexts.push_back({choices.fit[i].context,choices.fit[i].kv,choices.fit[i].lost,i==choices.standard});
+        }
+        if(open_context) {
+            if(!serve) choices=context_choices(longest_offered,plan_with);
+            // If not even the shortest one fits, the plan below says why.
+            if(!choices.fit.empty()) o.context=choose_context(choices,plan_with,serve);
+            if(text_mode && generation.prompt_tokens.size()>=o.context)
+                throw std::invalid_argument("prompt leaves no room for generation within a context of "+context_text(o.context));
+            generation.context=o.context;
+        }
+        planned=plan_with(o.context);
         if(plan_only) {
             const auto json=plan_json(planned,h,cached,lookup_ms);
             std::cout<<json;
@@ -1444,7 +1660,8 @@ static int mofu_main(int argc,ArgChar** argv) try {
     }
     return 0;
 } catch(const std::exception& e) {
-    std::cerr<<"error: "<<e.what()<<'\n';
+    if(parent_link) parent_link->failed(e.what()); // The server that started this process reports it.
+    else std::cerr<<"error: "<<e.what()<<'\n';
     return 1;
 }
 

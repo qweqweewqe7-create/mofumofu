@@ -275,13 +275,64 @@ __global__ __launch_bounds__(256) void k_wide_convolve(Linear l, const Step* __r
     }
     if (ch >= key_channels) out.columns[(size_t(t / kBlock) * (inputs - key_channels) + ch - key_channels) * kBlock + t % kBlock] = __float2half(v);
 }
+// The same for a block of kBlock tokens a workgroup: the inputs are read once, and a channel's kBlock values of the columns
+// leave in one 32-byte store instead of kBlock stores 32 bytes apart. Same values bit for bit.
+__global__ __launch_bounds__(256) void k_wide_convolve_block(Linear l, const Step* __restrict__ step, const float* __restrict__ qkvz, Convolved out,
+                                                           int M, int width, int inputs, int key_channels, float eps) {
+    __shared__ float squares[kBlock][8];
+    const int first = blockIdx.y * kBlock, wave = threadIdx.x >> 5, lane = threadIdx.x & 31, ch = blockIdx.x * 256 + threadIdx.x, pos = step->pos;
+    float taps[4];
+    __builtin_memcpy(taps, reinterpret_cast<const float4*>(l.conv) + ch, sizeof(taps));
+    float in[kBlock + 3]; // Token first - 3 + i
+#pragma unroll
+    for (int i = 0; i < kBlock + 3; ++i) {
+        const int from = first - 3 + i;
+        in[i] = from >= M || pos + from < 0 ? 0.0f : from >= 0 ? qkvz[size_t(from) * width + ch] : l.ring_in[size_t((pos + from) & (kRing - 1)) * inputs + ch];
+    }
+    float v[kBlock];
+#pragma unroll
+    for (int t = 0; t < kBlock; ++t) {
+        float sum = 0;
+        if (first + t < M) {
+#pragma unroll
+            for (int j = 0; j < 4; ++j)
+                if (pos + first + t - 3 + j >= 0) sum = fmaf(taps[j], in[t + j], sum);
+            sum = silu(sum);
+        }
+        v[t] = sum;
+    }
+    if (ch < 2 * key_channels) {
+#pragma unroll
+        for (int t = 0; t < kBlock; ++t) {
+            const float part = wave_sum(v[t] * v[t]);
+            if (!lane) squares[t][wave] = part;
+        }
+        __syncthreads();
+#pragma unroll
+        for (int t = 0; t < kBlock; ++t) {
+            const float* q = squares[t] + (wave & 4);
+            v[t] *= 1.0f / sqrtf(q[0] + q[1] + q[2] + q[3] + eps);
+            out.rows[size_t(first + t) * 2 * key_channels + ch] = __float2half(v[t]);
+        }
+    }
+    if (ch >= key_channels) {
+        __half h[kBlock];
+#pragma unroll
+        for (int t = 0; t < kBlock; ++t) h[t] = __float2half(v[t]);
+        uint4 both[2];
+        __builtin_memcpy(both, h, sizeof(both));
+        auto* to = reinterpret_cast<uint4*>(out.columns + (size_t(first / kBlock) * (inputs - key_channels) + ch - key_channels) * kBlock);
+        to[0] = both[0], to[1] = both[1];
+    }
+}
 __device__ __forceinline__ Float8v dot16(const Half8v& a, const Half8v& b, const Float8v& c) { return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b, c); }
-// One workgroup a head, a wave for 16 rows of the state. A lane holds eight columns of each 16 of its row.
-__global__ __launch_bounds__(256) void k_wide_state(Linear l, Convolved in, float* __restrict__ out, int M, int heads,
-                                                  int key_heads, int inputs) {
+// A wave for 16 rows of the state of a head. A lane holds eight columns of each 16 of its row. The rows do not depend on each
+// other, so the waves of a head need not share a workgroup.
+__device__ __forceinline__ void state_rows(const Linear& l, const Convolved& in, float* __restrict__ out, int M, int heads, int key_heads, int inputs,
+                                           int head, int wave) {
     constexpr int kSteps = kState / 16;
-    const int lane = threadIdx.x & 31, line = lane & 15, half = lane >> 4, head = blockIdx.x, key = head % key_heads;
-    const int row = (threadIdx.x >> 5) * 16 + line, key_channels = key_heads * kState;
+    const int lane = threadIdx.x & 31, line = lane & 15, half = lane >> 4, key = head % key_heads;
+    const int row = wave * 16 + line, key_channels = key_heads * kState;
     auto* state = reinterpret_cast<uint4*>(l.state + (size_t(head) * kState + row) * kState + half * 8);
     Float8v s[kSteps];
 #pragma unroll
@@ -352,6 +403,129 @@ __global__ __launch_bounds__(256) void k_wide_state(Linear l, Convolved in, floa
                     d[t] = fmaf(-d[j], g * __shfl(kk[j % 8], j / 8 * 16 + t, 32), d[t]);
                 }
                 y[t] = fmaf(d[j], g * __shfl(kq[j % 8], j / 8 * 16 + t, 32), y[t]);
+            }
+        }
+        Half8v change;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) change[i] = _Float16(half ? d[i + 8] * tail[i + 8] : d[i] * tail[i]);
+#pragma unroll
+        for (int i = 0; i < kSteps; ++i) s[i] = dot16(__builtin_bit_cast(Half8v, back[i]), change, s[i] * decay);
+        if (!half)
+#pragma unroll
+            for (int t = 0; t < kBlock; ++t)
+                if (first + t < M) out[(size_t(first + t) * heads + head) * kState + row] = y[t];
+    }
+#pragma unroll
+    for (int i = 0; i < kSteps; ++i) {
+        uint4 v[2];
+        __builtin_memcpy(v, &s[i], 32);
+        state[i * 4] = v[0], state[i * 4 + 1] = v[1];
+    }
+}
+// One workgroup a head.
+__global__ __launch_bounds__(256) void k_wide_state(Linear l, Convolved in, float* __restrict__ out, int M, int heads, int key_heads, int inputs) {
+    state_rows(l, in, out, M, heads, key_heads, inputs, blockIdx.x, threadIdx.x >> 5);
+}
+
+// Orders the local memory of a wave between its lanes.
+__device__ __forceinline__ void wave_lds_sync() {
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront");
+    __builtin_amdgcn_wave_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront");
+}
+// state_rows with the same arithmetic in the same order, but the coefficients of the solve, g(j, t) (k_j . k_t) and
+// g(j, t) (k_j . q_t), come from all lanes at once through the local memory instead of one by one through scalar registers:
+// that chain of lane reads and scalar products was most of the time. Waves waves a workgroup, kState / 16 / Waves workgroups
+// a head. (Keeping the keys in local memory or loading the next block early ran out of registers and was slower.)
+template <int Waves>
+__global__ __launch_bounds__(Waves * 32) void k_wide_state_split(Linear l, Convolved in, float* __restrict__ out, int M, int heads, int key_heads, int inputs) {
+    constexpr int kSteps = kState / 16;
+    __shared__ float shared_tri[Waves][2][kBlock][kBlock]; // [wave][kk, kq][j][t]
+    const int lane = threadIdx.x & 31, line = lane & 15, half = lane >> 4, wave = threadIdx.x >> 5, head = blockIdx.x, key = head % key_heads;
+    const int row = (blockIdx.y * Waves + wave) * 16 + line, key_channels = key_heads * kState;
+    float (*tri)[kBlock][kBlock] = shared_tri[wave];
+    auto* state = reinterpret_cast<uint4*>(l.state + (size_t(head) * kState + row) * kState + half * 8);
+    Float8v s[kSteps];
+#pragma unroll
+    for (int i = 0; i < kSteps; ++i) {
+        uint4 v[2] = {state[i * 4], state[i * 4 + 1]};
+        __builtin_memcpy(&s[i], v, 32);
+    }
+    for (int first = 0; first < M; first += kBlock) {
+        const auto* tokens = reinterpret_cast<const uint4*>(in.rows + size_t(first + line) * 2 * key_channels) + half;
+        const auto* columns = in.columns + size_t(first / kBlock) * (inputs - key_channels) * kBlock;
+        uint4 k[kSteps], q[kSteps], back[kSteps], value[2];
+#pragma unroll
+        for (int i = 0; i < kSteps; ++i) k[i] = tokens[(key_channels + key * kState) / 8 + i * 2];
+#pragma unroll
+        for (int i = 0; i < kSteps; ++i) q[i] = tokens[key * kState / 8 + i * 2];
+#pragma unroll
+        for (int i = 0; i < kSteps; ++i) back[i] = reinterpret_cast<const uint4*>(columns)[(key * kState + i * 16 + line) * 2 + half];
+#pragma unroll
+        for (int i = 0; i < 2; ++i) value[i] = reinterpret_cast<const uint4*>(columns)[(key_channels + head * kState + row) * 2 + i];
+        float learn[kBlock], keep[kBlock];
+#pragma unroll
+        for (int t = 0; t < kBlock; ++t) {
+            const float2 g = in.gates[size_t(first + t) * heads + head];
+            learn[t] = g.x, keep[t] = g.y;
+        }
+        Float8v kk(0.0f), kq(0.0f), sk(0.0f), sq(0.0f);
+#pragma unroll
+        for (int i = 0; i < kSteps; ++i) {
+            const Half8v ki = __builtin_bit_cast(Half8v, k[i]), qi = __builtin_bit_cast(Half8v, q[i]), si = __builtin_convertvector(s[i], Half8v);
+            kk = dot16(ki, ki, kk);
+            kq = dot16(ki, qi, kq);
+            sk = dot16(ki, si, sk);
+            sq = dot16(qi, si, sq);
+        }
+        // Lane (t, half) has the products of tokens j = 8 half + i with token t. g(j, t): decays behind j up to t, multiplied
+        // in the order the plain kernel does.
+        wave_lds_sync();
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int j = half * 8 + i;
+            float g = 1;
+#pragma unroll
+            for (int u = 0; u < kBlock; ++u)
+                if (u > j && u <= line) g *= keep[u];
+            tri[0][j][line] = g * kk[i];
+            tri[1][j][line] = g * kq[i];
+        }
+        wave_lds_sync();
+        float d[kBlock], y[kBlock], v[kBlock], decay = 1;
+        {
+            const auto both = __builtin_bit_cast(Half8v, value[0]), rest = __builtin_bit_cast(Half8v, value[1]);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                v[i] = both[i], v[i + 8] = rest[i];
+                const float a = sk[i], b = sq[i], other_a = __shfl_xor(a, 16, 32), other_b = __shfl_xor(b, 16, 32);
+                d[i] = half ? other_a : a, d[i + 8] = half ? a : other_a;
+                y[i] = half ? other_b : b, y[i + 8] = half ? b : other_b;
+            }
+        }
+#pragma unroll
+        for (int t = 0; t < kBlock; ++t) {
+            decay *= keep[t];
+            d[t] = v[t] - decay * d[t];
+            y[t] *= decay;
+        }
+        float after = 1;
+        float tail[kBlock];
+#pragma unroll
+        for (int t = kBlock - 1; t >= 0; --t) {
+            tail[t] = after;
+            after *= keep[t];
+        }
+#pragma unroll
+        for (int j = 0; j < kBlock; ++j) {
+            d[j] *= learn[j];
+            float a[kBlock], b[kBlock];
+            __builtin_memcpy(a, tri[0][j], sizeof(a));
+            __builtin_memcpy(b, tri[1][j], sizeof(b));
+#pragma unroll
+            for (int t = j; t < kBlock; ++t) {
+                if (t > j) d[t] = fmaf(-d[j], a[t], d[t]);
+                y[t] = fmaf(d[j], b[t], y[t]);
             }
         }
         Half8v change;
@@ -536,15 +710,30 @@ __global__ __launch_bounds__(256) void k_wide_down(Experts e, const Tile* __rest
         if (m < tile.count) put(rows, size_t(order[tile.first + m]) * E + first + c, v);
     });
 }
-__global__ void k_wide_sum(const uint16_t* __restrict__ rows, const float* __restrict__ weights, float* __restrict__ out, int E, int routes, int total) {
-    const int at = blockIdx.x * blockDim.x + threadIdx.x;
+// The same for eight neighbouring values a thread: 16-byte loads. The same sums in the same order.
+__global__ __launch_bounds__(256) void k_wide_sum8(const uint16_t* __restrict__ rows, const float* __restrict__ weights, float* __restrict__ out, int E,
+                                                 int routes, size_t total) {
+    const size_t at = (size_t(blockIdx.x) * blockDim.x + threadIdx.x) * 8u;
     if (at >= total) return;
-    const int m = at / E;
+    const size_t m = at / size_t(E), col = at % size_t(E);
+    float sum[8] = {};
+    for (int k = 0; k < routes; ++k) {
+        const float w = weights[m * size_t(routes) + size_t(k)];
+        Half8v v;
+        __builtin_memcpy(&v, rows + (m * size_t(routes) + size_t(k)) * size_t(E) + col, 16);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) sum[i] = fmaf(w, float(v[i]), sum[i]);
+    }
+    __builtin_memcpy(out + at, sum, 32);
+}
+__global__ void k_wide_sum(const uint16_t* __restrict__ rows, const float* __restrict__ weights, float* __restrict__ out, int E, int routes, size_t total) {
+    const size_t at = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (at >= total) return;
+    const size_t m = at / size_t(E), col = at % size_t(E);
     float sum = 0;
-    for (int k = 0; k < routes; ++k) sum = fmaf(weights[m * routes + k], get(rows, (size_t(m) * routes + k) * E + at % E), sum);
+    for (int k = 0; k < routes; ++k) sum = fmaf(weights[m * size_t(routes) + size_t(k)], get(rows, (m * size_t(routes) + size_t(k)) * size_t(E) + col), sum);
     out[at] = sum;
 }
-
 } // namespace
 
 template <typename Weights>
@@ -586,15 +775,20 @@ void launch_wide_mix(hipStream_t s, Mat8 down, Mat8 up, const uint16_t* n, float
     ok("mixer");
 }
 void launch_wide_linear(hipStream_t s, const Linear& l, const Step* step, const float* qkvz, const float* gates, float* convolved, uint16_t* out, int M,
-                        int heads, int key_heads, float eps) {
+                        int heads, int key_heads, float eps, bool fast) {
     const int inputs = (2 * key_heads + heads) * kState, width = inputs + heads * kState;
     const int key_channels = key_heads * kState, padded = groups(M, kBlock) * kBlock;
     auto* raw = convolved;
     auto* halves = reinterpret_cast<__half*>(raw + size_t(M) * heads * kState);
     const Convolved c{halves, halves + size_t(padded) * 2 * key_channels, reinterpret_cast<float2*>(halves + size_t(padded) * (key_channels + inputs))};
     k_wide_gates<<<dim3(groups(padded * heads, 256)), dim3(256), 0, s>>>(l, gates, c.gates, M, padded, heads);
-    k_wide_convolve<<<dim3(inputs / 256, padded), dim3(256), 0, s>>>(l, step, qkvz, c, M, width, inputs, key_channels, eps);
-    k_wide_state<<<dim3(heads), dim3(256), 0, s>>>(l, c, raw, M, heads, key_heads, inputs);
+    if (fast) {
+        k_wide_convolve_block<<<dim3(inputs / 256, padded / kBlock), dim3(256), 0, s>>>(l, step, qkvz, c, M, width, inputs, key_channels, eps);
+        k_wide_state_split<4><<<dim3(heads, kState / 16 / 4), dim3(4 * 32), 0, s>>>(l, c, raw, M, heads, key_heads, inputs);
+    } else {
+        k_wide_convolve<<<dim3(inputs / 256, padded), dim3(256), 0, s>>>(l, step, qkvz, c, M, width, inputs, key_channels, eps);
+        k_wide_state<<<dim3(heads), dim3(256), 0, s>>>(l, c, raw, M, heads, key_heads, inputs);
+    }
     k_wide_state_out<<<dim3(groups(M * heads, 8)), dim3(256), 0, s>>>(l.norm, raw, qkvz, out, M * heads, heads, width, inputs, eps);
     k_wide_ring<<<dim3(inputs / 256, min(M, kRing)), dim3(256), 0, s>>>(step, qkvz, l.ring_in, M, width, inputs);
     k_wide_ring<<<dim3(1, min(M, kRing)), dim3(2 * heads), 0, s>>>(step, gates, l.ring_gate, M, 2 * heads, 2 * heads);
@@ -634,8 +828,11 @@ void launch_wide_experts_down(hipStream_t s, const Experts& e, const Tile* tiles
     with_format(e.down, [&]<class F>(F) { k_wide_down<F><<<dim3(E / kColumns, count), dim3(256), 0, s>>>(e, tiles, order, act, rows, E); });
     ok("experts");
 }
-void launch_wide_sum(hipStream_t s, const uint16_t* rows, const float* weights, float* out, int M, int E, int routes) {
-    k_wide_sum<<<dim3(groups(M * E, 256)), dim3(256), 0, s>>>(rows, weights, out, E, routes, M * E);
+void launch_wide_sum(hipStream_t s, const uint16_t* rows, const float* weights, float* out, int M, int E, int routes, bool fast) {
+    const size_t total = size_t(M) * size_t(E);
+    if (!total) return;
+    if (fast && E % 8 == 0) k_wide_sum8<<<dim3(uint32_t((total / 8u + 255u) / 256u)), dim3(256), 0, s>>>(rows, weights, out, E, routes, total);
+    else k_wide_sum<<<dim3(uint32_t((total + 255u) / 256u)), dim3(256), 0, s>>>(rows, weights, out, E, routes, total);
     ok("experts");
 }
 } // namespace qx

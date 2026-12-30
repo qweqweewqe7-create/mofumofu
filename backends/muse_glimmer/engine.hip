@@ -440,6 +440,10 @@ struct RankSession {
     DevBuf ffn_u_buf;    // FP32 [max_batch, ff_count] (only when MOFU_MUSE_FUSED_FFN=0)
     DevBuf ffn_q8_buf;   // block_q8_1 [kMaxDecodeRows, ff_count/32]
     DevBuf ffn_f16_buf;  // FP16 [max_batch, ff_count]
+    // MOFU_MUSE_FP8 (prefill chunks above kFp8MinRows rows; the FP16 buffers above then hold kFp8MinRows rows)
+    DevBuf x8_buf;       // Fp8Tile256 [max_batch, dim] (attention / FFN inputs, absolute chunk rows)
+    DevBuf o8_buf;       // Fp8Tile256 [max_batch, q_dim] (gated attention output, rows of the current part)
+    DevBuf h8_buf;       // Fp8Tile64 [max_batch, ff_count] (SiLU(gate) * up, rows of the current part)
     DevBuf logits_buf;   // FP32 [kMaxDecodeRows, vocab_count]
     DevBuf partial_buf;  // FP32 [kMaxDecodeRows][max_splits, q_head_count, 130]
     DevBuf tok_dev;      // int32 [max_batch] (constant 0..max_batch-1)
@@ -490,6 +494,7 @@ struct RankSession {
         q_buf.release(); k_buf.release(); v_buf.release(); gate_buf.release(); dec_qkvg_buf.release();
         o_q8_buf.release(); o_f16_buf.release();
         ffn_g_buf.release(); ffn_u_buf.release(); ffn_q8_buf.release(); ffn_f16_buf.release();
+        x8_buf.release(); o8_buf.release(); h8_buf.release();
         logits_buf.release(); partial_buf.release();
         tok_dev.release(); tok_rows_dev.release(); pos_dev.release(); step_dev.release();
         argmax_scratch.release(); dec_out.release();
@@ -574,6 +579,15 @@ public:
         const auto & cfg = model_->cfg;
         const int n_ranks = model_->tp.n_ranks;
         fused_ffn_ = muse_fused_ffn();
+        // MOFU_MUSE_FP8 (default on): prefill chunks of more than kFp8MinRows rows run every GEMM on 2x-rate FP8 E4M3
+        // WMMA (block-scaled activations and re-encoded Q4_K weights). Not bitwise identical to the FP16 path
+        // (prefill logits cos ~0.9999); =0 keeps the FP16 WMMA prefill. Needs the fused FFN and even q-head shards.
+        fp8_ = fused_ffn_ && env_flag("MOFU_MUSE_FP8", true);
+        for (int r = 0; r < n_ranks && fp8_; ++r) {
+            const auto & sh = model_->tp.rank[r];
+            fp8_ = (sh.q_head_start % 2) == 0 && (sh.q_head_count % 2) == 0 && (cfg.n_head / cfg.n_head_kv) % 2 == 0 &&
+                   (sh.ff_count % 256) == 0 && (cfg.n_embd % 256) == 0;
+        }
         graph_env_ = env_flag("MOFU_MUSE_GRAPH", true);
         // Transport / path switches (all default ON; =0 restores the previous g4 path for A/B):
         //   MOFU_MUSE_AR_FUSED   decode / verify / small-chunk BF16 AllReduce fused with the post-norm
@@ -645,7 +659,9 @@ public:
             rs.x_buf.alloc(rs.dev, M * dim * sizeof(float));
             rs.proj_buf.alloc(rs.dev, M * dim * sizeof(float));
             rs.x_q8_buf.alloc(rs.dev, M * (dim / 32) * sizeof(g4::block_q8_1));
-            rs.x_f16_buf.alloc(rs.dev, M * dim * sizeof(uint16_t));
+            // With FP8 the FP16 activations only serve chunks of up to kFp8MinRows rows.
+            const size_t M16 = fp8_ ? std::min<size_t>(M, kFp8MinRows) : M;
+            rs.x_f16_buf.alloc(rs.dev, M16 * dim * sizeof(uint16_t));
             rs.q_buf.alloc(rs.dev, M * q_dim * sizeof(float));
             rs.k_buf.alloc(rs.dev, M * kv_dim * sizeof(float));
             rs.v_buf.alloc(rs.dev, M * kv_dim * sizeof(float));
@@ -653,13 +669,18 @@ public:
             rs.dec_qkvg_buf.alloc(rs.dev, (2 * q_dim + 2 * kv_dim) * sizeof(float));
             const size_t R = rows_cap_;
             rs.o_q8_buf.alloc(rs.dev, R * (q_dim / 32) * sizeof(g4::block_q8_1));
-            rs.o_f16_buf.alloc(rs.dev, M * q_dim * sizeof(uint16_t));
+            rs.o_f16_buf.alloc(rs.dev, M16 * q_dim * sizeof(uint16_t));
             if (!fused_ffn_) {
                 rs.ffn_g_buf.alloc(rs.dev, M * ff_dim * sizeof(float));
                 rs.ffn_u_buf.alloc(rs.dev, M * ff_dim * sizeof(float));
             }
             rs.ffn_q8_buf.alloc(rs.dev, R * (ff_dim / 32) * sizeof(g4::block_q8_1));
-            rs.ffn_f16_buf.alloc(rs.dev, M * ff_dim * sizeof(uint16_t));
+            rs.ffn_f16_buf.alloc(rs.dev, M16 * ff_dim * sizeof(uint16_t));
+            if (fp8_ && max_batch_ > kFp8MinRows) {
+                rs.x8_buf.alloc(rs.dev, fp8_tiles256_bytes(M, dim));
+                rs.o8_buf.alloc(rs.dev, fp8_tiles256_bytes(M, q_dim));
+                rs.h8_buf.alloc(rs.dev, fp8_tiles64_bytes(M, ff_dim));
+            }
             rs.logits_buf.alloc(rs.dev, R * static_cast<size_t>(sh.vocab_count) * sizeof(float));
             rs.partial_buf.alloc(rs.dev, R * partial_row_floats(r) * sizeof(float));
             rs.tok_dev.alloc(rs.dev, M * sizeof(int32_t));
@@ -1017,6 +1038,13 @@ private:
             std::vector<int32_t> ids(pre);
             for (uint32_t i = 0; i < pre; ++i) ids[i] = static_cast<int32_t>(i + 1) % cfg.n_vocab;
             prefill(ids, logits);
+            // MOFU_MUSE_FP8: one chunk just above kFp8MinRows rows (first launches of the FP8 prefill kernels).
+            const uint32_t pre8 = fp8_ ? std::min<uint32_t>(max_batch_, kFp8MinRows + 1) : 0u;
+            if (pre8 > static_cast<uint32_t>(kFp8MinRows) && pre + pre8 + 8 <= context_) {
+                std::vector<int32_t> ids8(pre8);
+                for (uint32_t i = 0; i < pre8; ++i) ids8[i] = static_cast<int32_t>(i + 2) % cfg.n_vocab;
+                prefill(ids8, logits);
+            }
             if (batch_verify_width() >= 2) {
                 int32_t next = 0;
                 const int32_t draft[1] = {ids[0]};
@@ -1059,6 +1087,7 @@ private:
             info.dev[r] = model_->devs[r];
         }
         info.fused_ffn = fused_ffn_;
+        info.fp8 = fp8_;
         info.ar = std::string(ar_fused_ ? "fused-bf16" : "g4-bf16") + "+" + (ar_wide_ ? (ar_duplex_ ? "wide-q8-duplex" : "wide-q8") : "g4-q8") +
                   (dfl_ ? " dflash2" : "") +
                   (verify_rows_ ? " verify=rows" : " verify=wmma") +
@@ -1379,6 +1408,10 @@ private:
         }
 
         const bool fused = use_fused_ar(M);
+        // FP8 for chunks above kFp8MinRows rows (the FP16 buffers hold that many rows when FP8 is on). The fused BF16
+        // AllReduce (M * dim <= 65536, M <= 9 here) writes FP16 only and stays on the FP16 path.
+        const bool use8 = fp8_ && M > kFp8MinRows;
+        require(!use8 || !fused, "FP8 prefill with the fused AllReduce");
         // Parts start at whole 128-row GEMM tiles and 16-row attention tiles, and every Q8-32 wire block lies inside a
         // row: each kernel sees the same tiles as without the pipeline. Stage stamps need one stream.
         struct Part { int32_t first, count; };
@@ -1408,6 +1441,10 @@ private:
             const int32_t ff_dim = sh.ff_count;
             const bool tp2 = (n_ranks == 2);
             const auto * x_f16 = static_cast<const uint16_t *>(rs.x_f16_buf.ptr);
+            auto * x8 = use8 ? static_cast<Fp8Tile256 *>(rs.x8_buf.ptr) : nullptr;
+            auto * o8 = use8 ? static_cast<Fp8Tile256 *>(rs.o8_buf.ptr) : nullptr;
+            auto * h8 = use8 ? static_cast<Fp8Tile64 *>(rs.h8_buf.ptr) : nullptr;
+            uint16_t * x16_out = use8 ? nullptr : static_cast<uint16_t *>(rs.x_f16_buf.ptr);
             float * taps = tap_m0 >= 0 ? dfl_taps(r) : nullptr;
 
             hip_require(hipSetDevice(rs.dev), "set device");
@@ -1428,14 +1465,13 @@ private:
             launch_embd_rms_norm_q4k(
                 s, rs.tok_rows_dev.ptr, static_cast<const int32_t *>(rs.tok_dev.ptr),
                 static_cast<const float *>(rw.layers[0].attn_norm),
-                static_cast<float *>(rs.x_buf.ptr), nullptr,
-                static_cast<uint16_t *>(rs.x_f16_buf.ptr), M, dim, cfg.rms_eps);
+                static_cast<float *>(rs.x_buf.ptr), nullptr, x16_out, M, dim, cfg.rms_eps, x8, 0);
             rdna4::runtime::for_image_cells(images_, pos_, M, dim, [&](size_t first, const float * rows, size_t count) {
                 float * to = static_cast<float *>(rs.x_buf.ptr) + first * dim;
                 hip_require(hipMemcpyAsync(to, rows, count * dim * sizeof(float), hipMemcpyHostToDevice, s), "copy image rows");
                 launch_embd_rms_norm_q4k(s, nullptr, nullptr, static_cast<const float *>(rw.layers[0].attn_norm), to, nullptr,
-                                         static_cast<uint16_t *>(rs.x_f16_buf.ptr) + first * dim, static_cast<int32_t>(count),
-                                         dim, cfg.rms_eps);
+                                         use8 ? nullptr : static_cast<uint16_t *>(rs.x_f16_buf.ptr) + first * dim,
+                                         static_cast<int32_t>(count), dim, cfg.rms_eps, x8, static_cast<int32_t>(first));
             });
             mark(prof::kEmbed);
 
@@ -1460,7 +1496,8 @@ private:
                     mark(st);
                 }
                 launch_post_norm_add_pre_norm_mg(s, static_cast<float *>(rs.x_buf.ptr), proj, post_w, next_w,
-                                                 q8, f16, M, dim, cfg.post_norm_eps, cfg.rms_eps);
+                                                 q8, use8 ? nullptr : f16, M, dim, cfg.post_norm_eps, cfg.rms_eps,
+                                                 use8 && f16 ? x8 : nullptr, 0);
             };
 
             const bool want_head = !last_logits.empty() || !verify_argmax.empty();
@@ -1469,8 +1506,10 @@ private:
                 const auto & lw = rw.layers[il];
                 const bool is_swa = cfg.is_swa_layer(il);
                 const int32_t cap = cfg.kv_cap(il, static_cast<int32_t>(context_), static_cast<int32_t>(max_batch_));
-                const auto * x16 = x_f16 + static_cast<size_t>(first) * dim;
+                const auto * x16 = use8 ? nullptr : (x_f16 + static_cast<size_t>(first) * dim);
                 const auto * pos = static_cast<const int32_t *>(rs.pos_dev.ptr) + first;
+                const Fp8Tile256 * xt8 = use8 ? x8 + static_cast<size_t>(first / 128) * (dim / 256) : nullptr;
+                require(!use8 || first % 128 == 0, "FP8 prefill part must start at a 128-row tile");
 
                 // Q | K | V | attn-gate in ONE multi-segment WMMA launch (K/V tiles no longer run as tiny
                 // 2-column-tile grids on their own; bitwise identical to four separate GEMMs).
@@ -1480,7 +1519,9 @@ private:
                     {lw.wv, static_cast<float *>(rs.v_buf.ptr), kv_dim},
                     {lw.wgate, static_cast<float *>(rs.gate_buf.ptr), q_dim},
                 };
-                if (!launch_gemm_wmma_q4k_f16x_multi(s, segs, 4, x16, count, dim)) {
+                if (use8) {
+                    require(launch_gemm_fp8_q4k_multi(s, segs, 4, xt8, count, dim), "FP8 QKVG GEMM rejected");
+                } else if (!launch_gemm_wmma_q4k_f16x_multi(s, segs, 4, x16, count, dim)) {
                     for (const auto & sg : segs) run_gemm(s, sg.W, x16, sg.Y, count, sg.N, dim);
                 }
                 mark(prof::kAttnNormQkv);
@@ -1499,19 +1540,34 @@ private:
                     s, static_cast<const float *>(rs.q_buf.ptr),
                     static_cast<const float *>(rs.gate_buf.ptr),
                     rs.k_cache[il], rs.v_cache[il], model_->kv_q8,
-                    pos, static_cast<uint16_t *>(rs.o_f16_buf.ptr),
+                    pos, use8 ? nullptr : static_cast<uint16_t *>(rs.o_f16_buf.ptr),
                     count, sh.q_head_start, sh.q_head_count, cfg.n_head, cfg.n_head_kv,
-                    cap, is_swa ? cfg.swa_window : 0);
+                    cap, is_swa ? cfg.swa_window : 0, o8);
                 mark(is_swa ? prof::kSwaAttn : prof::kGlobalAttn);
 
-                run_gemm(s, lw.wo, static_cast<const uint16_t *>(rs.o_f16_buf.ptr),
-                         static_cast<float *>(rs.proj_buf.ptr) + static_cast<size_t>(first) * dim, count, dim, q_dim);
+                float * proj_rows = static_cast<float *>(rs.proj_buf.ptr) + static_cast<size_t>(first) * dim;
+                if (use8) {
+                    const Q4KGemmSeg wo_seg{lw.wo, proj_rows, dim};
+                    require(launch_gemm_fp8_q4k_multi(s, &wo_seg, 1, o8, count, q_dim), "FP8 wo GEMM rejected");
+                } else {
+                    run_gemm(s, lw.wo, static_cast<const uint16_t *>(rs.o_f16_buf.ptr), proj_rows, count, dim, q_dim);
+                }
                 mark(prof::kWo);
             };
             auto feed_forward = [&](int32_t il, int32_t first, int32_t count) {
                 const auto & lw = rw.layers[il];
-                const auto * x16 = x_f16 + static_cast<size_t>(first) * dim;
+                const auto * x16 = use8 ? nullptr : (x_f16 + static_cast<size_t>(first) * dim);
                 auto * ffn_h = static_cast<uint16_t *>(rs.ffn_f16_buf.ptr);
+                float * proj_rows = static_cast<float *>(rs.proj_buf.ptr) + static_cast<size_t>(first) * dim;
+                if (use8) {
+                    const Fp8Tile256 * xt8 = x8 + static_cast<size_t>(first / 128) * (dim / 256);
+                    require(launch_gemm_fp8_q4k_gate_up_swiglu(s, lw.ffn_gate, lw.ffn_up, xt8, h8, count, ff_dim, dim),
+                            "FP8 gate/up GEMM rejected");
+                    mark(prof::kFfnNormGateUp);
+                    require(launch_gemm_fp8_q4k_b64(s, lw.ffn_down, h8, proj_rows, count, dim, ff_dim), "FP8 down GEMM rejected");
+                    mark(prof::kFfnDown);
+                    return;
+                }
                 if (!fused_ffn_ || !launch_gemm_wmma_q4k_gate_up_swiglu_f16(s, lw.ffn_gate, lw.ffn_up, x16, ffn_h, count, ff_dim, dim)) {
                     require(rs.ffn_g_buf.ptr && rs.ffn_u_buf.ptr, "unfused FFN scratch not allocated");
                     run_gemm(s, lw.ffn_gate, x16, static_cast<float *>(rs.ffn_g_buf.ptr), count, ff_dim, dim);
@@ -1544,8 +1600,8 @@ private:
                     launch_post_norm_add_pre_norm_mg(
                         s, static_cast<float *>(rs.x_buf.ptr) + at, static_cast<float *>(rs.proj_buf.ptr) + at, post_w, next_w,
                         head ? static_cast<g4::block_q8_1 *>(rs.x_q8_buf.ptr) + at / 32 : nullptr,
-                        next_w && !head ? static_cast<uint16_t *>(rs.x_f16_buf.ptr) + at : nullptr,
-                        count, dim, cfg.post_norm_eps, cfg.rms_eps);
+                        next_w && !head && !use8 ? static_cast<uint16_t *>(rs.x_f16_buf.ptr) + at : nullptr,
+                        count, dim, cfg.post_norm_eps, cfg.rms_eps, next_w && !head && use8 ? x8 : nullptr, first);
                 };
                 // The FFN output of layer il joins the residual once its AllReduce is through.
                 auto finish_layer = [&](int32_t il, int c) {
@@ -2263,6 +2319,8 @@ private:
     rdna4::PrefixLedger ledger_;
     std::vector<rdna4::ImageInput> images_;
     bool fused_ffn_ = true;
+    bool fp8_ = false;                            // MOFU_MUSE_FP8 prefill (see the constructor)
+    static constexpr int32_t kFp8MinRows = 16;    // chunks of up to this many rows keep the FP16 WMMA path
     bool use_graph_ = true;
     bool graph_env_ = true;
     bool ar_fused_ = false;

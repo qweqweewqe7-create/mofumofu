@@ -1,6 +1,7 @@
 #pragma once
 
 #include "config.hpp"
+#include "verify_policy.hpp"
 #include "zero_prune.hpp"
 #include "../muse_glimmer/kv_q8.hpp"
 #include <hip/hip_runtime.h>
@@ -65,6 +66,20 @@ void launch_mxfp4_peer_grouped(hipStream_t stream, const uint8_t* base, size_t s
 void launch_mxfp4_decode_grouped(hipStream_t stream, const uint8_t* base, size_t stride, size_t up_bytes,
                                  const ExpertRoute* host_routes, int count, const float* x, float* h,
                                  float* partial, int latent, int ff, float clamp, const ExpertSlotDesc* slots = nullptr);
+// GPU 0 experts of a verification: group g is one resident slot and the routes first .. first + count - 1 (one a token)
+// that use it. Each slot's weights are read once for all its tokens; route j gets hidden h[j * ff] and partial
+// partial[j * latent] = weight * down(up(x[token])), bit for bit what launch_mxfp4_decode_grouped gives that route alone.
+struct VerifyExpertGroups {
+    struct Group { int32_t slot, first, count; };
+    struct Route { int32_t token; float weight; };
+    Group groups[kVerifyRoutesMax];
+    Route routes[kVerifyRoutesMax];
+    int32_t n_groups = 0, n_routes = 0;
+};
+void launch_mxfp4_verify_grouped(hipStream_t stream, const uint8_t* base, size_t stride, size_t up_bytes,
+                                 const VerifyExpertGroups& groups, const VerifyExpertGroups* groups_dev,
+                                 const float* x, float* h, float* partial,
+                                 int latent, int ff, float clamp, const ExpertSlotDesc* slots = nullptr);
 // Q8_32-parity variant used by multi-token prefill: x_q8 is [tokens, latent/32] nc::Q8Block32 (40 B each),
 // h_q8 is scratch for [count, ff/32] Q8Block32, partial is [count, latent] (weighted, unreduced).
 void launch_mxfp4_peer_grouped_q8(hipStream_t stream, const uint8_t* base, size_t stride, size_t up_bytes,
@@ -142,7 +157,13 @@ inline constexpr int kHcDim = 3072;
 // streams[t, to, d] = sum_{from=0..2} mix[to*3 + from] * streams[t, from, d] + write[to] * update[t, d]. No update: nothing to do.
 struct HcWrite { const float *mix = nullptr, *write = nullptr, *update = nullptr; };
 // out = sum_{s=0..2} read[s] * streams[t, s, d], then RMSNorm * norm if there is one. No out: nothing to do.
-struct HcRead { const float *read = nullptr, *norm = nullptr; float* out = nullptr; };
+// copy16: the same values once more as FP16 at copy16 + t * copy_stride (the DFlash-2 drafter's taps); null: no copy.
+struct HcRead {
+    const float *read = nullptr, *norm = nullptr;
+    float* out = nullptr;
+    uint16_t* copy16 = nullptr;
+    size_t copy_stride = 0;
+};
 // The write, then the reads of its result.
 void launch_hc_step(hipStream_t stream, float* streams, const HcWrite& write, const HcRead& first, const HcRead& second,
                     int32_t M, float rms_eps);
@@ -181,12 +202,21 @@ void launch_reduce_local_rmsnorm_f32(
     int32_t dim,
     float eps);
 
+// Verification rows: local partial of route (token t, rank r) is index[t * k + r] (-1 = not on GPU 0).
+struct VerifyLocalMap { int8_t index[kVerifyRoutesMax]; };
+// out[t] = RMSNorm(host_sum[t] + the row's local partials in rank order), each row exactly as
+// launch_reduce_local_rmsnorm_f32 computes a one-token decode. M <= kVerifyMax, M * k <= kVerifyRoutesMax.
+void launch_reduce_local_rmsnorm_rows(
+    hipStream_t stream, const float * host_sum, const float * local_parts, const VerifyLocalMap & map, int32_t M,
+    int32_t k, const float * norm_w, float * out, int32_t dim, float eps);
+
 // Interleaved output [M, 2*dim] for NextN embedding and hidden inputs.
 void launch_rmsnorm_pair_f32(hipStream_t stream, const float * x, const float * w,
                              const float * x2, const float * w2, float * out, int32_t M, int32_t dim, float eps);
 
 // ---- GDP / SSM Kernels (r=3 Householder, h=24, d=128, v=64, k=4) ----
-// When supplied, first_state receives the state after token 0 for speculative verification.
+// When snaps is supplied, slot t (snaps + t * snap_stride) receives the state after row t for t + 1 < M, so a
+// verification that keeps t + 1 rows can restore it.
 // Depthwise 4-tap conv1d + SiLU over concatenated Q(3072), K(9216), V(4608) -> mixed[M, 16896], updates conv_state[3, 16896]
 void launch_ssm_conv1d_silu(
     hipStream_t stream,
@@ -198,7 +228,8 @@ void launch_ssm_conv1d_silu(
     float * q_out,            // [M, 24, 128] (L2 normalized)
     float * k_out,            // [M, 3, 24, 128] (L2 normalized)
     float * v_out,            // [M, 3, 24, 64]
-    int32_t M, float * first_state = nullptr);
+    int32_t M, float * snaps = nullptr, size_t snap_stride = 0,
+    bool normalize = false);  // normalize: fused L2 norm of q and k, the M = 1 order; needs M <= kVerifyMax
 
 // Compute g = clamp(softplus(alpha + dt_b) * ssm_a, decay_min, 0) and beta = sigmoid(beta_raw)
 void launch_gdp_alpha_beta(
@@ -221,12 +252,12 @@ void launch_gdp_recurrence(
     const float * beta,       // [M, 3, 24]
     float * state,            // [24, 64, 128] in/out
     float * out,              // [M, 1536]
-    int32_t M, float * first_state = nullptr);
+    int32_t M, float * snaps = nullptr, size_t snap_stride = 0);
 
 void launch_gdp_recurrence_fused(
     hipStream_t stream, const float* q, const float* k, const float* v,
     const float* alpha_raw, const float* beta_raw, const float* dt_bias, const float* ssm_a,
-    float decay_min, float* state, float* out, int32_t M, float* first_state);
+    float decay_min, float* state, float* out, int32_t M, float* snaps, size_t snap_stride);
 
 // out = rms_norm_per_head_64(gdp_out * silu(gate), rms_eps) * ssm_norm
 void launch_gdp_gate_rmsnorm(
@@ -275,7 +306,9 @@ void launch_indexer_topk(
     const std::function<void()> & scored = {}); // called between the score and the selection launches
 
 // NoPE MQA attention (D=256, 16 Q heads, 1 KV head, scale=1/16). If sparse_idx != nullptr, attends only to top_k keys.
-// Optional partial_scratch ([32 * min(M,4) * 16 * 258] floats) enables Split-K FlashDecoding for M <= 4.
+// Optional partial_scratch ([kMqaMaxSplits * max(M,4) * 16 * 258] floats) enables Split-K FlashDecoding for M <= 4.
+// step or per_row (M <= kVerifyMax, needs partial_scratch): each row takes the path a one-row decode at its
+// position takes (dense below top_k, its own split count), so the rows match sequential decodes bit for bit.
 void launch_mqa_attn_d256(
     hipStream_t stream,
     const float * q,          // [M, 16, 256]
@@ -285,7 +318,7 @@ void launch_mqa_attn_d256(
     const int32_t * sparse_idx, // nullptr or [M, top_k]
     float * out,              // [M, 16, 256]
     int32_t pos, int32_t M, int32_t top_k,
-    float * partial_scratch = nullptr, const DecodeStepArgs* step = nullptr);
+    float * partial_scratch = nullptr, const DecodeStepArgs* step = nullptr, bool per_row = false);
 
 // ---- MoE Router (512 experts, sigmoid, +bias, top-10, norm + scale 3.16) ----
 void launch_moe_router_top10(
@@ -298,7 +331,8 @@ void launch_moe_router_top10(
 
 // For steps of one or two tokens: router logits and latent input in one launch, then routes, weights and latent input to mapped
 // host memory with a flag behind them.
-struct RouteToHost { int32_t* ids; float *weights, *latent; volatile int32_t* flag; };
+// done: optional zeroed device counter; with it, M >= 2 tokens publish from M blocks (see k_route_and_publish).
+struct RouteToHost { int32_t* ids; float *weights, *latent; volatile int32_t* flag; unsigned* done = nullptr; };
 void launch_router_latent(hipStream_t stream, const float* router, DenseView down, const float* x, float* logits, float* latent, int32_t M);
 void launch_route_and_publish(hipStream_t stream, const float* logits, const float* bias, const float* latent, const RouteToHost& to,
                               int32_t M, int32_t L, float weight_scale, bool bias_on_logits, int32_t seq, const DecodeStepArgs* step);

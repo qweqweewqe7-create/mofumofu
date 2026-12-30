@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(mofu VERSION 0.3.6 LANGUAGES CXX)
+project(mofu VERSION 0.4.0 LANGUAGES CXX)
 set(MOFU_VERSION_SUFFIX "")
 set(MOFU_VERSION_STRING "${PROJECT_VERSION}${MOFU_VERSION_SUFFIX}")
 set(CMAKE_CXX_EXTENSIONS OFF)
@@ -33,9 +33,10 @@ endif()
 include(CTest)
 add_library(rdna4 STATIC src/gguf.cpp src/runtime.cpp src/calcache.cpp src/calcpu.cpp src/caldot.cpp)
 target_sources(rdna4 PRIVATE src/fitq_format.cpp backends/muse_glimmer/fitq_model.cpp)
-target_sources(rdna4 PRIVATE src/planner.cpp src/traits_gemma.cpp src/traits_deepseek.cpp src/traits_qwen4exp.cpp src/traits_qwen35.cpp backends/qwen35/config.cpp src/traits_muse.cpp src/traits_nemochonk.cpp
+target_sources(rdna4 PRIVATE src/planner.cpp src/context_choice.cpp src/traits_gemma.cpp src/traits_deepseek.cpp src/traits_qwen4exp.cpp src/traits_qwen35.cpp backends/qwen35/config.cpp src/traits_muse.cpp src/traits_nemochonk.cpp
   src/traits_generic.cpp src/traits_inkling2.cpp src/plan_json.cpp src/tokenizer.cpp src/tokenizer_bpe.cpp src/tokenizer_spm.cpp
   src/chat_template.cpp src/sampler.cpp src/generation.cpp src/ngram_drafter.cpp src/json.cpp src/json_grammar.cpp src/chat_reply.cpp src/openai_api.cpp
+  src/model_keeper.cpp src/model_process.cpp
   src/vision/mmproj.cpp src/vision/image.cpp)
 # Host parts of Inkling-2-Mini: schema, NVFP4, FP32 reference and the hook for its HIP backend.
 target_sources(rdna4 PRIVATE backends/inkling2/config.cpp backends/inkling2/nvfp4_cpu.cpp backends/inkling2/experts_cpu.cpp
@@ -132,6 +133,10 @@ if(BUILD_TESTING)
     target_compile_options(chat_test PRIVATE /utf-8)
   endif()
   add_test(NAME chat COMMAND chat_test)
+  add_executable(model_process_test tests/model_process_test.cpp)
+  target_link_libraries(model_process_test PRIVATE rdna4)
+  add_test(NAME model_process COMMAND model_process_test)
+  set_tests_properties(model_process PROPERTIES TIMEOUT 60)
   add_executable(server_api_test tests/server_api_test.cpp)
   target_link_libraries(server_api_test PRIVATE rdna4)
   if(MSVC)
@@ -199,7 +204,7 @@ if(BUILD_TESTING)
     else()
       set(mofu_rocm_env "LD_LIBRARY_PATH=path_list_prepend:${RDNA4_ROCM_ROOT}/lib")
     endif()
-    set_tests_properties(qwen35_cpu ${qwen35_file_tests} core planner muse_fitq_cpu muse_fitq_files tokenizer_sampler chat server_api_test speculative inkling2_cpu inkling2_plan_chat json_grammar vision cpu-only runner-help runner-version serve-help doctor-json calibrate-help reject-missing ${plan_smoke_names} PROPERTIES
+    set_tests_properties(qwen35_cpu ${qwen35_file_tests} core planner muse_fitq_cpu muse_fitq_files tokenizer_sampler chat model_process server_api_test speculative inkling2_cpu inkling2_plan_chat json_grammar vision cpu-only runner-help runner-version serve-help doctor-json calibrate-help reject-missing ${plan_smoke_names} PROPERTIES
       ENVIRONMENT_MODIFICATION "${mofu_rocm_env}")
   endif()
 endif()

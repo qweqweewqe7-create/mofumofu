@@ -854,6 +854,19 @@ void test_muse() {
     REQUIRE(Bytes(5) * mg::kFitqMaxBatch * 33280 + 8 * mg::kFitqMaxBatch + 1024 <= mg::kFitqActivationSlab);
 
     const std::string layer = "model.language_model.layers.7.";
+    {   // Codes without kernels are refused before anything is loaded (#7).
+        const auto up = [&](const char* code) {
+            auto w = muse_t4();
+            w.matrix(layer + "mlp.up_proj.weight", code, 19968, 6656, 512, 128, "L7.in.mlp.gate_proj");
+            w.write(dir.path / "code.fitq");
+            return make_plan(machine({nets[0]}), nullptr, inspect(dir.path / "code.fitq"), request(8192, d.none));
+        };
+        for (const auto* code : {"t2", "t5", "t6"}) REQUIRE(up(code).runnable);
+        for (const auto* code : {"t2p5", "t3", "t3p5"}) {
+            const auto p = up(code);
+            REQUIRE(!p.runnable && p.rationale.back().find(std::string("FITQ code ") + code + " of " + layer) != std::string::npos);
+        }
+    }
     const auto broken = [&](std::string_view part, const std::function<void(Writer&)>& change) {
         auto w = muse_t4();
         change(w);

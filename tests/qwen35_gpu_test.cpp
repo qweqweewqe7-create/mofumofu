@@ -174,6 +174,37 @@ void matrix_tests() {
             expect("batch, " + name(type), difference(row_of(gb, 100, m).first(96), eb), 1e-3);
             expect("batch, " + name(type), difference(std::span(gh).subspan(m * 96, 96), eb), 1.5e-3);
         }
+        // The same with FP8 E4M3 inputs, where the format has them: a few percent off. M = 71 and 200 or 96 rows leave
+        // tiles of 128 half empty.
+        {
+            Buffer<std::uint8_t> room(std::size_t(q35::fp8_bytes(M, cols)));
+            Buffer<float> y8a(M * 200), y8b(M * 100);
+            Buffer<_Float16> y8h(M * 96);
+            const GemmPart p8[] = {{ma, y8a.data}, {mb, y8b.data, 100}, {mb, y8h.data, 0, true}};
+            launch_gemm(nullptr, p8, 3, many.data, M, cols, 2, false, true, {room.data, room.count});
+            const auto a8 = y8a.read(), b8 = y8b.read();
+            const auto h8 = y8h.read();
+            for (std::size_t m = 0; m < M; m += 5) {
+                auto ea = a.times(row_of(x, std::size_t(cols), m)), eb = b.times(row_of(x, std::size_t(cols), m));
+                for (auto* e : {&ea, &eb}) for (float& v : *e) v *= 2;
+                expect("FP8 batch, " + name(type), difference(row_of(a8, 200, m), ea), 6e-2);
+                expect("FP8 batch, " + name(type), difference(row_of(b8, 100, m).first(96), eb), 6e-2);
+                expect("FP8 batch, " + name(type), difference(std::span(h8).subspan(m * 96, 96), eb), 6e-2);
+            }
+            // SwiGLU in one launch, and in two of the same format.
+            const Weights up(type, 200, cols, .1f);
+            const Buffer<std::uint8_t> up_gpu(up.bytes);
+            const Matrix mu{up_gpu.data, up.rows, type};
+            Buffer<_Float16> s8(M * 200);
+            launch_swiglu_batch(nullptr, ma, mu, many.data, s8.data, nullptr, M, cols, false, false, true, {room.data, room.count});
+            const auto got = s8.read();
+            for (std::size_t m = 0; m < M; m += 5) {
+                auto g = a.times(row_of(x, std::size_t(cols), m));
+                const auto u = up.times(row_of(x, std::size_t(cols), m));
+                for (std::size_t i = 0; i < g.size(); ++i) g[i] = q35::silu(g[i]) * u[i] * kHiddenScale;
+                expect("FP8 SwiGLU of a batch, " + name(type), difference(std::span(got).subspan(m * 200, 200), g), 1e-1);
+            }
+        }
         // SwiGLU, with both matrices in one format or not.
         for (const auto other : {type, QType::Q6_K}) {
             const Weights up(other, 200, cols, .1f);
@@ -224,6 +255,133 @@ void matrix_tests() {
         REQUIRE(difference(x1.read(), sum) < 2e-6);
         q35::rms_norm(sum, gamma.data(), 1e-6f, expected.data());
         REQUIRE(difference(n.read(), expected) < 3e-6 && counters.read()[0] == 0);
+    }
+}
+
+// Tiled [M/64, K/32, 64, 32] activations + N8-swizzled GEMM match row-major bit-for-bit, even with NaN canaries in tail rows.
+void tiled_prefill_tests() {
+    // FF=768 gives 12 GateUp N-tiles (8 + 4), exercising the N8 swizzle group boundary and partial last group, and satisfies Q6_K's 256-elem block.
+    constexpr int E = 256, FF = 768;
+    const Weights gate(QType::Q4_K, FF, E), up(QType::Q4_K, FF, E), up_alt(QType::Q6_K, FF, E), down(QType::Q6_K, E, FF);
+    const Buffer<std::uint8_t> g_gpu(gate.bytes), u_gpu(up.bytes), u_alt_gpu(up_alt.bytes), d_gpu(down.bytes);
+    const Matrix mg{g_gpu.data, FF, gate.type}, mu{u_gpu.data, FF, up.type}, mu_alt{u_alt_gpu.data, FF, up_alt.type}, md{d_gpu.data, E, down.type};
+    const Buffer<float> gamma(random_row(E));
+    auto check_finite_exact = [](const std::vector<float>& a, const std::vector<float>& b) {
+        REQUIRE(a.size() == b.size());
+        for (const float v : a) REQUIRE(std::isfinite(v));
+        REQUIRE(std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0);
+    };
+    auto check_tail_canary = [](const std::vector<_Float16>& buf, int M, int cols) {
+        if (M % kTileRows == 0) return;
+        const std::size_t last_tile = std::size_t(M / kTileRows), k_steps = std::size_t(cols / 32);
+        for (std::size_t ks = 0; ks < k_steps; ++ks) {
+            const std::size_t tile_off = (last_tile * k_steps + ks) * std::size_t(kTileRows * 32);
+            for (int r = M % kTileRows; r < kTileRows; ++r) {
+                for (int c = 0; c < 32; ++c) {
+                    std::uint16_t raw = 0;
+                    std::memcpy(&raw, &buf[tile_off + std::size_t(r) * 32 + std::size_t(c)], 2);
+                    REQUIRE(raw == 0x7e7eu);
+                }
+            }
+        }
+    };
+    for (const int M : {1, 63, 64, 65, 130}) {
+        const std::size_t m_tiles = std::size_t((M + kTileRows - 1) / kTileRows) * kTileRows;
+        const auto x_host = random_row(std::size_t(M) * E);
+        Buffer<float> x_a(x_host), x_b(x_host);
+        Buffer<_Float16> n_a(m_tiles * E), n_b(m_tiles * E);
+        Buffer<_Float16> h_a(m_tiles * FF), h_b(m_tiles * FF);
+        check(hipMemset(n_b.data, 0x7e, n_b.count * sizeof(_Float16)), "canary n");
+        check(hipMemset(h_b.data, 0x7e, h_b.count * sizeof(_Float16)), "canary h");
+        Buffer<float> y_a(std::size_t(M) * E), y_b(std::size_t(M) * E);
+
+        // 1. Reference vs Tiled + N8 swizzle (same Gate/Up format -> fused tiled hidden)
+        launch_add_norm(nullptr, x_a.data, nullptr, gamma.data, n_a.data, nullptr, M, E, 1e-6f, false);
+        launch_swiglu_batch(nullptr, mg, mu, n_a.data, h_a.data, nullptr, M, E, false, false, false);
+        const GemmPart pa{md, y_a.data};
+        launch_gemm(nullptr, &pa, 1, h_a.data, M, FF, 1 / kHiddenScale, false, false);
+
+        launch_add_norm(nullptr, x_b.data, nullptr, gamma.data, n_b.data, nullptr, M, E, 1e-6f, true);
+        launch_swiglu_batch(nullptr, mg, mu, n_b.data, h_b.data, nullptr, M, E, true, true, true);
+        const GemmPart pb{md, y_b.data};
+        launch_gemm(nullptr, &pb, 1, h_b.data, M, FF, 1 / kHiddenScale, true, true);
+
+        check_finite_exact(y_a.read(), y_b.read());
+        check_tail_canary(n_b.read(), M, E);
+        check_tail_canary(h_b.read(), M, FF);
+
+        // 2. Mismatched Gate/Up formats (k_join fallback to row-major hidden) with tiled Norm input
+        Buffer<float> both_a(std::size_t(M) * 2 * FF), both_b(std::size_t(M) * 2 * FF);
+        Buffer<_Float16> hm_a(std::size_t(M) * FF), hm_b(std::size_t(M) * FF);
+        Buffer<float> ym_a(std::size_t(M) * E), ym_b(std::size_t(M) * E);
+        launch_swiglu_batch(nullptr, mg, mu_alt, n_a.data, hm_a.data, both_a.data, M, E, false, false, false);
+        const GemmPart pma{md, ym_a.data};
+        launch_gemm(nullptr, &pma, 1, hm_a.data, M, FF, 1 / kHiddenScale, false, false);
+        launch_swiglu_batch(nullptr, mg, mu_alt, n_b.data, hm_b.data, both_b.data, M, E, true, false, true);
+        const GemmPart pmb{md, ym_b.data};
+        launch_gemm(nullptr, &pmb, 1, hm_b.data, M, FF, 1 / kHiddenScale, false, true);
+        check_finite_exact(ym_a.read(), ym_b.read());
+    }
+
+    // 3. Delta output tiled vs row-major bit-exactness across tail M
+    constexpr int kHeads = 8, kKeys = 4, C = (2 * kKeys + kHeads) * kState, W = C + kHeads * kState, D = kHeads * kState;
+    const Weights wo(QType::Q4_K, E, D);
+    const Buffer<std::uint8_t> wo_gpu(wo.bytes);
+    const Matrix mwo{wo_gpu.data, E, wo.type};
+    const Buffer<float> conv_g(random_row(C * kTaps, .5f)), shift_g(random_row(kHeads)), rate_g(random_row(kHeads, .05f)), norm_g(random_row(kState));
+    for (const int M : {1, 63, 64, 65}) {
+        const std::size_t m_tiles = std::size_t((M + kTileRows - 1) / kTileRows) * kTileRows;
+        const Buffer<float> raw_g(random_row(std::size_t(M) * W)), ab_g(random_row(std::size_t(M) * 2 * kHeads));
+        Buffer<float> st_a(std::size_t(kHeads) * kState * kState), st_b(std::size_t(kHeads) * kState * kState);
+        Buffer<float> hi_a(kHistory * C), hi_b(kHistory * C);
+        Buffer<std::uint8_t> sc(delta_scratch(kHeads, kKeys, M));
+        Buffer<_Float16> mix_a(m_tiles * D), mix_b(m_tiles * D);
+        check(hipMemset(mix_b.data, 0x7e, mix_b.count * sizeof(_Float16)), "canary mix");
+        Buffer<float> ya(std::size_t(M) * E), yb(std::size_t(M) * E);
+        const Delta da{conv_g.data, shift_g.data, rate_g.data, norm_g.data, st_a.data, hi_a.data, kHeads, kKeys, 1e-6f};
+        const Delta db{conv_g.data, shift_g.data, rate_g.data, norm_g.data, st_b.data, hi_b.data, kHeads, kKeys, 1e-6f};
+        launch_delta_batch(nullptr, da, raw_g.data, ab_g.data, sc.data, mix_a.data, M, 0, false);
+        const GemmPart pa{mwo, ya.data};
+        launch_gemm(nullptr, &pa, 1, mix_a.data, M, D, 1.f, false, false);
+        launch_delta_batch(nullptr, db, raw_g.data, ab_g.data, sc.data, mix_b.data, M, 0, true);
+        const GemmPart pb{mwo, yb.data};
+        launch_gemm(nullptr, &pb, 1, mix_b.data, M, D, 1.f, true, true);
+        check_finite_exact(ya.read(), yb.read());
+        check_tail_canary(mix_b.read(), M, D);
+    }
+
+    // 4. Full attention output tiled vs row-major bit-exactness across tail M
+    constexpr int kAHeads = 4, kAKv = 2, kAD = kAHeads * kHeadDim, kCap = 256;
+    const Weights awo(QType::Q4_K, E, kAD);
+    const Buffer<std::uint8_t> awo_gpu(awo.bytes);
+    const Matrix mawo{awo_gpu.data, E, awo.type};
+    Row turns(std::size_t(2 + Rope::kFine) * 64);
+    for (int n = 0; n < 2 + Rope::kFine; ++n) for (int j = 0; j < 32; ++j) {
+        const double angle = double(n < 2 ? n * Rope::kFine : n - 2) * std::pow(1e7, -2.0 * j / kRopeDims);
+        turns[std::size_t(n * 32 + j) * 2] = float(std::cos(angle)), turns[std::size_t(n * 32 + j) * 2 + 1] = float(std::sin(angle));
+    }
+    const Buffer<float> turns_g(turns), qn_g(random_row(kHeadDim, 2)), kn_g(random_row(kHeadDim, 2));
+    for (const int M : {1, 63, 64, 65}) {
+        const std::size_t m_tiles = std::size_t((M + kTileRows - 1) / kTileRows) * kTileRows;
+        const Buffer<float> qg_g(random_row(std::size_t(M) * kAHeads * 2 * kHeadDim));
+        const Buffer<float> k_g(random_row(std::size_t(M) * kAKv * kHeadDim)), v_g(random_row(std::size_t(M) * kAKv * kHeadDim));
+        Buffer<_Float16> q_g(std::size_t(M) * kAHeads * kHeadDim);
+        const auto cbytes = kvq8::cache_bytes(true, std::size_t(kAKv) * kCap, kHeadDim);
+        Buffer<std::uint8_t> kc(cbytes), vc(cbytes);
+        const Cache cache{kc.data, vc.data, kCap, kAKv, true};
+        const Rope rope{turns_g.data, turns_g.data + std::size_t(2) * 64};
+        launch_store(nullptr, {cache, rope, qn_g.data, kn_g.data, qg_g.data, k_g.data, v_g.data, q_g.data, kAHeads, 0, 1e-6f}, M);
+        Buffer<_Float16> mix_a(m_tiles * kAD), mix_b(m_tiles * kAD);
+        check(hipMemset(mix_b.data, 0x7e, mix_b.count * sizeof(_Float16)), "canary attn");
+        Buffer<float> ya(std::size_t(M) * E), yb(std::size_t(M) * E);
+        launch_attention_batch(nullptr, {cache, q_g.data, qg_g.data, kAHeads, 0}, mix_a.data, M, false);
+        const GemmPart pa{mawo, ya.data};
+        launch_gemm(nullptr, &pa, 1, mix_a.data, M, kAD, 1.f, false, false);
+        launch_attention_batch(nullptr, {cache, q_g.data, qg_g.data, kAHeads, 0}, mix_b.data, M, true);
+        const GemmPart pb{mawo, yb.data};
+        launch_gemm(nullptr, &pb, 1, mix_b.data, M, kAD, 1.f, true, true);
+        check_finite_exact(ya.read(), yb.read());
+        check_tail_canary(mix_b.read(), M, kAD);
     }
 }
 
@@ -596,11 +754,14 @@ void model_tests(const fs::path& path, int primary, int secondary) {
     const bool full = setting("MOFU_QWEN35_TEST_FULL", 0) != 0;
     Loaded one;
     std::size_t vocab = 0;
-    const std::vector<bool> cache_modes = full ? std::vector<bool>{false, true} : std::vector<bool>{true};
-    for (const bool q8 : cache_modes) {
-        const std::string cache = q8 ? "Q8_0 cache, " : "FP16 cache, ";
+    // Products in FP16 against the bounds of the control, then once more with the FP8 inputs of the default.
+    struct Mode { bool q8, fp8; };
+    const std::vector<Mode> modes = full ? std::vector<Mode>{{false, false}, {true, false}, {true, true}} : std::vector<Mode>{{true, false}, {true, true}};
+    for (const auto [q8, fp8] : modes) {
+        const std::string cache = std::string(q8 ? "Q8_0 cache, " : "FP16 cache, ") + (fp8 ? "FP8 products, " : "");
         one = {};
         _putenv_s("MOFU_QWEN35_KV_Q8", q8 ? "1" : "0");
+        _putenv_s("MOFU_QWEN35_FP8", fp8 ? "1" : "0");
         one = load(w, plan_for(w, primary, -1, 4096));
         auto& s = *one.session;
         vocab = one.backend->vocab();
@@ -637,7 +798,9 @@ void model_tests(const fs::path& path, int primary, int secondary) {
         print(after, "prefill in pieces, then decode");
         REQUIRE(steps.gpu.mean() < steps.control.mean() + 1e-5 && steps.gpu.same == steps.gpu.count);
         for (const auto* t : {&prompts, &after})
-            REQUIRE(std::sqrt(t->gpu.mean()) < 4 * std::sqrt(t->control.mean()) + .003 && t->gpu.same + 2 >= t->control.same);
+            if (!fp8) REQUIRE(std::sqrt(t->gpu.mean()) < 4 * std::sqrt(t->control.mean()) + .003 && t->gpu.same + 2 >= t->control.same);
+            // E4M3 keeps three bits of mantissa: about ten times the error of FP16 (9B: cosine 0.9977 or higher, mean 0.9991).
+            else REQUIRE(t->gpu.cosine > (moe ? .98 : .99) && t->gpu.mean() < (moe ? 1e-2 : 2.5e-3) && t->gpu.same + 2 >= t->control.same);
     }
     auto& s = *one.session;
 
@@ -750,6 +913,7 @@ int main() try {
     delta_tests();
     attention_tests();
     expert_tests();
+    tiled_prefill_tests();
     std::cout << "kernels agree with the CPU" << std::endl;
     if (setting("MOFU_QWEN35_TEST_KERNELS", 0)) return 0;
     int models = 0;

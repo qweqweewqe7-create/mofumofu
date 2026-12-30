@@ -17,7 +17,7 @@ static void usage() {
              <<"mofu-inspect benchmark-cpu\n"
              <<"mofu-inspect inspect FIRST.gguf\n"
              <<"mofu-inspect plan FIRST.gguf GPU_NET_MiB HOST_NET_MiB\n"
-             <<"mofu-inspect placement FIRST.gguf [--ctx N] [--batch N] [--host-limit MIB] --gpu 9070xt|9060xt [--gpu ...]\n"
+             <<"mofu-inspect placement FIRST.gguf [--ctx N] [--batch N] [--host-limit MIB] [--pin-limit MIB] --gpu 9070xt|9060xt [--gpu ...]\n"
              <<"  prints what mofu --plan-only would plan on this PC with idle 16 GB cards; no GPU is opened\n"
              <<"mofu-inspect plan-muse MODEL GPU_NET_MiB[,SECOND_GPU_NET_MiB] CTX [DRAFTER]\n"
              <<"  MODEL and DRAFTER: GGUF, FILE.fitq or a folder with one *.fitq file\n";
@@ -56,6 +56,7 @@ static std::string placement(int argc, const std::vector<std::string>& args, con
         if(args[i]=="--ctx") request.context=number(value);
         else if(args[i]=="--batch") request.max_batch=number(value);
         else if(args[i]=="--host-limit") request.host_limit=Bytes{number(value)}*MiB;
+        else if(args[i]=="--pin-limit") request.pin_limit=Bytes{number(value)}*MiB;
         else if(args[i]=="--gpu") h.gpus.push_back(nominal_card(value,int(h.gpus.size())));
         else throw std::invalid_argument("unknown argument "+args[i]);
     }

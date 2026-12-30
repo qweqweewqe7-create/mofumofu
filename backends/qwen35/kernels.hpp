@@ -155,7 +155,9 @@ void launch_candidates(hipStream_t s, const float* logits, int n, const Best* be
 void launch_embed(hipStream_t s, const Matrix& table, const std::int32_t* tokens, float* x, int M, int E);
 
 // x += y unless y is null, then n = rms(x) * gamma as FP16 and, if n32 is not null, FP32. Without gamma only the sum.
-void launch_add_norm(hipStream_t s, float* x, const float* y, const float* gamma, _Float16* n, float* n32, int M, int E, float eps);
+// n_tiled: write n in [M/64, E/32, 64, 32] contiguous tiles (requires E % 32 == 0).
+void launch_add_norm(hipStream_t s, float* x, const float* y, const float* gamma, _Float16* n, float* n32, int M, int E, float eps,
+                     bool n_tiled = false);
 
 struct GemmPart {
     Matrix m;
@@ -164,16 +166,26 @@ struct GemmPart {
     bool half{};  // y in FP16.
 };
 inline constexpr int kGemmParts = 4;
+// Room for X in FP8 E4M3: tiles of 128 rows x 256 columns, one scale per row and tile (kFp8TileBytes, config.hpp). With
+// it, products over Q4_K, Q5_K, Q6_K, Q8_0, Q4_0 and IQ4_XS weights run at the doubled FP8 rate of the matrix units; the
+// weights get their scales from the block headers. Null, too small, or M <= 16: FP16 as before.
+struct Fp8Room {
+    std::uint8_t* data{};
+    std::size_t bytes{};
+};
 // Y[M][rows] = scale * X[M][cols] * W^T. cols is a multiple of 32.
-void launch_gemm(hipStream_t s, const GemmPart* parts, int count, const _Float16* x, int M, int cols, float scale = 1);
+void launch_gemm(hipStream_t s, const GemmPart* parts, int count, const _Float16* x, int M, int cols, float scale = 1,
+                 bool x_tiled = false, bool swizzle = true, Fp8Room fp8 = {});
 // y = silu(gate x) * (up x) * kHiddenScale. scratch: M * 2 * rows floats, used if the two matrices have different types.
-void launch_swiglu_batch(hipStream_t s, const Matrix& gate, const Matrix& up, const _Float16* x, _Float16* y, float* scratch, int M, int cols);
+void launch_swiglu_batch(hipStream_t s, const Matrix& gate, const Matrix& up, const _Float16* x, _Float16* y, float* scratch, int M, int cols,
+                         bool x_tiled = false, bool y_tiled = false, bool swizzle = true, Fp8Room fp8 = {});
 
 std::size_t delta_scratch(int heads, int key_heads, int M); // Bytes.
-void launch_delta_batch(hipStream_t s, const Delta& d, const float* qkvz, const float* ab, void* scratch, _Float16* out, int M, int position);
+void launch_delta_batch(hipStream_t s, const Delta& d, const float* qkvz, const float* ab, void* scratch, _Float16* out, int M, int position,
+                        bool out_tiled = false);
 
 // out [M][heads][256], gated.
-void launch_attention_batch(hipStream_t s, const Attention& a, _Float16* out, int M);
+void launch_attention_batch(hipStream_t s, const Attention& a, _Float16* out, int M, bool out_tiled = false);
 
 void launch_router_batch(hipStream_t s, const float* w, const float* x, float* logits, int M, int E, int rows);
 // ids [M][top], weights [M][top + 1]

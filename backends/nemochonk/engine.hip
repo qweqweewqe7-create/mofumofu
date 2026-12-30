@@ -1,11 +1,15 @@
 #include "backend.hpp"
 #include "config.hpp"
+#include "cpu_pool.hpp"
 #include "kernels.hpp"
 #include "mxfp4_cpu.hpp"
 #include "prefill_policy.hpp"
 #include "decode_policy.hpp"
+#include "dflash_kernels.hpp"
+#include "../generic/kernels.hpp"
 #include "expert_mover.hpp"
 #include "expert_use.hpp"
+#include "host_pages.hpp"
 #include "topk_select.hpp"
 #include "../gemma4/gguf.hpp"
 
@@ -35,6 +39,7 @@
 #include <limits>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -338,6 +343,31 @@ static hipError_t nemo_host_free(void* ptr) {
 
 static size_t align256(size_t x) { return (x + 255u) & ~size_t(255u); }
 
+static size_t host_page_size() {
+    static const size_t page = [] {
+#ifdef _WIN32
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        return size_t(info.dwPageSize);
+#else
+        return size_t(sysconf(_SC_PAGESIZE));
+#endif
+    }();
+    return page;
+}
+
+// Gives up the mapped pages that lie wholly inside one range without allocating. See host_pages.hpp.
+static void release_whole_page_range(const void* ptr, size_t bytes) noexcept {
+    const auto r = whole_page_range(reinterpret_cast<uintptr_t>(ptr), bytes, host_page_size());
+    if (r.end > r.begin) rdna4::runtime::release_pages(reinterpret_cast<const void*>(r.begin), size_t(r.end - r.begin));
+}
+
+// Gives up the mapped pages that lie wholly inside the ranges. See host_pages.hpp.
+static void release_whole_pages(std::vector<HostRange> ranges) {
+    for (const auto& r : whole_pages(std::move(ranges), host_page_size()))
+        rdna4::runtime::release_pages(reinterpret_cast<const void*>(r.begin), size_t(r.end - r.begin));
+}
+
 // Read-only memory-mapped GGUF shard (zero-copy for 41.5 GiB MXFP4 experts + 1.5 GiB token_embd)
 struct MappedFile {
     const uint8_t * base = nullptr;
@@ -444,192 +474,6 @@ struct DevBuf {
     }
 };
 
-static std::vector<uint32_t> build_physical_cpu_set(uint32_t n_threads) {
-    std::vector<uint32_t> out;
-    const auto hw = rdna4::hardware();
-    const auto& topo = hw.topo;
-    if (topo.cores.empty()) return out;
-    const auto fastest = std::max_element(topo.cores.begin(), topo.cores.end(),
-        [](const auto& a, const auto& b) { return a.efficiency_class < b.efficiency_class; })->efficiency_class;
-    std::map<unsigned, std::vector<uint32_t>> domains;
-    for (const auto& c : topo.cores) {
-        if (c.smt_sibling || (topo.e_cores && c.efficiency_class != fastest)) continue;
-        domains[c.l3_domain].push_back((uint32_t(c.group) << 16) | c.logical);
-    }
-    for (size_t offset = 0; n_threads == 0 || out.size() < n_threads; ++offset) {
-        const size_t before = out.size();
-        for (const auto& [domain, ids] : domains)
-            if (offset < ids.size() && (n_threads == 0 || out.size() < n_threads)) out.push_back(ids[offset]);
-        if (out.size() == before) break;
-    }
-    if (n_threads > 0 && out.size() != n_threads) out.clear();
-    return out;
-}
-
-static void pin_thread_to_packed_cpu(uint32_t packed, uint64_t physical_mask, int pin_mode) {
-#ifdef _WIN32
-    const uint16_t group = static_cast<uint16_t>(packed >> 16);
-    const uint16_t logical = static_cast<uint16_t>(packed & 0xFFFFu);
-    if (logical >= sizeof(KAFFINITY) * 8) return;
-    if (pin_mode >= 2) {
-        GROUP_AFFINITY ga{};
-        ga.Group = group;
-        ga.Mask = KAFFINITY{1} << logical;
-        (void)SetThreadGroupAffinity(GetCurrentThread(), &ga, nullptr);
-    } else if (pin_mode == 1) {
-        // Restrict to physical cores across all CCDs (forbidding SMT stacking on one CCD, so Windows
-        // must unpark CCD0+CCD1) while keeping ideal-core locality and allowing instant migration
-        // around DPC/ISR/page-fault preemptions (no single-core barrier stalls).
-        if (physical_mask) {
-            GROUP_AFFINITY ga{};
-            ga.Group = group;
-            ga.Mask = static_cast<KAFFINITY>(physical_mask);
-            (void)SetThreadGroupAffinity(GetCurrentThread(), &ga, nullptr);
-        }
-        PROCESSOR_NUMBER pn{};
-        pn.Group = group;
-        pn.Number = static_cast<BYTE>(logical);
-        (void)SetThreadIdealProcessorEx(GetCurrentThread(), &pn, nullptr);
-    }
-#elif defined(__linux__)
-    const uint16_t logical = static_cast<uint16_t>(packed & 0xFFFFu);
-    if (pin_mode >= 2 && logical < CPU_SETSIZE) {
-        cpu_set_t set;
-        CPU_ZERO(&set);
-        CPU_SET(logical, &set);
-        (void)pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
-    } else if (pin_mode == 1 && physical_mask) {
-        cpu_set_t set;
-        CPU_ZERO(&set);
-        for (unsigned i = 0; i < 64 && i < CPU_SETSIZE; ++i)
-            if (physical_mask & (uint64_t{1} << i)) CPU_SET(i, &set);
-        (void)pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
-    }
-#else
-    (void)packed; (void)physical_mask; (void)pin_mode;
-#endif
-}
-
-// Lightweight persistent thread pool with short hybrid spin-wait for parallel CPU MXFP4 execution.
-// Between consecutive MoE layers (~200-400 us apart), workers stay warm via _mm_pause() with zero OS wakeups;
-// when idle between requests (> ~2 ms), they park cleanly on condition_variable consuming 0% CPU.
-// Physical-core affinity across all L3/CCD domains forces Windows Balanced + 3D V-Cache core parking
-// to unpark every CCD instead of crowding SMT siblings on one CCD.
-class CpuExpertPool {
-public:
-    CpuExpertPool(uint32_t n_threads, std::vector<uint32_t> cpu_set = {})
-        : n_threads_(std::max(1u, n_threads)), cpu_set_(std::move(cpu_set)) {
-        if (const char* v = std::getenv("MOFU_NEMO_CPU_PIN"); v && *v)
-            pin_mode_ = std::clamp(std::atoi(v), 0, 2);
-        if (pin_mode_ > 0 && cpu_set_.size() < n_threads_)
-            cpu_set_ = build_physical_cpu_set(n_threads_);
-        if (pin_mode_ == 1 && !cpu_set_.empty()) {
-            // Build mask of ALL physical cores in the primary group (even spare cores not in cpu_set_)
-            // so workers never stack on SMT siblings yet can dodge transient OS/DPC preemptions.
-            const auto all_phys = build_physical_cpu_set(0);
-            const auto& src = all_phys.empty() ? cpu_set_ : all_phys;
-            const uint16_t g0 = static_cast<uint16_t>(cpu_set_[0] >> 16);
-            for (uint32_t packed : src) {
-                if ((packed >> 16) == g0 && (packed & 0xFFFFu) < 64)
-                    physical_mask_ |= (uint64_t{1} << (packed & 0xFFFFu));
-            }
-        }
-        if (n_threads_ <= 1) return;
-        workers_.reserve(n_threads_ - 1);
-        for (uint32_t t = 1; t < n_threads_; ++t) {
-            workers_.emplace_back([this, t] { worker_loop(t); });
-        }
-    }
-
-    ~CpuExpertPool() {
-        {
-            std::lock_guard lk(mu_);
-            stop_.store(true, std::memory_order_release);
-        }
-        cv_.notify_all();
-        for (auto & th : workers_) if (th.joinable()) th.join();
-    }
-
-    uint32_t size() const { return n_threads_; }
-    const std::vector<uint32_t>& pinned_cpus() const { return cpu_set_; }
-    int pin_mode() const { return pin_mode_; }
-
-    // Borrow the caller's stack closure until all workers have joined.
-    template<class F> void run(F fn) {
-        if (pin_mode_ > 0 && !caller_pinned_ && !cpu_set_.empty()) {
-            pin_thread_to_packed_cpu(cpu_set_[0], physical_mask_, pin_mode_);
-            caller_pinned_ = true;
-        }
-        if (n_threads_ == 1) return fn(0);
-        ctx_ = &fn;
-        invoke_ = [](void* ctx, uint32_t t) { (*static_cast<F*>(ctx))(t); };
-        remaining_.store(n_threads_ - 1, std::memory_order_relaxed);
-        gen_.fetch_add(1, std::memory_order_seq_cst);
-        if (sleeping_.load(std::memory_order_seq_cst) > 0) {
-            std::lock_guard lk(mu_);
-            cv_.notify_all();
-        }
-        fn(0);
-        while (remaining_.load(std::memory_order_acquire) != 0) {
-#ifdef _WIN32
-            _mm_pause();
-#else
-            std::this_thread::yield();
-#endif
-        }
-    }
-
-private:
-    void worker_loop(uint32_t tid) {
-        if (pin_mode_ > 0 && tid < cpu_set_.size())
-            pin_thread_to_packed_cpu(cpu_set_[tid], physical_mask_, pin_mode_);
-        uint64_t my_gen = 0;
-        while (true) {
-            uint64_t cur = gen_.load(std::memory_order_acquire);
-            if (cur == my_gen) {
-                for (int spin = 0; spin < 60000; ++spin) {
-                    cur = gen_.load(std::memory_order_acquire);
-                    if (cur != my_gen || stop_.load(std::memory_order_acquire)) break;
-#ifdef _WIN32
-                    _mm_pause();
-#endif
-                }
-                if (cur == my_gen) {
-                    if (stop_.load(std::memory_order_acquire)) return;
-                    sleeping_.fetch_add(1, std::memory_order_seq_cst);
-                    std::unique_lock lk(mu_);
-                    cv_.wait(lk, [&] {
-                        return stop_.load(std::memory_order_acquire) ||
-                               gen_.load(std::memory_order_seq_cst) != my_gen;
-                    });
-                    sleeping_.fetch_sub(1, std::memory_order_relaxed);
-                    if (stop_.load(std::memory_order_acquire)) return;
-                    cur = gen_.load(std::memory_order_acquire);
-                }
-            }
-            if (stop_.load(std::memory_order_acquire)) return;
-            my_gen = cur;
-            invoke_(ctx_, tid);
-            remaining_.fetch_sub(1, std::memory_order_release);
-        }
-    }
-
-    uint32_t n_threads_ = 1;
-    int pin_mode_ = 1;
-    bool caller_pinned_ = false;
-    uint64_t physical_mask_ = 0;
-    std::vector<uint32_t> cpu_set_;
-    std::vector<std::thread> workers_;
-    std::mutex mu_;
-    std::condition_variable cv_;
-    std::atomic<bool> stop_{false};
-    std::atomic<uint64_t> gen_{0};
-    std::atomic<uint32_t> sleeping_{0};
-    std::atomic<uint32_t> remaining_{0};
-    void* ctx_ = nullptr;
-    void (*invoke_)(void*, uint32_t) = nullptr;
-};
-
 struct LayerWeights {
     // Hyper-Connections & Norms (F32 on GPU 0)
     float * attn_norm = nullptr;
@@ -703,24 +547,44 @@ struct LayerWeights {
 class PinnedExperts {
 public:
     using Copy = std::function<void(int, uint8_t*)>; // Writes the record of an expert.
+    using Pinned = std::function<void(int)>;         // After its copy counts: gives up the mapped pages of an expert.
+    // Gives up the mapped pages that load() left in RAM for unclaimed experts (claimed[id] == 0). Once when RAM runs short,
+    // and at the end if pinning stopped early.
+    using Spare = std::function<void(const std::atomic<uint8_t>*)>;
 
-    explicit PinnedExperts(size_t experts) : at_(experts) {}
+    explicit PinnedExperts(size_t experts) : at_(experts), claimed_(experts) {}
     PinnedExperts(const PinnedExperts&) = delete;
     PinnedExperts& operator=(const PinnedExperts&) = delete;
     ~PinnedExperts() {
         stop_ = true;
+        paused_.store(0, std::memory_order_release);
+        paused_.notify_all();
         threads_.clear();
         for (auto* p : pieces_) (void)hipHostFree(p);
     }
     const std::atomic<const uint8_t*>* layer(size_t first) const { return at_.data() + first; }
 
-    // Copies the first of `ids`, as many as fit into `budget` and as Windows allows.
-    void start(int device, std::vector<int> ids, size_t record, size_t budget, Copy copy) {
+    void pause() noexcept { paused_.fetch_add(1, std::memory_order_release); }
+    void resume() noexcept {
+        if (paused_.fetch_sub(1, std::memory_order_acq_rel) == 1) paused_.notify_all();
+    }
+    struct PauseGuard {
+        PinnedExperts* p = nullptr;
+        explicit PauseGuard(PinnedExperts* pe) noexcept : p(pe) { if (p) p->pause(); }
+        ~PauseGuard() { if (p) p->resume(); }
+        PauseGuard(const PauseGuard&) = delete;
+        PauseGuard& operator=(const PauseGuard&) = delete;
+    };
+
+    // Copies the first of `ids`, as many as fit into `budget` and as the system allows.
+    void start(int device, std::vector<int> ids, size_t record, size_t budget, Copy copy, Pinned pinned, Spare spare) {
         routed_ = ids.size();
         ids.resize(std::min(ids.size(), budget / record));
         ids_ = std::move(ids);
         record_ = record;
         copy_ = std::move(copy);
+        pinned_ = std::move(pinned);
+        spare_ = std::move(spare);
         pieces_.reserve(ids_.size() / ((kPiece - kGap) / record_) + 1);
         begin_ = ProfileClock::now();
         working_ = kThreads;
@@ -732,14 +596,12 @@ private:
     // A copy may not cross pieces, so that records of two pieces must never look adjacent.
     static constexpr size_t kPiece = 256 * MiB, kGap = 4096;
 
-    static bool room(size_t bytes) {
+    static HostMemory memory() {
+        HostMemory m;
 #ifdef _WIN32
         MEMORYSTATUSEX status{};
         status.dwLength = sizeof(status);
-        if (GlobalMemoryStatusEx(&status)) {
-            const size_t reserve = std::max<size_t>(4096 * MiB, status.ullTotalPhys / 8);
-            return std::min(status.ullAvailPhys, status.ullAvailPageFile) >= reserve + bytes;
-        }
+        if (GlobalMemoryStatusEx(&status)) m = {size_t(status.ullTotalPhys), size_t(status.ullAvailPhys), size_t(status.ullAvailPageFile)};
 #else
         std::ifstream in("/proc/meminfo");
         if (in) {
@@ -762,50 +624,90 @@ private:
                 else if (key == "Cached") cached = b;
             }
             if (!has_avail) avail_ram = mem_free + buffers + cached;
-            if (total_ram) {
-                const size_t reserve = std::max<size_t>(4096 * MiB, total_ram / 8);
-                return avail_ram >= reserve + bytes;
-            }
+            m = {total_ram, avail_ram, avail_ram}; // MemAvailable already counts clean file pages.
         }
 #endif
-        return false;
+        return m;
+    }
+    // How many of the n records of the next piece the system can take. The mapped pages of experts that load() read stay in
+    // RAM until their copy exists, so when physical memory (not commit) is short unclaimed ones are given up once and it is
+    // measured again. The plan and MOFU_NEMO_PIN_MIB have capped the budget already. Under mutex_.
+    size_t fit(size_t n) noexcept {
+        auto m = memory();
+        if (spare_ && !spared_ && pin_records_fit(m, n, record_, kGap) < n && pin_short_of_ram(m, n, record_, kGap)) {
+            spared_ = true;
+            spare_(claimed_.data());
+            m = memory();
+        }
+        return pin_records_fit(m, n, record_, kGap);
     }
     void run(int device) noexcept {
         const size_t each = (kPiece - kGap) / record_;
-        if (hipSetDevice(device) != hipSuccess) stop_ = true;
-        while (!stop_) {
-            const size_t first = next_.fetch_add(each), n = first < ids_.size() ? std::min(each, ids_.size() - first) : 0;
+        if (hipSetDevice(device) != hipSuccess) failed_ = true;
+        auto wait_unpaused = [&] {
+            for (int p = paused_.load(std::memory_order_acquire); p > 0 && !stop_.load(std::memory_order_acquire);
+                 p = paused_.load(std::memory_order_acquire)) {
+                paused_.wait(p, std::memory_order_acquire);
+            }
+        };
+        while (!stop_ && !full_ && !failed_) {
+            wait_unpaused();
+            if (stop_ || full_ || failed_) break;
+            const size_t first = next_.fetch_add(each);
+            size_t n = first < ids_.size() ? std::min(each, ids_.size() - first) : 0;
             if (!n) break;
             void* piece = nullptr;
             {
                 std::lock_guard lock(mutex_);
-                // The plan is older than what other programs have taken since.
-                if (stop_ || !room(kPiece) || hipHostMalloc(&piece, n * record_ + kGap, hipHostMallocPortable) != hipSuccess) {
-                    stop_ = true;
+                // The plan is older than what other programs have taken since. A smaller piece is the last one.
+                const size_t fits = stop_ || full_ || failed_ ? 0 : fit(n);
+                if (fits < n) full_ = true;
+                n = fits;
+                if (!n) break;
+                if (hipHostMalloc(&piece, n * record_ + kGap, hipHostMallocPortable) != hipSuccess) {
+                    (void)hipGetLastError();
+                    full_ = true;
                     break;
                 }
                 pieces_.push_back(piece);
+                // Mark this piece's experts claimed under mutex_ so spare_() never trims an expert mid-copy.
+                for (size_t i = 0; i < n; ++i) claimed_[size_t(ids_[first + i])].store(1, std::memory_order_release);
             }
             for (size_t i = 0; i < n && !stop_; ++i) {
+                wait_unpaused();
+                if (stop_) break;
+                const int id = ids_[first + i];
                 auto* to = static_cast<uint8_t*>(piece) + i * record_;
-                copy_(ids_[first + i], to);
-                at_[size_t(ids_[first + i])].store(to, std::memory_order_release);
+                copy_(id, to);
+                // Readers take the copy from here on, so the mapped pages may go.
+                at_[size_t(id)].store(to, std::memory_order_release);
+                claimed_[size_t(id)].store(2, std::memory_order_release);
                 count_.fetch_add(1, std::memory_order_relaxed);
+                if (pinned_) pinned_(id);
             }
         }
-        if (working_.fetch_sub(1) == 1)
+        if (working_.fetch_sub(1) == 1) {
+            if (!stop_ && spare_ && count_.load() < routed_) {
+                std::lock_guard lock(mutex_);
+                spare_(claimed_.data());
+            }
             std::fprintf(stderr, "[mofu] nemochonk: %zu of %zu experts in pinned RAM (%.1f GiB, %.1f s in the background)\n", count_.load(),
                          routed_, double(count_ * record_) / double(1024 * MiB), profile_ms(ProfileClock::now() - begin_) * 1e-3);
+        }
     }
 
     std::vector<std::atomic<const uint8_t*>> at_; // [layers * experts]
+    std::vector<std::atomic<uint8_t>> claimed_;   // 0 unclaimed, 1 copying, 2 pinned
     std::vector<int> ids_;
     size_t record_ = 0, routed_ = 0;
     Copy copy_;
     ProfileClock::time_point begin_;
     std::atomic<size_t> next_{0}, count_{0};
-    std::atomic<int> working_{0};
-    std::atomic<bool> stop_{false};
+    std::atomic<int> working_{0}, paused_{0};
+    std::atomic<bool> stop_{false}, full_{false}, failed_{false}; // stop_: destructor, full_: RAM cap, failed_: device init
+    Pinned pinned_;
+    Spare spare_;
+    bool spared_ = false; // Under mutex_.
     std::mutex mutex_;
     std::vector<void*> pieces_;
     std::vector<std::jthread> threads_;
@@ -834,6 +736,7 @@ struct ModelState {
     float * hc_head_read = nullptr;
     DenseView output_w;
     bool exact = false;
+    int verify_cap = 1; // widest verification of a session, anchor included (verify_policy.hpp)
     bool kv_q8 = true; // MOFU_NEMO_KV_Q8: Q8_0 MQA K/V caches (0 or MOFU_NEMO_EXACT=1 = FP16)
     BucketMode bucket = BucketMode::Bf16;
     bool stage2 = true;
@@ -866,9 +769,15 @@ struct ModelState {
 
     // Moves whole experts between RAM and the slots of both GPUs. Pruned slots differ in size and use promote_compact().
     // At most this many a step, by GPU: the second one often sits on a narrow link.
-    static constexpr int kMoves[2] = {16, 2}, kPromotions = 2, kMovePlaces = 40;
+    // The budget of GPU 0 adapts (MoveBudget); kMoves[0] is its most.
+    static constexpr int kMoves[2] = {MoveBudget::kLevels[0].moves, 2}, kPromotions = 2, kMovePlaces = 40, kScanSlack = 8;
     static constexpr size_t kMaxFree = 8;
     std::unique_ptr<ExpertUse> use;
+    MoveBudget budget;                  // Of GPU 0.
+    MoveScan scan;                      // Taken during the LM head, see prepare_moves().
+    MoveBudget::Level level{};
+    bool level_ready = false;
+    std::vector<int> touched;           // Experts whose place changed in move_experts() so far.
     uint8_t* move_staging = nullptr;
     std::vector<uint8_t> moving;
     std::vector<ExpertMove> moves;
@@ -886,6 +795,8 @@ struct ModelState {
         use = std::make_unique<ExpertUse>(cfg.n_layers, cfg.n_expert);
         promote_hot = env_long("MOFU_NEMO_PROMOTE", 1, 0, 1) != 0;
         moving.assign(exp_table.size(), 0);
+        scan.reserve(exp_table.size());
+        touched.reserve(size_t(kMovePlaces) + 2 * (kPromotions + kMoves[1]));
         mover = std::make_unique<ExpertMover>(std::array{dev0, dev1}, move_staging, pair_bytes, kMovePlaces, [this](int id, uint8_t* to) {
             const auto& lw = layers[id / cfg.n_expert];
             const size_t n_blk = size_t(cfg.n_ff_exp[3]) * (cfg.moe_latent_size / QK_MXFP4), expert = size_t(id % cfg.n_expert);
@@ -894,7 +805,16 @@ struct ModelState {
         });
     }
 
-    void pin_experts(std::vector<int> ids, size_t budget) {
+    // The mapped pages of an expert's weights, except those it shares with its neighbours, go out of RAM without allocating.
+    void release_expert_pages(int id) const noexcept {
+        const auto& lw = layers[id / cfg.n_expert];
+        const size_t n_blk = size_t(cfg.n_ff_exp[3]) * (cfg.moe_latent_size / QK_MXFP4), first = size_t(id % cfg.n_expert) * n_blk;
+        release_whole_page_range(lw.host_up_exps + first, cfg.expert_up_bytes(3));
+        release_whole_page_range(lw.host_down_exps + first, cfg.expert_down_bytes(3));
+    }
+
+    // read: the experts whose mapped pages load() read. They stay in RAM until their copy exists, or RAM runs short.
+    void pin_experts(std::vector<int> ids, size_t budget, std::vector<int> read) {
         pinned = std::make_unique<PinnedExperts>(exp_table.size());
         for (int il = 0; il < cfg.n_layers; ++il)
             if (cfg.is_moe(il)) layers[il].pinned = pinned->layer(size_t(il) * cfg.n_expert), layers[il].pinned_down_at = up_bytes;
@@ -903,33 +823,63 @@ struct ModelState {
             const size_t n_blk = size_t(cfg.n_ff_exp[3]) * (cfg.moe_latent_size / QK_MXFP4), first = size_t(id % cfg.n_expert) * n_blk;
             std::memcpy(to, lw.host_up_exps + first, cfg.expert_up_bytes(3));
             std::memcpy(to + up_bytes, lw.host_down_exps + first, cfg.expert_down_bytes(3));
-            rdna4::runtime::release_pages(lw.host_up_exps + first, cfg.expert_up_bytes(3));
-            rdna4::runtime::release_pages(lw.host_down_exps + first, cfg.expert_down_bytes(3));
+        }, [this](int id) noexcept { release_expert_pages(id); },
+        [this, read = std::move(read)](const std::atomic<uint8_t>* claimed) noexcept {
+            for (const int id : read)
+                if (claimed[size_t(id)].load(std::memory_order_acquire) == 0 &&
+                    !layers[id / cfg.n_expert].pinned_exp(size_t(id % cfg.n_expert)))
+                    release_expert_pages(id);
         });
+    }
+
+    int where_now(int id) const { return moving[id] ? -2 : int(exp_table[id].gpu); }
+
+    void drop_moves() noexcept {
+        scan.drop();
+        level_ready = false;
+    }
+
+    // While the GPU computes the LM head of a step: the budget for its moves, and the scan over all experts that pick_moves()
+    // would do. Only reads what move_experts() changes, and allocates nothing.
+    void prepare_moves() noexcept {
+        if (!mover) return;
+        level = budget.next();
+        level_ready = true;
+        scan.scan(use->scores(), [&](int id) { return where_now(id); },
+                  {exp_slots[0] ? level.moves : 0, exp_slots[1] ? kMoves[1] : 0}, {level.margin, kMoveMargin}, kScanSlack);
+        if (exp_slots[0]) budget.demand(scan.leading(level.moves, MoveBudget::kDemandLead));
     }
 
     // Between two steps: no kernel reads a slot.
     void move_experts() {
+        touched.clear();
         mover->collect([&](const ExpertMover::Copy& c) {
             auto& at = exp_table[c.expert];
             if (at.gpu == 1) free_slots.push_back(at.slot); // It ran there until now.
             at = {int8_t(c.gpu), c.slot};
             moving[c.expert] = 0;
+            touched.push_back(c.expert);
         });
-        const auto where = [&](int id) { return moving[id] ? -2 : int(exp_table[id].gpu); };
+        if (!level_ready) {
+            level = budget.next();
+            scan.drop();
+        }
+        level_ready = false;
+        const auto where = [&](int id) { return where_now(id); };
         const auto send = [&](int id, int gpu, int slot) {
             moving[id] = 1;
+            touched.push_back(id);
             mover->add({id, gpu, slot, static_cast<uint8_t*>(exp_cache_gpu[gpu].ptr) + size_t(slot) * pair_bytes});
         };
         const auto replace = [&] {
             for (const auto& m : moves) {
                 const int slot = exp_table[m.out].slot;
                 exp_table[m.out] = {};
+                touched.push_back(m.out);
                 send(m.in, m.gpu, slot);
             }
         };
-        const int room = mover->room();
-        int second = exp_slots[1] ? std::min(kMoves[1], room) : 0, first = exp_slots[0] ? std::min(kMoves[0], room - second) : 0;
+        auto [first, second] = move_room(mover->room(), exp_slots[0] > 0, exp_slots[1] > 0, level.moves, kMoves[1]);
         // GPU 1 costs a round trip a layer, so decoding is faster if what is used most does not stay there. Prefill loses some
         // percent, as GPU 1 then takes less of it.
         if (promote_hot && exp_slots[1] && free_slots.size() < kMaxFree) {
@@ -943,7 +893,8 @@ struct ModelState {
             send(id, 1, free_slots.back());
             free_slots.pop_back();
         }
-        pick_moves(use->scores(), where, {first, second}, moves);
+        if (!scan.pick(use->scores(), where, touched, {first, second}, moves))
+            pick_moves(use->scores(), where, {first, second}, {level.margin, kMoveMargin}, moves);
         replace();
         mover->start();
     }
@@ -969,6 +920,28 @@ struct ModelState {
         DenseView ffn_up_shexp, ffn_down_shexp;
         const block_mxfp4 *host_up_exps = nullptr, *host_down_exps = nullptr;
     } mtp;
+
+    // Optional external DFlash-2 drafter (dflash_policy.hpp): its weights on GPU 0 (the weight part of the layout), both
+    // selector codebooks in mapped pinned host memory. Sessions add caches and scratch (the rest of the layout).
+    struct Df2Model {
+        bool loaded = false;
+        df2::DflashConfig config;
+        df2::DflashOptions options;
+        df2::DflashLayout layout; // weight offsets; block, cells and batch of the load-time budget
+        DevBuf arena;             // layout.weight_bytes
+        std::int8_t* codes = nullptr;      // host: predecessor rows [vocab][256], then successor rows
+        std::uint16_t* scales = nullptr;   // host: predecessor scales [vocab][8], then successor scales
+        df2::Df2Codebooks codebooks;       // device views of the above
+        Df2Model() = default;
+        Df2Model(const Df2Model&) = delete;
+        Df2Model& operator=(const Df2Model&) = delete;
+        ~Df2Model() {
+            if (codes) (void)nemo_host_free(codes);
+            if (scales) (void)nemo_host_free(scales);
+        }
+        const std::uint8_t* weight(std::size_t offset) const { return static_cast<const std::uint8_t*>(arena.ptr) + offset; }
+        template <class T> const T* at(std::size_t offset) const { return reinterpret_cast<const T*>(weight(offset)); }
+    } df2;
 
     void place_draft_slots(int gpu, int first, std::span<const int> experts) {
         if (experts.empty()) return;
@@ -1522,7 +1495,7 @@ struct RouteCsr {
     }
 };
 
-class NemoSession final : public rdna4::SpeculativeSession {
+class NemoSession final : public rdna4::SpeculativeSession, public rdna4::NemoChonkVerify {
 public:
     NemoSession(std::shared_ptr<ModelState> model, uint32_t context)
         : model_(std::move(model)), context_(context),
@@ -1574,12 +1547,14 @@ private:
         k_caches_.alloc(dev0_, static_cast<size_t>(n_attn) * kv_cache_bytes());
         v_caches_.alloc(dev0_, static_cast<size_t>(n_attn) * kv_cache_bytes());
         idx_k_caches_.alloc(dev0_, static_cast<size_t>(n_attn) * context_ * cfg.indexer_head_dim * sizeof(uint16_t));
+        // Slot s of the snapshots holds the recurrent state after row s of a verification (slot-major, all layers a slot).
+        verify_capacity_ = std::min<int>(model_->verify_cap, static_cast<int>(max_batch_));
+        if (const size_t slots = verify_snapshot_slots(model_->exact ? 1 : verify_capacity_)) {
+            conv_snap_.alloc(dev0_, slots * conv_states_.bytes);
+            ssm_snap_.alloc(dev0_, slots * ssm_states_.bytes);
+        }
         if (model_->mtp.loaded) {
             hip_require(hipEventCreateWithFlags(&mtp_embd_ready_, hipEventDisableTiming), "MTP embedding event");
-            if (!model_->exact && max_batch_ >= 2) {
-                conv_snap_.alloc(dev0_, conv_states_.bytes);
-                ssm_snap_.alloc(dev0_, ssm_states_.bytes);
-            }
             mtp_k_cache_.alloc(dev0_, kv_cache_bytes());
             mtp_v_cache_.alloc(dev0_, kv_cache_bytes());
             mtp_idx_k_cache_.alloc(dev0_, static_cast<size_t>(context_) * cfg.indexer_head_dim * sizeof(uint16_t));
@@ -1587,9 +1562,33 @@ private:
             mtp_h_last_.alloc(dev0_, static_cast<size_t>(cfg.n_embd) * sizeof(float));
             mtp_eh_buf_.alloc(dev0_, static_cast<size_t>(max_batch_) * 2 * cfg.n_embd * sizeof(float));
             mtp_x_buf_.alloc(dev0_, static_cast<size_t>(max_batch_) * cfg.n_embd * sizeof(float));
-            mtp_extra_vram_ = model_->mtp.vram_bytes + conv_snap_.bytes + ssm_snap_.bytes +
+            mtp_extra_vram_ = model_->mtp.vram_bytes +
                               mtp_k_cache_.bytes + mtp_v_cache_.bytes + mtp_idx_k_cache_.bytes +
                               mtp_h_saved_.bytes + mtp_h_last_.bytes + mtp_eh_buf_.bytes + mtp_x_buf_.bytes;
+        }
+        if (model_->df2.loaded) {
+            const auto& d = model_->df2;
+            df2_ = true;
+            df2_layout_ = df2::dflash_layout(d.options.quant, d.options.head, d.options.block, d.options.full_cap(context_), max_batch_,
+                                             size_t(cfg.n_vocab));
+            require(df2_layout_.weight_bytes == d.layout.weight_bytes, "NemoChonk DFlash-2 weight layout mismatch");
+            df2_arena_.alloc(dev0_, df2_layout_.total - df2_layout_.weight_bytes);
+            // Masked cells are never read with weight, but must not hold NaN: zero once.
+            hip_require(rdna4::runtime::clear_device(df2_arena_.ptr, df2_arena_.bytes), "zero DFlash-2 caches");
+            df2_taps_ = df2_at<uint16_t>(df2_layout_.taps);
+            constexpr unsigned kMapFlags = hipHostMallocMapped | hipHostMallocCoherent | hipHostMallocPortable;
+            hip_require(nemo_host_malloc(reinterpret_cast<void**>(&h_df2_anchor_), size_t(cfg.n_embd) * sizeof(uint16_t), kMapFlags),
+                        "DFlash-2 anchor row");
+            hip_require(nemo_host_malloc(reinterpret_cast<void**>(&h_df2_picks_), size_t(df2::kBlockMax) * sizeof(df2::Pick), kMapFlags),
+                        "DFlash-2 picks");
+            void* mapped = nullptr;
+            hip_require(hipHostGetDevicePointer(&mapped, h_df2_anchor_, 0), "map DFlash-2 anchor");
+            d_df2_anchor_ = static_cast<const uint16_t*>(mapped);
+            hip_require(hipHostGetDevicePointer(&mapped, h_df2_picks_, 0), "map DFlash-2 picks");
+            d_df2_picks_ = static_cast<df2::Pick*>(mapped);
+            df2_graph_ = d.options.graph;
+            df2_head_rows_ = std::clamp(dflash_max_drafts(d.options.block, verify_capacity_), 1, df2_layout_.block - 1);
+            pacer_.configure(model_->mtp.loaded, true, d.options.pacer);
         }
 
         recr_idx_.assign(cfg.n_layers, -1);
@@ -1637,7 +1636,10 @@ private:
                 hip_require(rdna4::runtime::clear_device(idx_select_buf_.ptr, topk::kScratchBytes), "zero top-k scratch");
             }
         }
-        mqa_partial_buf_.alloc(dev0_, size_t(32) * 4 * cfg.n_head * (cfg.head_dim + 2) * sizeof(float));
+        mqa_partial_buf_.alloc(dev0_, size_t(kMqaMaxSplits) * std::max(4, verify_capacity_) * cfg.n_head *
+                                          (cfg.head_dim + 2) * sizeof(float));
+        route_done_.alloc(dev0_, sizeof(unsigned));
+        hip_require(rdna4::runtime::clear_device(route_done_.ptr, sizeof(unsigned)), "zero route counter");
 
         ffn_h_buf_.alloc(dev0_, M * 12288 * sizeof(float)); // covers dense 12288 and shared 4096
         router_logits_buf_.alloc(dev0_, M * cfg.n_expert * sizeof(float));
@@ -1648,7 +1650,9 @@ private:
         latent_norm_buf_.alloc(dev0_, M * cfg.moe_latent_size * sizeof(float));
         gpu0_exp_h_.alloc(dev0_, std::min<size_t>(M * cfg.n_expert_used, 1024u) * 4096 * sizeof(float));
         gpu0_exp_y_.alloc(dev0_, M * cfg.moe_latent_size * sizeof(float));
-        gpu0_exp_part_.alloc(dev0_, static_cast<size_t>(cfg.n_expert_used) * cfg.moe_latent_size * sizeof(float));
+        // Per-route GPU 0 partials of every decode-numerics row (verification, and two-row prefill).
+        gpu0_exp_part_.alloc(dev0_, static_cast<size_t>(std::max(2, verify_capacity_)) * cfg.n_expert_used *
+                                        cfg.moe_latent_size * sizeof(float));
 
         const size_t routes = M * cfg.n_expert_used;
         if (ordered_buckets() && M > 1) {
@@ -1712,7 +1716,7 @@ private:
             }
         }
 
-        const size_t head_rows = !model_->exact && M >= 2 ? 2 : 1;
+        const size_t head_rows = verify_head_rows(verify_capacity_, model_->exact, max_batch_);
         logits_buf_.alloc(dev0_, head_rows * cfg.n_vocab * sizeof(float));
         argmax_id_.alloc(dev0_, head_rows * kArgmaxScratchPerRow * sizeof(int32_t));
         argmax_val_.alloc(dev0_, head_rows * kArgmaxScratchPerRow * sizeof(float));
@@ -1792,11 +1796,15 @@ private:
         hip_require(nemo_host_malloc(reinterpret_cast<void **>(&h_wts_), M * cfg.n_expert_used * sizeof(float), kMapFlags), "h_wts");
         hip_require(nemo_host_malloc(reinterpret_cast<void **>(&h_lat_in_), M * cfg.moe_latent_size * sizeof(float), kMapFlags), "h_lat_in");
         hip_require(nemo_host_malloc(reinterpret_cast<void **>(&h_lat_out_), M * cfg.moe_latent_size * sizeof(float), kMapFlags), "h_lat_out");
+        hip_require(nemo_host_malloc(reinterpret_cast<void **>(&h_verify_groups_),
+                                     size_t(cfg.n_layers) * sizeof(VerifyExpertGroups), kMapFlags), "h_verify_groups");
         hip_require(hipHostGetDevicePointer(reinterpret_cast<void **>(&d_h_embd_), h_embd_, 0), "d_h_embd");
         hip_require(hipHostGetDevicePointer(reinterpret_cast<void **>(&d_h_ids_), h_ids_, 0), "d_h_ids");
         hip_require(hipHostGetDevicePointer(reinterpret_cast<void **>(&d_h_wts_), h_wts_, 0), "d_h_wts");
         hip_require(hipHostGetDevicePointer(reinterpret_cast<void **>(&d_h_lat_in_), h_lat_in_, 0), "d_h_lat_in");
         hip_require(hipHostGetDevicePointer(reinterpret_cast<void **>(&d_h_lat_out_), h_lat_out_, 0), "d_h_lat_out");
+        hip_require(hipHostGetDevicePointer(reinterpret_cast<void **>(&d_h_verify_groups_), h_verify_groups_, 0),
+                    "d_h_verify_groups");
         hip_require(nemo_host_malloc(reinterpret_cast<void **>(&h_best_id_), head_rows * sizeof(int32_t)), "h_best_id");
         hip_require(nemo_host_malloc(reinterpret_cast<void **>(&h_nonfinite_), head_rows * sizeof(int32_t)), "h_nonfinite");
         void * rf_h = nullptr;
@@ -1817,6 +1825,9 @@ private:
         buckets_.reserve(cfg.n_expert);
         cpu_jobs_.reserve(cfg.n_expert_used);
         reduction_.resize(routes);
+        verify_ids_.assign(size_t(cfg.n_layers) * kVerifyRoutesMax, -1);
+        verify_on_gpu_.assign(size_t(cfg.n_layers) * kVerifyMax, 0);
+        verify_layer_seen_.assign(size_t(cfg.n_layers), 0);
         prefill_peer_ = prefill_peer_policy();
         prefill_peer_explicit_ = (std::getenv("MOFU_NEMO_PREFILL_PEER") != nullptr);
         decode_peer_ = decode_peer_policy_from_env();
@@ -1907,6 +1918,9 @@ private:
             (void)hipStreamDestroy(s0_);
         }
         profile_events_.reset();
+        if (df2_exec_) { (void)hipSetDevice(dev0_); (void)hipGraphExecDestroy(df2_exec_); df2_exec_ = nullptr; }
+        if (h_df2_anchor_) (void)nemo_host_free(std::exchange(h_df2_anchor_, nullptr));
+        if (h_df2_picks_) (void)nemo_host_free(std::exchange(h_df2_picks_, nullptr));
         if (mtp_embd_ready_) (void)hipEventDestroy(mtp_embd_ready_);
         done_copy0_.reset();
         if (copy_s0_) (void)hipStreamDestroy(copy_s0_);
@@ -1932,6 +1946,7 @@ private:
         if (h_wts_) (void)nemo_host_free(h_wts_);
         if (h_lat_in_) (void)nemo_host_free(h_lat_in_);
         if (h_lat_out_) (void)nemo_host_free(h_lat_out_);
+        if (h_verify_groups_) (void)nemo_host_free(h_verify_groups_);
         if (cpu_x_q8_) (void)nemo_host_free(cpu_x_q8_);
         if (h_gpu1_out_) (void)nemo_host_free(h_gpu1_out_);
         if (h_best_id_) (void)nemo_host_free(h_best_id_);
@@ -1998,17 +2013,28 @@ public:
         hip_require(hipSetDevice(dev0_), "set dev0 rewind");
         if (copy_s0_) hip_require(hipStreamSynchronize(copy_s0_), "drain copy0 rewind");
         hip_require(hipStreamSynchronize(s0_), "drain s0 rewind");
-        hip_require(hipMemcpyAsync(conv_states_.ptr, ckpt->blob.data(), conv_states_.bytes, hipMemcpyHostToDevice, s0_),
-                    "restore conv ckpt");
-        hip_require(hipMemcpyAsync(ssm_states_.ptr, ckpt->blob.data() + conv_states_.bytes, ssm_states_.bytes,
-                                   hipMemcpyHostToDevice, s0_), "restore ssm ckpt");
-        if (mtp_b) {
-            hip_require(hipMemcpyAsync(mtp_h_last_.ptr, ckpt->blob.data() + conv_states_.bytes + ssm_states_.bytes,
-                                       mtp_b, hipMemcpyHostToDevice, s0_), "restore mtp ckpt");
+        try {
+            hip_require(hipMemcpyAsync(conv_states_.ptr, ckpt->blob.data(), conv_states_.bytes, hipMemcpyHostToDevice, s0_),
+                        "restore conv ckpt");
+            hip_require(hipMemcpyAsync(ssm_states_.ptr, ckpt->blob.data() + conv_states_.bytes, ssm_states_.bytes,
+                                       hipMemcpyHostToDevice, s0_), "restore ssm ckpt");
+            if (mtp_b) {
+                hip_require(hipMemcpyAsync(mtp_h_last_.ptr, ckpt->blob.data() + conv_states_.bytes + ssm_states_.bytes,
+                                           mtp_b, hipMemcpyHostToDevice, s0_), "restore mtp ckpt");
+            }
+            hip_require(hipStreamSynchronize(s0_), "sync rewind");
+            // The drafter's context ends at the checkpoint too (its pending rows below it are flushed first).
+            df2_rewind(static_cast<int32_t>(ckpt->pos));
+        } catch (...) {
+            ledger_.mark_poisoned();
+            throw;
         }
-        hip_require(hipStreamSynchronize(s0_), "sync rewind");
         mtp_embd_pending_ = false;
         pos_ = static_cast<int32_t>(ckpt->pos);
+        if (df2_) {
+            pacer_.restart();
+            df2_window_.reset();
+        }
         ledger_.truncate(ckpt->pos);
         ckpts_.prune_after(ckpt->pos);
         draft_ms_ = verify_ms_ = 0.0;
@@ -2023,6 +2049,7 @@ public:
         require(logits.size() == static_cast<size_t>(model_->cfg.n_vocab), "logits size mismatch");
         rdna4::runtime::check_part(images_, static_cast<size_t>(pos_), tokens.size());
         ledger_.begin_write(tokens.size());
+        if (tokens.size() >= 64 && model_->mover) model_->budget.recover(); // A long prompt brings experts of its own.
         size_t done = 0;
         const bool track_mtp = model_->mtp.loaded;
         if (track_mtp && pos_ > 0)
@@ -2031,7 +2058,7 @@ public:
             const uint32_t chunk = static_cast<uint32_t>(std::min<size_t>(max_batch_, tokens.size() - done));
             const bool want_logits = (done + chunk == tokens.size());
             const int32_t chunk_pos = pos_;
-            run_forward(tokens.subspan(done, chunk), want_logits ? logits : std::span<float>{}, false);
+            run_forward(tokens.subspan(done, chunk), want_logits ? logits : std::span<float>{}, false, ForwardKind::Prefill);
             if (track_mtp) {
                 // Fill blk.40 KV for pairs (tokens[t+1], h[t]) across this chunk (skipping FFN/experts).
                 const uint32_t pairs = want_logits ? chunk - 1 : chunk;
@@ -2072,7 +2099,9 @@ public:
 
     double last_draft_ms() const override { return draft_ms_; }
     double last_verify_ms() const override { return verify_ms_; }
-    rdna4::Bytes extra_vram_bytes() const override { return mtp_extra_vram_; }
+    rdna4::Bytes extra_vram_bytes() const override {
+        return mtp_extra_vram_ + conv_snap_.bytes + ssm_snap_.bytes + (df2_ ? model_->df2.arena.bytes + df2_arena_.bytes : 0);
+    }
 
     rdna4::SpeculativeBlock decode_greedy(int32_t token, unsigned max_predictions) override {
         return run_speculative(token, max_predictions, true);
@@ -2082,7 +2111,82 @@ public:
         return run_speculative(token, max_predictions, false);
     }
 
-    bool supports_sampled_decode() const override { return model_->mtp.loaded; }
+    // ---- Multi-row verification (rdna4::NemoChonkVerify and Session batch verification) ----
+    // Stage A1 bit-exact multi-row verification is single-GPU; dual-GPU keeps M=2 for internal native MTP only.
+    int public_verify_capacity() const noexcept {
+        return external_verify_capacity(verify_capacity_, model_->exact, dev1_ >= 0);
+    }
+
+    unsigned verify_capacity() const override { return static_cast<unsigned>(public_verify_capacity()); }
+
+    void verify_rows(std::span<const int32_t> rows, std::span<int32_t> preds, std::span<float> logits) override {
+        std::lock_guard lock(model_->session_mutex);
+        require(!ledger_.poisoned(), "reset required after failed NemoChonk step");
+        require(dev1_ < 0, "NemoChonk multi-row verification requires single-GPU");
+        require(preds.size() == rows.size(), "NemoChonk verification preds size");
+        if (profile_enabled_) verify_forward<true>(rows, preds.data(), logits);
+        else verify_forward<false>(rows, preds.data(), logits);
+    }
+
+    void commit_verified(unsigned keep) override {
+        std::lock_guard lock(model_->session_mutex);
+        require(dev1_ < 0, "NemoChonk multi-row verification requires single-GPU");
+        commit_verify(static_cast<int>(keep), [&](const PendingVerify& pv) {
+            track_mtp_rows(std::span<const int32_t>(pv.tokens.data(), keep), pv.old_pos);
+        });
+    }
+
+    void replay(std::span<const int32_t> tokens) override {
+        std::lock_guard lock(model_->session_mutex);
+        require(!ledger_.poisoned(), "reset required after failed NemoChonk step");
+        replay_locked(tokens);
+    }
+
+    unsigned batch_verify_width() const override {
+        const int cap = public_verify_capacity();
+        return cap >= 2 ? static_cast<unsigned>(cap) : 0;
+    }
+
+    unsigned verify_greedy(int32_t token, std::span<const int32_t> draft, int32_t& next) override {
+        std::lock_guard lock(model_->session_mutex);
+        require(!ledger_.poisoned(), "reset required after failed NemoChonk step");
+        require(draft.size() < batch_verify_width(), "NemoChonk verify width exceeded");
+        const auto t0 = Clock::now();
+        draft_ms_ = 0.0;
+        if (draft.empty()) {
+            require(static_cast<uint32_t>(pos_ + 1) <= context_, "decode exceeds context");
+            ledger_.begin_write(1);
+            next = decode_one(token, {}, true);
+            ledger_.commit_one(token);
+            verify_ms_ = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+            return 0;
+        }
+        std::array<int32_t, kVerifyMax> rows{token};
+        std::copy(draft.begin(), draft.end(), rows.begin() + 1);
+        const size_t M = draft.size() + 1;
+        std::array<int32_t, kVerifyMax> preds{};
+        if (profile_enabled_) verify_forward<true>(std::span<const int32_t>(rows.data(), M), preds.data(), {});
+        else verify_forward<false>(std::span<const int32_t>(rows.data(), M), preds.data(), {});
+        unsigned accepted = 0;
+        while (accepted < draft.size() && preds[accepted] == draft[accepted]) ++accepted;
+        commit_verify(static_cast<int>(accepted + 1), [&](const PendingVerify& pv) {
+            track_mtp_rows(std::span<const int32_t>(pv.tokens.data(), accepted + 1), pv.old_pos);
+        });
+        next = preds[accepted];
+        verify_ms_ = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+        return accepted;
+    }
+
+    bool supports_sampled_decode() const override { return model_->mtp.loaded || df2_; }
+
+    bool has_dflash() const override { return df2_; }
+    void draft_block(int32_t anchor, std::span<int32_t> tokens, std::span<float> probs) override {
+        std::lock_guard lock(model_->session_mutex);
+        require(!ledger_.poisoned(), "reset required after failed NemoChonk step");
+        require(df2_, "NemoChonk DFlash-2 drafter is not loaded");
+        const int count = static_cast<int>(std::min({tokens.size(), probs.size(), size_t(df2_layout_.block - 1)}));
+        df2_draft_locked(anchor, count, tokens.data(), probs.data());
+    }
     rdna4::SpeculativeBlock decode_sampled(int32_t token, unsigned max_predictions, rdna4::Sampler& sampler,
                                            std::span<const int32_t> history) override {
         const auto recent = sampler.recent(history);
@@ -2150,14 +2254,21 @@ private:
             launch_dense(s0_, w, x, y, M, add);
     }
 
-    void project_ffn_up(DenseView w, const float* x, float* y, int M) {
+    // rows: decode numerics (verify_policy.hpp decode_rows).
+    void project_ffn_up(DenseView w, const float* x, float* y, int M, bool rows) {
         const float clamp = model_->cfg.relu_clamp;
-        if (M <= 2 && !model_->exact && w.kind == DenseKind::Q8) {
+        if (rows && w.kind == DenseKind::Q8) {
             launch_dense_q8_up_act(s0_, w, x, y, M, clamp);
         } else {
             project_dense(w, x, y, M);
             launch_relu_clamp_sqr_inplace(s0_, y, M * w.N, clamp);
         }
+    }
+
+    // A BF16 matrix [N, K]. Decode-numerics rows share one weight read and keep the one-row kernel's chain for every row.
+    void project_bf16(const uint16_t* w, const float* x, float* y, int M, int N, int K, bool rows) {
+        if (rows && M >= 2 && K % 8 == 0) launch_dense(s0_, DenseView{w, nullptr, N, K}, x, y, M, false);
+        else launch_bf16_linear(s0_, w, x, y, M, N, K);
     }
 
     template<size_t Count>
@@ -2180,6 +2291,11 @@ private:
     // previous forward: drains the peer worker and both streams before the
     // recurrent/KV state is cleared, then rewinds the mapped ready-flag sequence.
     void reset_locked() {
+        if (model_->mover) model_->budget.recover();
+        // A verification that failed or was never committed leaves nothing behind: no rows, routes or prepared moves.
+        pending_verify_.state = VerifyState::Idle;
+        std::fill(verify_layer_seen_.begin(), verify_layer_seen_.end(), uint8_t(0));
+        model_->drop_moves();
         images_.clear();
         ledger_.begin_reset();
         ckpts_.clear();
@@ -2204,10 +2320,21 @@ private:
         hip_require(hipMemsetAsync(k_caches_.ptr, 0, k_caches_.bytes, s0_), "zero k");
         hip_require(hipMemsetAsync(v_caches_.ptr, 0, v_caches_.bytes, s0_), "zero v");
         hip_require(hipMemsetAsync(idx_k_caches_.ptr, 0, idx_k_caches_.bytes, s0_), "zero idx_k");
+        if (route_done_.ptr) hip_require(hipMemsetAsync(route_done_.ptr, 0, route_done_.bytes, s0_), "zero route_done");
+        if (idx_select_buf_.ptr)
+            hip_require(hipMemsetAsync(idx_select_buf_.ptr, 0, idx_select_buf_.bytes, s0_), "zero idx_select");
         if (model_->mtp.loaded) {
             hip_require(hipMemsetAsync(mtp_k_cache_.ptr, 0, mtp_k_cache_.bytes, s0_), "zero mtp k");
             hip_require(hipMemsetAsync(mtp_v_cache_.ptr, 0, mtp_v_cache_.bytes, s0_), "zero mtp v");
             hip_require(hipMemsetAsync(mtp_idx_k_cache_.ptr, 0, mtp_idx_k_cache_.bytes, s0_), "zero mtp idx_k");
+            draft_ms_ = verify_ms_ = 0.0;
+        }
+        if (df2_) {
+            // The rings keep their bytes; the bounds make them empty.
+            df2_pending_ = {};
+            df2_swa_lo_ = df2_full_lo_ = df2_written_ = 0;
+            pacer_.restart();
+            df2_window_.reset();
             draft_ms_ = verify_ms_ = 0.0;
         }
         hip_require(hipStreamSynchronize(s0_), "sync reset");
@@ -2233,11 +2360,10 @@ private:
     struct DenseSegment {
         int end; // exclusive, ending at a MoE rendezvous or at the end of the model
         bool has_attention;
-        // M=1, M=2 without snapshots, M=2 verification; dense/sparse MQA; state/snap buffer parity.
-        hipGraphExec_t exec[3][2][2]{};
+        // By width M - 1 (decode numerics), dense/sparse MQA, and with/without verification snapshots.
+        hipGraphExec_t exec[kVerifyMax][2][2]{};
     };
     bool graph_enabled_ = false;
-    bool state_parity_ = false;
     DevBuf step_args_;
     std::vector<DenseSegment> dense_segments_;
     NemoProfiler profiler_;
@@ -2273,8 +2399,9 @@ private:
     std::vector<int> buckets_;
     std::vector<std::pair<int,float>> cpu_jobs_;
     std::vector<const float*> reduction_;
+    // One entry a CPU expert of a decode-numerics MoE layer: up to every route of a verification.
     struct RowSync {
-        std::atomic<int> next_up{}, up_rem[PeerDoorbell::max_routes]{}, next_dn[PeerDoorbell::max_routes]{};
+        std::atomic<int> next_up{}, up_rem[kVerifyRoutesMax]{}, next_dn[kVerifyRoutesMax]{};
     } rows_;
 
     template<bool Profile>
@@ -2366,9 +2493,12 @@ private:
     }
 
     template<bool Verify = false>
-    void decode_cpu(const LayerWeights& lw, int L, int ff, bool x_quantized = false) {
+    // Verify: the CPU buckets of M decode-numerics rows. Each expert's weights are read once for its tokens (gemvn), and every
+    // token keeps the one-token chain (gemv), so each route's partial equals the one a one-token decode gives it.
+    void decode_cpu(const LayerWeights& lw, int L, int ff, bool x_quantized = false, int M = 1) {
         const size_t n_cpu_jobs = Verify ? buckets_.size() : cpu_jobs_.size();
-        if (!x_quantized) quantize_f32_to_q8_32(h_lat_in_, cpu_x_q8_, (Verify ? 2 : 1) * L);
+        require(n_cpu_jobs <= size_t(kVerifyRoutesMax) && M >= 1 && M <= kVerifyMax, "NemoChonk CPU rows exceed kVerifyRoutesMax");
+        if (!x_quantized) quantize_f32_to_q8_32(h_lat_in_, cpu_x_q8_, (Verify ? M : 1) * L);
         const int32_t nb_in = L / QK_MXFP4;
         const int32_t nb_ff = ff / QK_MXFP4;
         const size_t up_stride = static_cast<size_t>(ff) * nb_in;
@@ -2392,7 +2522,8 @@ private:
             rs->up_rem[j].store(up_per_exp, std::memory_order_relaxed);
             rs->next_dn[j].store(0, std::memory_order_relaxed);
         }
-        model_->pool->run([&](uint32_t) {
+        // Chunks come from counters, so a worker that wakes late may stay out.
+        model_->pool->run_dynamic([&](uint32_t) {
             const auto & ops = *model_->cpu_ops;
             const int32_t total_up = static_cast<int32_t>(n_cpu_jobs) * up_per_exp;
             while (true) {
@@ -2402,15 +2533,16 @@ private:
                 const int32_t r0 = (c % up_per_exp) * kUpChunk;
                 const auto [eid, first, count] = job(j);
                 const auto* up = lw.up_exp(size_t(eid), up_stride) + size_t(r0) * nb_in;
-                float h_tile[Verify ? 2 * kUpChunk : 1];
-                float* h[2] = {Verify ? h_tile : cpu_h_scratch_.data() + size_t(first) * ff + r0,
-                               Verify ? h_tile + kUpChunk : nullptr};
-                const Q8Block32* x[2] = {cpu_x_q8_, nullptr};
+                float h_tile[Verify ? kVerifyMax * kUpChunk : 1];
+                float* h[kVerifyMax] = {Verify ? h_tile : cpu_h_scratch_.data() + size_t(first) * ff + r0};
+                const Q8Block32* x[kVerifyMax] = {cpu_x_q8_};
                 if constexpr (Verify) {
-                    x[0] += groups_.token_indices[first] * nb_in;
-                    if (count == 2) x[1] = cpu_x_q8_ + groups_.token_indices[first + 1] * nb_in;
+                    for (int t = 0; t < count; ++t) {
+                        h[t] = h_tile + t * kUpChunk;
+                        x[t] = cpu_x_q8_ + groups_.token_indices[first + t] * nb_in;
+                    }
                 }
-                if (Verify && count == 2) ops.gemv2(up, x, h, kUpChunk, L);
+                if (Verify && count >= 2) ops.gemvn(up, x, h, count, kUpChunk, L);
                 else ops.gemv(up, x[0], h[0], kUpChunk, L);
                 for (int t = 0; t < count; ++t) {
                     for (int i = 0; i < kUpChunk; ++i) h[t][i] = relu_clamp_sqr(h[t][i], model_->cfg.relu_clamp);
@@ -2436,10 +2568,11 @@ private:
                         const auto* down = lw.down_exp(size_t(eid), dn_stride) + size_t(r0) * nb_ff;
                         float* y = cpu_y_partials_.data() + size_t(first) * L + r0;
                         const auto* hq = cpu_hq8_scratch_.data() + size_t(first) * nb_ff;
-                        if (Verify && count == 2) {
-                            const Q8Block32* x[2] = {hq, hq + nb_ff};
-                            float* out[2] = {y, y + L};
-                            ops.gemv2(down, x, out, kDnChunk, ff);
+                        if (Verify && count >= 2) {
+                            const Q8Block32* x[kVerifyMax]{};
+                            float* out[kVerifyMax]{};
+                            for (int t = 0; t < count; ++t) x[t] = hq + size_t(t) * nb_ff, out[t] = y + size_t(t) * L;
+                            ops.gemvn(down, x, out, count, kDnChunk, ff);
                         } else {
                             ops.gemv(down, hq, y, kDnChunk, ff);
                         }
@@ -2515,13 +2648,9 @@ private:
                      il, M, peer_n_, peer_q8_ ? "q8" : "f32", norm > 0 ? std::sqrt(err / norm) : 0.0, max_abs);
     }
 
-    template<bool Profile>
-    int run_experts(int il, const LayerWeights& lw, int M, int L, int ff) {
+    // The routes of the given tokens of a MoE layer, for the mover, the residency tracker and MOFU_NEMO_SAVE_PROFILE.
+    void observe_routes(int il, std::span<const int> ids, int K) {
         const auto& cfg = model_->cfg;
-        const int K = cfg.n_expert_used, n = M * K;
-        const auto* table = model_->exp_table.data() + il * cfg.n_expert;
-        std::span<const int> ids(h_ids_, size_t(n));
-        groups_.group(ids, {h_wts_, size_t(n)}, K);
         if (save_profile_) {
             auto& pc = model_->profile_counts;
             if (pc.empty()) pc.assign(static_cast<size_t>(cfg.n_layers) * cfg.n_expert, 0u);
@@ -2530,12 +2659,30 @@ private:
         }
         if (model_->mover) model_->use->observe(il, ids, K);
         else if (model_->opts.inference.placement != rdna4::Placement::Frozen) model_->frequency->observe(il, ids, K);
+    }
+
+    // rows: decode numerics (verify_policy.hpp). The routes reach the mover as the kind says (forward_effects).
+    template<bool Profile>
+    int run_experts(int il, const LayerWeights& lw, int M, int L, int ff, ForwardKind kind, bool rows) {
+        const auto& cfg = model_->cfg;
+        const ForwardEffects effects = forward_effects(kind, M);
+        const int K = cfg.n_expert_used, n = M * K;
+        const auto* table = model_->exp_table.data() + il * cfg.n_expert;
+        std::span<const int> ids(h_ids_, size_t(n));
+        groups_.group(ids, {h_wts_, size_t(n)}, K);
+        if (effects.observe_now) observe_routes(il, ids, K);
+        if (effects.observe_on_commit) {
+            std::copy_n(h_ids_, n, verify_ids_.data() + size_t(il) * kVerifyRoutesMax);
+            verify_layer_seen_[il] = 1;
+        }
 
         const bool host_backed = lw.host_up_exps != nullptr && lw.host_down_exps != nullptr;
         const bool streamed_prefill = M >= 64 && prefill_gpu_stream_ && host_backed;
+        // Decode numerics never use the Q8_32-parity peer (prefill only).
+        const bool peer_q8 = effects.prefill_peer && !rows && peer_uses_q8(peer_precision_, M);
         // A dead W1 row can still set the Q8 hidden block scale. Use the original
         // weights on the CPU for these routes when the peer uses grouped Q8.
-        const bool fold_pruned_q8 = model_->device_slots(1) && !streamed_prefill && peer_uses_q8(peer_precision_, M);
+        const bool fold_pruned_q8 = model_->device_slots(1) && !streamed_prefill && peer_q8;
         auto residency = [&](ExpertSlotLoc loc) -> int {
             if (fold_pruned_q8 && loc.gpu == 1 &&
                 model_->compact_slots[1][loc.slot].desc.kind != ExpertSlotKind::Dense)
@@ -2549,27 +2696,31 @@ private:
         }
         // Frozen scheduling must never vary with OS wakeups or timing noise. A measured round trip is for Auto alone: one slow
         // sample keeps the peer out, and a peer that gets no work is never measured again.
-        const bool adapt = M == 1 && decode_peer_.mode == DecodePeer::Auto &&
+        const bool adapt = effects.timing && M == 1 && decode_peer_.mode == DecodePeer::Auto &&
                            model_->opts.inference.placement != rdna4::Placement::Frozen;
         // Prefill and decode use separate peer policies (prefill_policy.hpp). By default
         // multi-token prefill folds GPU1 routes into the batched CPU GEMM: every routed
         // expert keeps its mmap host copy even when GPU1 holds one.
         bool offload = false;
-        const PeerRoute decision = (M >= kPrefillPeerMinTokens)
+        const bool prefill_policy = effects.prefill_peer && M >= kPrefillPeerMinTokens;
+        const PeerRoute decision = prefill_policy
             ? peer_route(prefill_peer_, M, host_backed, peer)
             : decode_peer_route(decode_peer_, peer, host_backed);
         switch (decision) {
         case PeerRoute::Offload: offload = true; break;
         case PeerRoute::Fold: offload = false; break;
         case PeerRoute::CostModel: {
-            const double rtt_us = M < kPrefillPeerMinTokens
-                ? decode_peer_roundtrip(decode_peer_, adapt, adapt ? roundtrip_us_[peer] : 0.0)
+            const double rtt_us = !prefill_policy
+                ? decode_peer_roundtrip(decode_peer_, adapt, adapt && peer < int(std::size(roundtrip_us_)) ? roundtrip_us_[peer] : 0.0)
                 : 0.0;
             offload = cost_.admit(local, n-local-peer, peer, size_t(M)*L*sizeof(float),
                                   size_t(peer)*L*sizeof(float), rtt_us);
             break;
         }
         }
+        // The share of decode routes that a GPU runs steers the move budget. Prefill and replay are not counted, a
+        // verification counts its committed rows only (commit_verify).
+        if (effects.budget_now && model_->mover) model_->budget.count(n, local + (offload ? peer : 0));
         auto* events = Profile ? profile_events_.get() : nullptr;
         auto* lp = Profile ? &events->stats.layers[il] : nullptr;
         auto* sample = Profile ? &events->moe[il] : nullptr;
@@ -2808,94 +2959,104 @@ private:
             const bool packing = std::ranges::any_of(stream_bkts, [&](int b) { return !lw.pinned_exp(groups_.active_experts[b]); });
             const bool stage2 = packing && model_->stage2 && model_->pool->size() > 1 &&
                                 model_->cpu_ops->isa == CpuMxfp4Isa::Avx512Vnni;
-            const unsigned packers = stage2 ? (model_->pool->size() >= 8 && stage_capacity_ > 1 ? 4 : 2) : 1;
             struct StageWork {
                 const Chunk* chunk = nullptr;
                 uint8_t* dst = nullptr;
             } work;
-            std::atomic<unsigned> request{0}, copied{0};
-            constexpr unsigned stop = (std::numeric_limits<unsigned>::max)();
-            auto copy_weights = [&](const Chunk& chunk, uint8_t* dst, unsigned tid, unsigned threads) {
-                const auto* up = reinterpret_cast<const uint8_t*>(lw.host_up_exps);
-                const auto* down = reinterpret_cast<const uint8_t*>(lw.host_down_exps);
+            std::atomic<unsigned> pack_total{0}, pack_next{0}, pack_done{0};
+            std::atomic<int> pack_in_flight{0};
+            const auto* host_up = reinterpret_cast<const uint8_t*>(lw.host_up_exps);
+            const auto* host_dn = reinterpret_cast<const uint8_t*>(lw.host_down_exps);
+            auto copy_pane = [&](const Chunk& chunk, uint8_t* dst, unsigned pane) {
+                const unsigned k = chunk.unpinned[pane / 2];
+                const size_t e = chunk.experts[k];
+                auto* pair = dst + k * model_->pair_bytes;
                 auto side = [&](uint8_t* out, const uint8_t* in, size_t bytes) {
                     if (stage2) copy_mxfp4_avx512(out, in, bytes);
                     else std::memcpy(out, in, bytes);
                 };
-                // Each raw plane in the Nano staging buffer is cache-line aligned.
-                for (unsigned pane = tid; pane < 2u * chunk.n_unpinned; pane += threads) {
-                    const unsigned k = chunk.unpinned[pane / 2];
-                    const size_t e = chunk.experts[k];
-                    auto* pair = dst + k * model_->pair_bytes;
-                    if (pane & 1) side(pair + model_->up_bytes, down + e * raw_dn, raw_dn);
-                    else side(pair, up + e * raw_up, raw_up);
-                }
+                if (pane & 1) side(pair + model_->up_bytes, host_dn + e * raw_dn, raw_dn);
+                else side(pair, host_up + e * raw_up, raw_up);
             };
-            model_->pool->run([&](uint32_t tid) {
-                if (tid > 0 && tid < packers) {
-                    unsigned seen = 0;
+            auto help_pack = [&] {
+                if (!stage2 || pack_total.load(std::memory_order_acquire) == 0) return;
+                pack_in_flight.fetch_add(1, std::memory_order_seq_cst);
+                const unsigned total = pack_total.load(std::memory_order_seq_cst);
+                if (total > 0) {
+                    const Chunk* ch = work.chunk;
+                    uint8_t* dst = work.dst;
                     for (;;) {
-                        request.wait(seen, std::memory_order_acquire);
-                        seen = request.load(std::memory_order_acquire);
-                        if (seen == stop) break;
-                        copy_weights(*work.chunk, work.dst, tid, packers);
-                        copied.fetch_add(1, std::memory_order_release);
-                        copied.notify_one();
+                        const unsigned pane = pack_next.fetch_add(1, std::memory_order_relaxed);
+                        if (pane >= total) break;
+                        copy_pane(*ch, dst, pane);
+                        pack_done.fetch_add(1, std::memory_order_release);
                     }
                 }
+                pack_in_flight.fetch_sub(1, std::memory_order_release);
+            };
+            auto do_one_cpu_bucket = [&](uint32_t tid) -> bool {
+                const int idx = next_cpu_bkt.fetch_add(1, std::memory_order_relaxed);
+                if (idx >= n_cpu_bkts) return false;
+                const int b = cpu_bkts[idx];
+                const int j = groups_.offsets[b];
+                const size_t e = size_t(groups_.active_experts[b]);
+                run_expert_mxfp4_batch_cpu(*model_->cpu_ops, lw.up_exp(e, n_blk),
+                    lw.down_exp(e, n_blk), cpu_x_q8_, cpu_h_scratch_.data() + tid * 4096,
+                    cpu_hq8_scratch_.data() + size_t(j) * (ff / QK_MXFP4), cpu_y_partials_.data() + size_t(j) * L,
+                    groups_.token_indices.data() + j, groups_.weights.data() + j, groups_.offsets[b + 1] - j,
+                    L, ff, cfg.relu_clamp);
+                if constexpr (Profile)
+                    if (cpu_remaining.fetch_sub(1, std::memory_order_relaxed) == 1)
+                        sample->cpu_done = Clock::now();
+                return true;
+            };
+            model_->pool->run([&](uint32_t tid) {
                 if (tid == 0 && !stream_bkts.empty()) {
                     try {
                         size_t next_stream = 0;
                         int consumed = 0;
-                        unsigned sequence = 0;
                         if constexpr (Profile) sample->stream_start = Clock::now();
                         while (next_stream < stream_bkts.size()) {
                             const int buf = stage_seq_ & 1, mbuf = stage_seq_ & 3;
                             wait_host_slot(buf, true);
                             const auto t_pack = Profile ? Clock::now() : Clock::time_point{};
                             const Chunk chunk = build_chunk(stream_bkts, next_stream, consumed, mbuf, true);
-                            const bool help = stage2 && chunk.n_unpinned > 1;
-                            if (help) {
-                                copied.store(0, std::memory_order_relaxed);
-                                work = {&chunk, h_stage_raw_[buf]};
-                                request.store(++sequence, std::memory_order_release);
-                                request.notify_all();
-                            }
-                            copy_weights(chunk, h_stage_raw_[buf], 0, help ? packers : 1);
-                            if (help) {
-                                const unsigned helpers = packers - 1;
-                                unsigned done = copied.load(std::memory_order_acquire);
-                                while (done != helpers) {
-                                    copied.wait(done, std::memory_order_acquire);
-                                    done = copied.load(std::memory_order_acquire);
+                            const unsigned total = 2u * static_cast<unsigned>(chunk.n_unpinned);
+                            if (total > 0) {
+                                if (stage2 && chunk.n_unpinned > 1) {
+                                    work = {&chunk, h_stage_raw_[buf]};
+                                    pack_next.store(0, std::memory_order_relaxed);
+                                    pack_done.store(0, std::memory_order_relaxed);
+                                    pack_total.store(total, std::memory_order_seq_cst);
+                                    for (;;) {
+                                        const unsigned pane = pack_next.fetch_add(1, std::memory_order_relaxed);
+                                        if (pane >= total) break;
+                                        copy_pane(chunk, h_stage_raw_[buf], pane);
+                                        pack_done.fetch_add(1, std::memory_order_release);
+                                    }
+                                    pack_total.store(0, std::memory_order_seq_cst);
+                                    while (pack_done.load(std::memory_order_acquire) < total ||
+                                           pack_in_flight.load(std::memory_order_acquire) > 0) {
+                                        _mm_pause();
+                                    }
+                                } else {
+                                    for (unsigned pane = 0; pane < total; ++pane) copy_pane(chunk, h_stage_raw_[buf], pane);
                                 }
                             }
                             if constexpr (Profile) lp->stream_pack_ms += profile_ms(Clock::now() - t_pack);
                             submit_chunk(chunk, buf, mbuf, nullptr);
                         }
                     } catch (...) {
+                        pack_total.store(0, std::memory_order_seq_cst);
+                        while (pack_in_flight.load(std::memory_order_acquire) > 0) _mm_pause();
                         stream_err = std::current_exception();
                     }
-                    if (stage2) {
-                        request.store(stop, std::memory_order_release);
-                        request.notify_all();
-                    }
                 }
-                // All threads (including tid == 0 after streaming finishes!) help finish CPU buckets!
+                // All threads (including tid == 0 after streaming finishes!) help finish CPU buckets
+                // and opportunistically steal stage2 packing panes between buckets with zero blocking.
                 for (;;) {
-                    const int idx = next_cpu_bkt.fetch_add(1, std::memory_order_relaxed);
-                    if (idx >= n_cpu_bkts) break;
-                    const int b = cpu_bkts[idx];
-                    const int j = groups_.offsets[b];
-                    const size_t e = size_t(groups_.active_experts[b]);
-                    run_expert_mxfp4_batch_cpu(*model_->cpu_ops, lw.up_exp(e, n_blk),
-                        lw.down_exp(e, n_blk), cpu_x_q8_, cpu_h_scratch_.data() + tid * 4096,
-                        cpu_hq8_scratch_.data() + size_t(j) * (ff / QK_MXFP4), cpu_y_partials_.data() + size_t(j) * L,
-                        groups_.token_indices.data() + j, groups_.weights.data() + j, groups_.offsets[b + 1] - j,
-                        L, ff, cfg.relu_clamp);
-                    if constexpr (Profile)
-                        if (cpu_remaining.fetch_sub(1, std::memory_order_relaxed) == 1)
-                            sample->cpu_done = Clock::now();
+                    help_pack();
+                    if (!do_one_cpu_bucket(tid)) break;
                 }
             });
             if (stream_err) std::rethrow_exception(stream_err);
@@ -2950,6 +3111,13 @@ private:
         const bool check = peer_check_ && offload && M > 1 && !use_persistent;
         if (check) peer_buckets_.clear();
         int counts[2]{};
+        // Decode-numerics rows: GPU 0 experts by slot for the expert-major kernels, and each route's partial.
+        const bool verify_local = rows && M > 1;
+        VerifyExpertGroups& vg = h_verify_groups_[il];
+        vg.n_groups = vg.n_routes = 0;
+        if (verify_local) std::fill_n(verify_local_.index, n, int8_t(-1));
+        uint8_t* on_gpu = effects.budget_on_commit ? verify_on_gpu_.data() + size_t(il) * kVerifyMax : nullptr;
+        if (on_gpu) std::fill_n(on_gpu, M, uint8_t(0));
         for (int b = 0; b < int(groups_.active_experts.size()); ++b) {
             int e = groups_.active_experts[b];
             auto loc = table[e];
@@ -2957,11 +3125,18 @@ private:
             if (g == 1 && !offload) g = -1;
             if (g < 0) buckets_.push_back(b);
             if (check && g == 1) peer_buckets_.push_back(b);
+            if (verify_local && g == 0)
+                vg.groups[vg.n_groups++] = {loc.slot, counts[0], groups_.offsets[b + 1] - groups_.offsets[b]};
             for (int j = groups_.offsets[b]; j < groups_.offsets[b+1]; ++j) {
                 int route = groups_.route_indices[j];
                 float w = groups_.weights[j];
+                if (on_gpu && g >= 0) ++on_gpu[groups_.token_indices[j]];
                 if (g >= 0) {
                     int idx = counts[g]++;
+                    if (verify_local && g == 0) {
+                        vg.routes[idx] = {groups_.token_indices[j], w};
+                        verify_local_.index[route] = static_cast<int8_t>(idx);
+                    }
                     if (check && g == 1) peer_j_[idx] = j;
                     if (g == 1 && use_persistent) peer_route_order_[idx] = route;
                     if (g == 0 && M > 1 && ordered_buckets()) compact_routes_[idx] = route;
@@ -2977,7 +3152,7 @@ private:
 
         // Q8_32 activations are shared by the CPU buckets and (in Q8 parity mode) GPU1, so they are
         // produced once, before GPU1 is released. Per-32-block quantization is order independent.
-        const bool q8 = offload && !use_persistent && peer_uses_q8(peer_precision_, M);
+        const bool q8 = offload && !use_persistent && peer_q8;
         bool x_quantized = false;
         if (q8 || check) {
             quantize_latent_q8(M, L);
@@ -2997,11 +3172,18 @@ private:
         if (local) {
             auto base = static_cast<const uint8_t*>(model_->exp_cache_gpu[0].ptr);
             const auto* slots = model_->device_slots(0);
-            const auto* routes = device_routes(0, M, local, s0_);
+            const auto* routes = verify_local ? nullptr : device_routes(0, M, local, s0_);
             const auto* x = static_cast<const float*>(latent_in_buf_.ptr);
             auto* h = static_cast<float*>(gpu0_exp_h_.ptr);
             auto local_start = Profile && (M > 2 || profile_detail_) ? events->record(s0_) : nullptr;
-            if (M > 1) {
+            if (verify_local) {
+                // Each resident expert read once for its tokens; route idx gets partial idx, as one-token decodes would.
+                vg.n_routes = local;
+                launch_mxfp4_verify_grouped(s0_, base, model_->pair_bytes, model_->up_bytes, vg,
+                                            d_h_verify_groups_ + il, x, h,
+                                            static_cast<float*>(gpu0_exp_part_.ptr), L, ff, cfg.relu_clamp, slots);
+                hip_require(hipGetLastError(), "verify local experts");
+            } else if (M > 1) {
                 hip_require(hipMemsetAsync(gpu0_exp_y_.ptr, 0, size_t(M)*L*sizeof(float), s0_), "zero local");
                 auto* y = static_cast<float*>(gpu0_exp_y_.ptr);
                 // A single CSR indexes the full compact list. Each slice reuses hidden and partial storage.
@@ -3055,8 +3237,8 @@ private:
         if (!cpu_jobs_.empty()) {
             decode_cpu(lw, L, ff);
         } else if (!buckets_.empty()) {
-            if (M == 2 && !model_->exact && model_->cpu_ops->gemv2) {
-                decode_cpu<true>(lw, L, ff, x_quantized);
+            if (rows && model_->cpu_ops->gemvn) {
+                decode_cpu<true>(lw, L, ff, x_quantized, M);
             } else {
                 if (!x_quantized) quantize_latent_q8(M, L);
                 run_cpu_buckets(buckets_, lw, L, ff);
@@ -3281,7 +3463,7 @@ private:
         launch_rmsnorm_f32(s0_, static_cast<const float *>(mtp_x_buf_.ptr), mtp.ffn_norm,
                            static_cast<float *>(cur_buf_.ptr), 1, D, cfg.rms_eps);
         project_ffn_up(mtp.ffn_up_shexp, static_cast<const float *>(cur_buf_.ptr),
-                       static_cast<float *>(ffn_h_buf_.ptr), 1);
+                       static_cast<float *>(ffn_h_buf_.ptr), 1, !model_->exact);
         project_dense(mtp.ffn_down_shexp, static_cast<const float *>(ffn_h_buf_.ptr),
                       static_cast<float *>(shared_buf_.ptr), 1);
         const auto eh_end = Profile ? events->record(s0_) : nullptr;
@@ -3410,15 +3592,354 @@ private:
                                    D * sizeof(float), hipMemcpyDeviceToDevice, s0_), "save mtp h_last");
     }
 
+    // ---- DFlash-2 drafter (dflash_policy.hpp, dflash_kernels.hpp) ----
+    // Tap k < 4 is the attention read of layer target_layer_ids[k] + 1; tap 4 the head's read.
+    int df2_tap_of(int il) const {
+        const auto& ids = model_->df2.config.target_layer_ids;
+        for (int k = 0; k + 1 < df2::kTaps; ++k)
+            if (il == ids[size_t(k)] + 1) return k;
+        return -1;
+    }
+    // Session part of the layout (offsets from weight_bytes on).
+    template <class T>
+    T* df2_at(size_t offset) const {
+        return reinterpret_cast<T*>(static_cast<uint8_t*>(df2_arena_.ptr) + (offset - df2_layout_.weight_bytes));
+    }
+    df2::Df2Cache df2_cache(int l) const {
+        const auto& L = df2_layout_;
+        if (l == df2::kFullLayer)
+            return {df2_at<uint16_t>(L.full_k), df2_at<uint16_t>(L.full_v), int(L.full_cap), int(L.full_cap) + df2::kOwnCells};
+        const size_t each = size_t(df2::kKvHeads) * df2::kSwaStride * df2::kHeadDim;
+        return {df2_at<uint16_t>(L.swa_k) + size_t(l) * each, df2_at<uint16_t>(L.swa_v) + size_t(l) * each, df2::kSwaCells,
+                df2::kSwaStride};
+    }
+    df2::Df2Norms df2_norms(int l) const {
+        const auto& d = model_->df2;
+        const auto& w = df2_layout_.layers[size_t(l)];
+        return {d.at<float>(w.q_norm), d.at<float>(w.k_norm), d.at<double>(df2_layout_.freqs)};
+    }
+    float df2_eps() const { return static_cast<float>(model_->df2.config.rms_norm_eps); }
+    // A drafter matrix (in the drafter's quantization unless `type` says otherwise) times activation rows.
+    void df2_gemv(size_t weight, const df2::Act* x, float* y, int m, int n, int k,
+                  std::optional<rdna4::kernels::QType> type = std::nullopt) {
+        gd::launch_gemv(s0_, type.value_or(df2::qtype(model_->df2.options.quant)), model_->df2.weight(weight), x, y, m, n, k);
+    }
+
+    // Committed rows 0 .. rows - 1 of the tap staging (positions pos ..) into the drafter's context: c = rms(fc . taps) *
+    // hidden_norm, then each layer's keys and values at their ring cells.
+    void df2_flush(int32_t pos, int32_t rows) {
+        if (rows <= 0) return;
+        const auto& L = df2_layout_;
+        const auto& d = model_->df2;
+        const auto t0 = profile_enabled_ ? Clock::now() : Clock::time_point{};
+        if (profile_enabled_) hip_require(hipStreamSynchronize(s0_), "sync DFlash-2 flush profile");
+        auto* act = df2_at<df2::Act>(L.flush_act);
+        auto* c = df2_at<float>(L.flush_c);
+        auto* cq = df2_at<df2::Act>(L.flush_cq);
+        auto* kv = df2_at<float>(L.flush_kv);
+        const auto type = df2::qtype(d.options.quant);
+        const size_t rb = rdna4::kernels::row_bytes(type, df2::kHidden);
+        // A launch never takes more rows than the smallest ring has cells (layer 4 may have only 16).
+        const int each = df2::flush_rows(L.full_cap);
+        for (int32_t done = 0; done < rows; done += each) {
+            const int n = std::min(each, rows - done);
+            df2::launch_df2_quantize_taps(s0_, df2_taps_ + size_t(done) * df2::kTapWidth, act, n);
+            df2_gemv(L.fc, act, c, n, df2::kHidden, df2::kTapWidth);
+            df2::launch_df2_next(s0_, c, nullptr, nullptr, nullptr, d.at<float>(L.hidden_norm), nullptr, cq, n, df2_eps());
+            for (int l = 0; l < df2::kLayers; ++l) {
+                gd::launch_gemv(s0_, type, d.weight(L.layers[size_t(l)].qkv) + size_t(df2::kQRows) * rb, cq, kv, n, df2::kKvRows,
+                                df2::kHidden);
+                df2::launch_df2_store(s0_, df2_norms(l), kv, df2::kKvRows, nullptr, df2_cache(l), pos + done, nullptr, false,
+                                      l != df2::kFullLayer, n, 0, df2_eps());
+            }
+        }
+        df2_written_ = pos + rows;
+        if (profile_enabled_) {
+            hip_require(hipStreamSynchronize(s0_), "sync DFlash-2 flush profile");
+            auto& p = profiler_.df2();
+            p.flush_ms += profile_ms(Clock::now() - t0);
+            p.flushed_rows += uint64_t(rows);
+        }
+    }
+    // The pending rows stay pending until their flush is enqueued. A failure may leave some layers written: the session is
+    // poisoned (reset() clears the drafter's bounds and the pending rows) and the rows are not retried.
+    void df2_flush_pending() {
+        if (!df2_pending_.rows) return;
+        try {
+            df2_flush(df2_pending_.pos, df2_pending_.rows);
+        } catch (...) {
+            df2_pending_ = {};
+            ledger_.mark_poisoned();
+            throw;
+        }
+        df2_pending_ = {};
+    }
+    // The context ends at kept: rows not yet flushed below it go in, the rest is dropped, and ring cells that later positions may
+    // have overwritten leave the window.
+    // The caller poisons the session if this throws.
+    void df2_rewind(int32_t kept) {
+        if (!df2_) return;
+        if (df2_pending_.rows) {
+            const Df2Pending pending = df2_pending_;
+            if (pending.pos < kept) df2_flush(pending.pos, std::min(pending.rows, kept - pending.pos));
+            df2_pending_ = {};
+        }
+        if (kept >= df2_written_) return;
+        df2_swa_lo_ = std::min(kept, std::max(df2_swa_lo_, df2_written_ - df2::kSwaCells));
+        df2_full_lo_ = std::min(kept, std::max(df2_full_lo_, df2_written_ - int32_t(df2_layout_.full_cap)));
+        df2_written_ = kept;
+    }
+
+    // Everything of a draft after its block input: graph-capturable, positions come from the device step values. All B rows go
+    // through the layers; rows 1 .. rows (<= B - 1) get the head and the selector.
+    void df2_body(int rows) {
+        const auto& L = df2_layout_;
+        const auto& d = model_->df2;
+        const int B = L.block;
+        require(rows >= 1 && rows <= B - 1, "DFlash-2 head rows");
+        const int V = static_cast<int>(L.vocab);
+        const float eps = df2_eps();
+        auto* x = df2_at<float>(L.x);
+        auto* n = df2_at<float>(L.n);
+        auto* dyn = df2_at<float>(L.dyn);
+        auto* y = df2_at<float>(L.y);
+        auto* q16 = df2_at<uint16_t>(L.q16);
+        auto* act = df2_at<df2::Act>(L.act);
+        auto* mid = df2_at<df2::Act>(L.mid);
+        auto* logits = df2_at<float>(L.logits);
+        auto* step = df2_at<df2::Df2StepArgs>(L.step);
+        auto* scratch = df2_at<float>(L.attn_scratch);
+        using namespace df2;
+        launch_df2_next(s0_, x, nullptr, nullptr, nullptr, d.at<float>(L.layers[0].in_norm), n, act, B, eps);
+        for (int l = 0; l < kLayers; ++l) {
+            const auto& w = L.layers[size_t(l)];
+            const bool full = l == kFullLayer;
+            const auto cache = df2_cache(l);
+            df2_gemv(w.attn_mix, act, dyn, B, kMix, kHidden);
+            launch_df2_conv0(s0_, n, dyn, d.at<float>(w.attn_base), act, B);
+            df2_gemv(w.qkv, act, y, B, kQkvRows, kHidden);
+            launch_df2_store(s0_, df2_norms(l), y, kQkvRows, q16, cache, 0, step, true, !full, B, kHeads, eps);
+            launch_df2_attn(s0_, cache, q16, scratch, act, B, full ? L.attn_parts_full : L.attn_parts_swa, full,
+                            d.config.sliding_window, step);
+            df2_gemv(w.o, act, y, B, kHidden, kQRows);
+            launch_df2_next(s0_, x, y, dyn, d.at<float>(w.attn_base), d.at<float>(w.post_norm), n, act, B, eps);
+            df2_gemv(w.mlp_mix, act, dyn, B, kMix, kHidden);
+            launch_df2_conv0(s0_, n, dyn, d.at<float>(w.mlp_base), act, B);
+            df2_gemv(w.gate_up, act, y, B, 2 * kFF, kHidden);
+            launch_df2_gate(s0_, y, mid, B);
+            df2_gemv(w.down, mid, y, B, kHidden, kFF);
+            const float* next = l + 1 < kLayers ? d.at<float>(L.layers[size_t(l) + 1].in_norm) : d.at<float>(L.norm);
+            launch_df2_next(s0_, x, y, dyn, d.at<float>(w.mlp_base), next, n, act, B, eps);
+        }
+        // Rows 1 .. rows predict the positions after the anchor.
+        const auto* f = act + kHidden / 32;
+        if (L.head) {
+            df2_gemv(L.head, f, logits, rows, V, kHidden, rdna4::kernels::QType::Q4_0);
+        } else {
+            // The target's head (decode kernels of 1..8 rows read the weights once).
+            for (int r = 0; r < rows; r += kVerifyMax)
+                launch_dense(s0_, model_->output_w, n + size_t(1 + r) * kHidden, logits + size_t(r) * V, std::min(kVerifyMax, rows - r));
+            if (const auto e = hipGetLastError(); e != hipSuccess) hip_require(e, "DFlash-2 head");
+        }
+        auto* gate = df2_at<float>(L.gate);
+        if (d.options.selector) df2_gemv(L.selector, f, gate, rows, kSelRank, kHidden, rdna4::kernels::QType::Q8_0);
+        launch_df2_select(s0_, logits, df2_at<float>(L.choice), gate, d.codebooks, d.options.selector, step, d_df2_picks_, rows, V);
+    }
+
+    // Replays the captured body (df2_head_rows_ head rows); captures it first. false: no graph (eager from now on).
+    bool df2_replay_graph() {
+        if (!df2_exec_) {
+            hipGraph_t graph = nullptr;
+            (void)hipGetLastError();
+            auto status = hipStreamBeginCapture(s0_, hipStreamCaptureModeThreadLocal);
+            if (status == hipSuccess) {
+                bool thrown = false;
+                try {
+                    df2_body(df2_head_rows_);
+                } catch (...) {
+                    thrown = true;
+                }
+                const auto launch_status = hipGetLastError();
+                status = hipStreamEndCapture(s0_, &graph);
+                if (status == hipSuccess) status = thrown ? hipErrorUnknown : launch_status;
+                if (status == hipSuccess && graph) status = hipGraphInstantiate(&df2_exec_, graph, nullptr, nullptr, 0);
+                if (graph) (void)hipGraphDestroy(graph);
+            }
+            if (status != hipSuccess || !df2_exec_) {
+                if (df2_exec_) (void)hipGraphExecDestroy(df2_exec_);
+                df2_exec_ = nullptr;
+                df2_graph_ = false;
+                (void)hipGetLastError();
+                std::fprintf(stderr, "[mofu] nemochonk: DFlash-2 graph unavailable (%s), using eager launches\n",
+                             hipGetErrorString(status));
+                return false;
+            }
+        }
+        hip_require(hipGraphLaunch(df2_exec_, s0_), "DFlash-2 graph launch");
+        return true;
+    }
+
+    // One draft at pos_ with anchor as row 0: count (<= block - 1) picks and their confidences (0 = not finite). Waits for it.
+    // Up to df2_head_rows_ picks come from the graph; a wider public draft_block() runs eagerly. Once the pending flush or the
+    // draft has touched the GPU, an exception poisons the session (reset required).
+    void df2_draft_locked(int32_t anchor, int count, int32_t* tokens, float* probs) {
+        const auto& cfg = model_->cfg;
+        const auto& L = df2_layout_;
+        require(df2_, "NemoChonk DFlash-2 drafter is not loaded");
+        require(anchor >= 0 && anchor < cfg.n_vocab, "DFlash-2 anchor out of range");
+        require(pending_verify_.state == VerifyState::Idle, "NemoChonk verification pending during a draft");
+        count = std::clamp(count, 0, L.block - 1);
+        const int rows = std::max(count, 1);
+        try {
+            hip_require(hipSetDevice(dev0_), "set dev0 draft");
+            df2_flush_pending();
+            // The last draft finished reading the row (its picks were read).
+            std::memcpy(h_df2_anchor_, model_->host_tok_embd + size_t(anchor) * cfg.n_embd, size_t(cfg.n_embd) * sizeof(uint16_t));
+            const df2::Df2StepArgs args{pos_, df2_swa_lo_, df2_full_lo_, anchor};
+            df2::launch_df2_embed_block(s0_, d_df2_anchor_, model_->df2.at<float>(L.mask_row), df2_at<float>(L.x), L.block,
+                                        df2_at<df2::Df2StepArgs>(L.step), args);
+            if (rows > df2_head_rows_ || !df2_graph_ || !df2_replay_graph()) df2_body(std::max(rows, df2_head_rows_));
+            done0_.arm(s0_);
+            hip_require(done0_.wait(s0_), "DFlash-2 draft");
+        } catch (...) {
+            ledger_.mark_poisoned();
+            throw;
+        }
+        for (int i = 0; i < count; ++i) {
+            const volatile df2::Pick& slot = h_df2_picks_[i];
+            const int32_t token = slot.token, broken = slot.broken;
+            const float prob = slot.prob;
+            const bool ok = !broken && token >= 0 && token < cfg.n_vocab && prob > 0 && prob <= 1;
+            tokens[i] = ok ? token : 0;
+            probs[i] = ok ? prob : 0.0f;
+        }
+    }
+
     int32_t decode_one(int32_t token, std::span<float> logits, bool greedy) {
         const int32_t prev_pos = pos_;
-        const int32_t pred = run_forward({&token, 1}, logits, greedy);
+        const int32_t pred = run_forward({&token, 1}, logits, greedy, ForwardKind::Decode);
         if (model_->mtp.loaded) {
             if (prev_pos > 0)
                 mtp_fill_kv({&token, 1}, static_cast<const float *>(mtp_h_last_.ptr), prev_pos - 1);
             save_mtp_hidden(0);
         }
         return pred;
+    }
+
+    // ---- Multi-row verification (verify_policy.hpp) ----
+    // Rows [anchor, drafts...] run at pos_ with decode numerics: preds[r] is row r's argmax and logits (rows * vocab floats, or
+    // empty) its scores. Every row is written, nothing is committed: commit_verify() keeps a prefix. A throw leaves the session
+    // poisoned until reset() and pending_verify_.state == Failed so a subsequent commit_verified() can never revive it.
+    template<bool Profile>
+    void verify_forward(std::span<const int32_t> rows, int32_t* preds, std::span<float> logits) {
+        const int M = static_cast<int>(rows.size());
+        require(pending_verify_.state == VerifyState::Idle, "NemoChonk verification already pending");
+        require(M >= 2 && M <= verify_capacity_, "NemoChonk verification width exceeds the session's capacity");
+        require(static_cast<uint32_t>(pos_ + M) <= context_, "NemoChonk verification exceeds context");
+        require(logits.empty() || logits.size() == size_t(M) * model_->cfg.n_vocab, "NemoChonk verification logits size");
+        ledger_.begin_write(size_t(M));
+        pending_verify_.state = VerifyState::Running;
+        pending_verify_.old_pos = pos_;
+        pending_verify_.rows = M;
+        std::copy(rows.begin(), rows.end(), pending_verify_.tokens.begin());
+        std::fill(verify_layer_seen_.begin(), verify_layer_seen_.end(), uint8_t(0));
+        try {
+            run_forward_impl<Profile>(rows, logits, false, ForwardKind::Verify, preds);
+        } catch (...) {
+            pending_verify_.state = VerifyState::Failed;
+            ledger_.mark_poisoned();
+            throw;
+        }
+        pending_verify_.state = VerifyState::Ready;
+    }
+
+    // Keeps rows 0 .. keep - 1 of the pending verification (1 <= keep <= rows): restores the recurrent state after row keep - 1
+    // when rows were dropped, rewinds the position, gives the committed routes to the mover, runs any caller state hook (e.g.
+    // NextN MTP KV tracking), and commits the ledger LAST. Any exception poisons the session and forbids retry.
+    template<class AfterState>
+    void commit_verify(int keep, AfterState&& after_state) {
+        require(pending_verify_.state == VerifyState::Ready, "NemoChonk has no pending verification");
+        const PendingVerify pv = pending_verify_;
+        pending_verify_.state = VerifyState::Failed; // never allow retry if validation or commit throws
+        try {
+            require(keep >= 1 && keep <= pv.rows, "NemoChonk verification keeps 1..rows rows");
+            const auto& cfg = model_->cfg;
+            if (keep < pv.rows) {
+                const size_t slot = size_t(keep - 1);
+                hip_require(hipMemcpyAsync(conv_states_.ptr, static_cast<const uint8_t*>(conv_snap_.ptr) + slot * conv_states_.bytes,
+                                           conv_states_.bytes, hipMemcpyDeviceToDevice, s0_), "restore conv rows");
+                hip_require(hipMemcpyAsync(ssm_states_.ptr, static_cast<const uint8_t*>(ssm_snap_.ptr) + slot * ssm_states_.bytes,
+                                           ssm_states_.bytes, hipMemcpyDeviceToDevice, s0_), "restore ssm rows");
+            }
+            pos_ = pv.old_pos + keep;
+            if (df2_) df2_pending_ = {pv.old_pos, keep}; // the kept rows' taps enter the drafter's context
+            const ForwardEffects effects = forward_effects(ForwardKind::Verify, pv.rows);
+            const int K = cfg.n_expert_used;
+            struct MoveCleanup {
+                ModelState* m;
+                ~MoveCleanup() { if (m) m->drop_moves(); }
+            } move_cleanup{model_.get()};
+            if (effects.observe_on_commit || effects.budget_on_commit) {
+                for (int il = 0; il < cfg.n_layers; ++il) {
+                    if (!verify_layer_seen_[il]) continue;
+                    if (effects.observe_on_commit)
+                        observe_routes(il, {verify_ids_.data() + size_t(il) * kVerifyRoutesMax, size_t(keep) * K}, K);
+                    if (effects.budget_on_commit && model_->mover) {
+                        const uint8_t* on_gpu = verify_on_gpu_.data() + size_t(il) * kVerifyMax;
+                        int routes_on_gpu = 0;
+                        for (int r = 0; r < keep; ++r) routes_on_gpu += on_gpu[r];
+                        model_->budget.count(keep * K, routes_on_gpu);
+                    }
+                }
+            }
+            if (effects.moves_on_commit) {
+                model_->prepare_moves();
+                move_cleanup.m = nullptr;
+                model_->promote();
+            } else {
+                move_cleanup.m = nullptr;
+            }
+            after_state(pv);
+        } catch (...) {
+            ledger_.mark_poisoned();
+            throw;
+        }
+        pending_verify_.state = VerifyState::Idle;
+        ledger_.commit(std::span<const int32_t>(pv.tokens.data(), size_t(keep)));
+    }
+
+    // The NextN draft cache of committed rows [first, first + count) that a verification or replay ran at old_pos: the pair
+    // (token of cell p, hidden of p - 1) goes to draft cell p - 1, and the hidden of the last row is kept.
+    void track_mtp_rows(std::span<const int32_t> tokens, int32_t old_pos) {
+        if (!model_->mtp.loaded || tokens.empty()) return;
+        if (old_pos > 0) mtp_fill_kv(tokens.first(1), static_cast<const float *>(mtp_h_last_.ptr), old_pos - 1);
+        if (tokens.size() > 1) mtp_fill_kv(tokens.subspan(1), static_cast<const float *>(mtp_h_saved_.ptr), old_pos);
+        save_mtp_hidden(tokens.size() - 1);
+    }
+
+    // Committed tokens run again with decode numerics and no other effect (ForwardKind::Replay), e.g. to rebuild the state
+    // past a checkpoint: the session ends where sequential decodes of the same tokens would.
+    void replay_locked(std::span<const int32_t> tokens) {
+        require(pending_verify_.state == VerifyState::Idle, "NemoChonk verification pending during replay");
+        const size_t width = static_cast<size_t>(replay_width(verify_capacity_, model_->exact, max_batch_, dev1_ >= 0));
+        require(static_cast<size_t>(pos_) + tokens.size() <= context_, "NemoChonk replay exceeds context");
+        if (tokens.empty()) return;
+        ledger_.begin_write(tokens.size());
+        try {
+            for (size_t done = 0; done < tokens.size();) {
+                const auto part = tokens.subspan(done, std::min(width, tokens.size() - done));
+                const int32_t old_pos = pos_;
+                run_forward(part, {}, false, ForwardKind::Replay);
+                track_mtp_rows(part, old_pos);
+                done += part.size();
+            }
+            hip_require(hipStreamSynchronize(s0_), "sync replay");
+            mtp_embd_pending_ = false;
+        } catch (...) {
+            ledger_.mark_poisoned();
+            throw;
+        }
+        ledger_.commit(tokens);
     }
 
     // With a sampler (want_logits must be set), sample_window_ holds the repeat-penalty history and the block
@@ -3434,30 +3955,142 @@ private:
                                                  rdna4::Sampler* sampler) {
         std::lock_guard lock(model_->session_mutex);
         require(!ledger_.poisoned(), "reset required after failed NemoChonk step");
-        require(model_->mtp.loaded, "NemoChonk MTP draft is not loaded");
+        require(model_->mtp.loaded || df2_, "NemoChonk has no draft loaded");
         require(max_predictions >= 1 && static_cast<uint32_t>(pos_ + 1) <= context_, "NemoChonk speculative exceeds context");
+        if (!df2_) return mtp_round<Profile>(token, max_predictions, want_logits, sampler);
+        // Plain, native MTP or DFlash-2, whichever commits the most tokens per ms of whole rounds (NemoDraftPacer).
+        using Arm = df2::NemoDraftPacer::Arm;
+        const Arm arm = pacer_.choose();
+        const auto t0 = Clock::now();
+        const rdna4::SpeculativeBlock out = arm == Arm::Df2 ? df2_round<Profile>(token, max_predictions, want_logits, sampler)
+                                          : arm == Arm::Mtp ? mtp_round<Profile>(token, max_predictions, want_logits, sampler)
+                                                            : plain_round(token, want_logits, sampler);
+        pacer_.record(arm, out.produced, std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
+        if constexpr (Profile) ++profiler_.df2().arm[arm];
+        return out;
+    }
+
+    // One decode of the pending token, under the sampler when there is one.
+    rdna4::SpeculativeBlock plain_round(int32_t token, bool want_logits, rdna4::Sampler* sampler) {
+        const size_t V = static_cast<size_t>(model_->cfg.n_vocab);
+        ledger_.begin_write(1);
+        draft_ms_ = 0.0;
+        const auto t_v0 = Clock::now();
+        if (want_logits && verify_logits_.size() < V) verify_logits_.resize(V);
+        int32_t pred = decode_one(token, want_logits ? std::span<float>(verify_logits_.data(), V) : std::span<float>{},
+                                  !want_logits);
+        if (sampler) pred = rdna4::detail::RowPicker(*sampler, sample_window_).sample(std::span<const float>(verify_logits_.data(), V));
+        ledger_.commit_one(token);
+        verify_ms_ = std::chrono::duration<double, std::milli>(Clock::now() - t_v0).count();
+        if (df2_) df2_window_.observe_verify(1, verify_ms_); // the plain step the DFlash-2 cost model compares with
+        rdna4::SpeculativeBlock out{};
+        out.produced = 1;
+        out.drafted = 0;
+        if (want_logits && !sampler) out.logits = std::span<const float>(verify_logits_.data(), V);
+        else out.tokens[0] = pred;
+        return out;
+    }
+
+    // DFlash-2: one block draft, then a verification of the anchor and the first k drafts (k by the cost model, a fixed
+    // confidence, or all of them without the pacer). k = 0 decodes plainly.
+    template<bool Profile>
+    rdna4::SpeculativeBlock df2_round(int32_t token, unsigned max_predictions, bool want_logits, rdna4::Sampler* sampler) {
+        const size_t V = static_cast<size_t>(model_->cfg.n_vocab);
+        const auto& options = model_->df2.options;
+        const unsigned room = context_ - static_cast<uint32_t>(pos_); // >= 1
+        const unsigned max_drafts = std::min({unsigned(dflash_max_drafts(df2_layout_.block, verify_capacity_)), max_predictions - 1,
+                                              room - 1, unsigned(kVerifyMax - 1)});
+        if (max_drafts == 0) return plain_round(token, want_logits, sampler);
+        auto* profile = Profile ? &profiler_.df2() : nullptr;
+
+        const auto t_d0 = Clock::now();
+        std::array<int32_t, df2::kBlockMax> draft{};
+        std::array<float, df2::kBlockMax> probs{};
+        df2_draft_locked(token, static_cast<int>(max_drafts), draft.data(), probs.data()); // only the rows it can verify
+        const double draft_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_d0).count();
+        df2_window_.observe_draft(draft_ms);
+        const std::span<const float> offered(probs.data(), max_drafts);
+        unsigned k = 0;
+        if (options.conf > 0) k = df2::NemoDraftWindow::by_confidence(offered, max_drafts, options.conf);
+        else if (!options.pacer) k = df2::NemoDraftWindow::by_confidence(offered, max_drafts, 0.0f); // all finite drafts
+        else k = df2_window_.choose(offered, max_drafts);
+        if constexpr (Profile) {
+            ++profile->drafts;
+            profile->draft_ms += draft_ms;
+        }
+        if (k == 0) {
+            if constexpr (Profile) ++profile->skipped;
+            auto out = plain_round(token, want_logits, sampler);
+            draft_ms_ = draft_ms;
+            return out;
+        }
+
+        const int M = static_cast<int>(k) + 1;
+        std::array<int32_t, kVerifyMax> rows{token};
+        std::copy_n(draft.begin(), k, rows.begin() + 1);
+        std::array<int32_t, kVerifyMax> preds{};
+        const auto t_v0 = Clock::now();
+        if (want_logits && verify_logits_.size() < size_t(M) * V) verify_logits_.resize(size_t(M) * V);
+        const auto logits = want_logits ? std::span<float>(verify_logits_.data(), size_t(M) * V) : std::span<float>{};
+        const std::span<const int32_t> drafted(draft.data(), k);
+        unsigned accepted = 0;
+        int32_t next = -1;
+        // Guard the whole verify -> accept -> commit window so a sampler exception cannot leave pending_verify_ Ready.
+        try {
+            verify_forward<Profile>(std::span<const int32_t>(rows.data(), size_t(M)), preds.data(), logits);
+            if (sampler) {
+                accepted = rdna4::detail::accept_sampled(*sampler, sample_window_, drafted,
+                    [&](unsigned i) { return std::span<const float>(verify_logits_.data() + size_t(i) * V, V); }, nullptr, next);
+            } else {
+                accepted = rdna4::detail::accepted_prefix(drafted, std::span<const int32_t>(preds.data(), k));
+                next = preds[accepted];
+            }
+            commit_verify(static_cast<int>(accepted) + 1, [&](const PendingVerify& pv) {
+                track_mtp_rows(std::span<const int32_t>(pv.tokens.data(), accepted + 1), pv.old_pos);
+            });
+        } catch (...) {
+            pending_verify_.state = VerifyState::Failed;
+            ledger_.mark_poisoned();
+            throw;
+        }
+        draft_ms_ = draft_ms;
+        verify_ms_ = std::chrono::duration<double, std::milli>(Clock::now() - t_v0).count();
+        df2_window_.observe_verify(M, verify_ms_);
+        df2_window_.observe(std::span<const float>(probs.data(), k), accepted);
+        const unsigned produced = accepted + 1;
+        if constexpr (Profile) {
+            ++profile->rounds;
+            ++profile->width[size_t(M)];
+            profile->drafted += k;
+            profile->accepted += accepted;
+            profile->committed += produced;
+            profile->verify_ms += verify_ms_;
+            profile->round_ms += draft_ms + verify_ms_;
+        }
+        rdna4::SpeculativeBlock out{};
+        out.produced = produced;
+        out.drafted = k;
+        if (want_logits && !sampler) {
+            out.logits = std::span<const float>(verify_logits_.data(), size_t(produced) * V);
+        } else {
+            std::copy_n(draft.begin(), accepted, out.tokens.begin());
+            out.tokens[accepted] = next;
+        }
+        return out;
+    }
+
+    // Native MTP-1: one blk.40 draft and a two-row verification (or two decodes in exact mode).
+    template<bool Profile>
+    rdna4::SpeculativeBlock mtp_round(int32_t token, unsigned max_predictions, bool want_logits, rdna4::Sampler* sampler) {
         const auto & cfg = model_->cfg;
         const size_t V = static_cast<size_t>(cfg.n_vocab);
         const size_t D = static_cast<size_t>(cfg.n_embd);
+        (void)D;
 
         // The draft needs a preceding target hidden state and room for two predictions.
-        if (pos_ == 0 || max_predictions == 1 || static_cast<uint32_t>(pos_ + 2) > context_ || (!model_->exact && max_batch_ < 2)) {
-            ledger_.begin_write(1);
-            draft_ms_ = 0.0;
-            const auto t_v0 = Clock::now();
-            if (want_logits && verify_logits_.size() < V) verify_logits_.resize(V);
-            int32_t pred = decode_one(token, want_logits ? std::span<float>(verify_logits_.data(), V) : std::span<float>{},
-                                      !want_logits);
-            if (sampler) pred = rdna4::detail::RowPicker(*sampler, sample_window_).sample(std::span<const float>(verify_logits_.data(), V));
-            ledger_.commit_one(token);
-            verify_ms_ = std::chrono::duration<double, std::milli>(Clock::now() - t_v0).count();
-            rdna4::SpeculativeBlock out{};
-            out.produced = 1;
-            out.drafted = 0;
-            if (want_logits && !sampler) out.logits = std::span<const float>(verify_logits_.data(), V);
-            else out.tokens[0] = pred;
-            return out;
-        }
+        if (pos_ == 0 || max_predictions == 1 || static_cast<uint32_t>(pos_ + 2) > context_ ||
+            (!model_->exact && verify_capacity_ < 2))
+            return plain_round(token, want_logits, sampler);
 
         ledger_.begin_write(2);
         const int32_t old_pos = pos_;
@@ -3472,70 +4105,94 @@ private:
         if (want_logits && verify_logits_.size() < 2 * V) verify_logits_.resize(2 * V);
         int32_t preds[2] = {-1, -1};
         const auto logits = want_logits ? std::span<float>(verify_logits_.data(), 2 * V) : std::span<float>{};
-        // Replaces the argmax of row 0 with exact rejection sampling of the greedy draft: preds[0] == draft1
-        // exactly when the draft is accepted. The bonus row is sampled only then.
-        std::optional<rdna4::detail::RowPicker> picker;
-        if (sampler) picker.emplace(*sampler, sample_window_);
-        const auto choose_first = [&] {
-            if (sampler)
-                (void)sampler->accept_or_resample(picker->distribution(logits.first(V)), draft1, nullptr, preds[0]);
-        };
-        const auto choose_bonus = [&] {
-            if (!sampler) return;
-            picker->accept(draft1);
-            preds[1] = picker->done() ? draft1 : sampler->sample_from(picker->distribution(logits.subspan(V))); // Nobody reads past the end.
+        // Under a sampler, detail::accept_sampled() decides the round before anything is committed: exact rejection sampling of
+        // the greedy draft on row 0, the bonus token from row 1 only after an accept, and the rule's terminal handling (an
+        // accepted draft that ends the reply or seals the grammar is the last prediction and is not committed as input).
+        // keep_draft: the draft enters the context; preds[0] (and preds[1] when kept) are the tokens returned.
+        bool keep_draft = false;
+        const auto sampled_round = [&](auto&& row) {
+            int32_t next = -1;
+            const unsigned kept = rdna4::detail::accept_sampled(*sampler, sample_window_, std::span<const int32_t>(&draft1, 1), row,
+                                                                nullptr, next);
+            keep_draft = kept == 1;
+            preds[0] = keep_draft ? draft1 : next;
+            preds[1] = keep_draft ? next : -1;
         };
         if (model_->exact) {
             // Use the same target kernels and route ordering as ordinary single-token decode.
-            preds[0] = run_forward({&token, 1}, want_logits ? logits.first(V) : logits, true);
-            choose_first();
-            if (preds[0] == draft1) {
+            preds[0] = run_forward({&token, 1}, want_logits ? logits.first(V) : logits, true, ForwardKind::Decode);
+            bool second = false;
+            const auto decode_draft = [&] {
                 mtp_fill_kv({&draft1, 1}, static_cast<const float *>(mtp_h_saved_.ptr), old_pos);
-                preds[1] = run_forward({&draft1, 1}, want_logits ? logits.subspan(V) : logits, true);
-                choose_bonus();
+                preds[1] = run_forward({&draft1, 1}, want_logits ? logits.subspan(V) : logits, true, ForwardKind::Decode);
+                second = true;
+            };
+            if (sampler) {
+                // Row 1 is decoded only when the sampler asks for it (after accepting the draft).
+                sampled_round([&](unsigned i) {
+                    if (i == 1) decode_draft();
+                    return std::span<const float>(logits.data() + size_t(i) * V, V);
+                });
+                require(second == keep_draft, "NemoChonk MTP exact round decoded a row it does not keep");
+            } else {
+                keep_draft = preds[0] == draft1;
+                if (keep_draft) decode_draft();
             }
             save_mtp_hidden(0);
         } else {
+            // A two-row verification: [token, draft1], every row bitwise the decode of its position.
+            // Guard the entire verify -> sample -> commit window so a sampler exception cannot leave pending_verify_ Ready.
             const int32_t pair[2] = {token, draft1};
-            auto* verify = Profile ? &profiler_.at(NemoProfiler::Verify) : nullptr;
+            auto* verify = Profile ? &profiler_.at(NemoProfiler::verify(2)) : nullptr;
             const double prev_verify_ms = Profile ? verify->total_ms : 0;
-            run_forward_impl<Profile>(pair, logits, !want_logits, preds);
-            choose_first();
-            if constexpr (Profile) {
-                const double verify_elapsed = verify->total_ms - prev_verify_ms;
-                ++profile->m2_rounds;
-                profile->verify_ms += verify_elapsed;
-                profile->round_total_ms += profile->total_ms - prev_draft_ms + verify_elapsed;
-            }
-            if (preds[0] == draft1) {
-                // The verified input embedding is still on GPU0. The next use of these buffers is on s0_.
-                mtp_fill_kv(static_cast<const float *>(embd_buf_.ptr) + D,
-                            static_cast<const float *>(mtp_h_saved_.ptr), old_pos, 1);
-                save_mtp_hidden(1);
-                choose_bonus();
-            } else {
-                // KV at old_pos + 1 is outside the committed prefix and the next forward overwrites it.
-                const auto t_rollback = Profile ? Clock::now() : Clock::time_point{};
-                std::swap(conv_states_.ptr, conv_snap_.ptr);
-                std::swap(ssm_states_.ptr, ssm_snap_.ptr);
-                state_parity_ = !state_parity_;
-                pos_ = old_pos + 1;
-                save_mtp_hidden(0);
+            Clock::time_point t_commit{};
+            try {
+                verify_forward<Profile>(pair, preds, logits);
+                if (sampler) {
+                    sampled_round([&](unsigned i) { return std::span<const float>(logits.data() + size_t(i) * V, V); });
+                } else {
+                    keep_draft = preds[0] == draft1;
+                }
                 if constexpr (Profile) {
-                    const double elapsed = profile_ms(Clock::now() - t_rollback);
+                    const double verify_elapsed = verify->total_ms - prev_verify_ms;
+                    ++profile->m2_rounds;
+                    profile->verify_ms += verify_elapsed;
+                    profile->round_total_ms += profile->total_ms - prev_draft_ms + verify_elapsed;
+                }
+                // Rejected: the recurrent state after row 0 comes back; KV at old_pos + 1 lies outside the committed prefix.
+                t_commit = Profile ? Clock::now() : Clock::time_point{};
+                commit_verify(keep_draft ? 2 : 1, [&](const PendingVerify&) {
+                    if (keep_draft) {
+                        // The draft cache already holds cell old_pos - 1 (mtp_draft_one); add the accepted draft's pair.
+                        mtp_fill_kv({&draft1, 1}, static_cast<const float *>(mtp_h_saved_.ptr), old_pos);
+                        save_mtp_hidden(1);
+                    } else {
+                        save_mtp_hidden(0);
+                    }
+                });
+            } catch (...) {
+                pending_verify_.state = VerifyState::Failed;
+                ledger_.mark_poisoned();
+                throw;
+            }
+            if (!keep_draft) {
+                if constexpr (Profile) {
+                    const double elapsed = profile_ms(Clock::now() - t_commit);
                     ++profile->rollbacks;
                     profile->rollback_ms += elapsed;
                     profile->round_total_ms += elapsed;
                 }
             }
         }
-        const bool accepted = preds[0] == draft1;
+        const bool accepted = keep_draft;
         const unsigned produced = accepted ? 2u : 1u;
-        if (accepted) {
-            const int32_t committed_pair[2] = {token, draft1};
-            ledger_.commit(committed_pair);
-        } else {
-            ledger_.commit_one(token);
+        if (model_->exact) {
+            if (accepted) {
+                const int32_t committed_pair[2] = {token, draft1};
+                ledger_.commit(committed_pair);
+            } else {
+                ledger_.commit_one(token);
+            }
         }
         if constexpr (Profile) {
             profile->accepted += accepted;
@@ -3554,10 +4211,11 @@ private:
         return out;
     }
 
-    int32_t run_forward(std::span<const int32_t> tokens, std::span<float> out_logits, bool greedy,
-                        int32_t * verify_preds = nullptr) {
-        if (profile_enabled_) return run_forward_impl<true>(tokens, out_logits, greedy, verify_preds);
-        return run_forward_impl<false>(tokens, out_logits, greedy, verify_preds);
+    // preds: the argmax of every row (Verify only).
+    int32_t run_forward(std::span<const int32_t> tokens, std::span<float> out_logits, bool greedy, ForwardKind kind,
+                        int32_t * preds = nullptr) {
+        if (profile_enabled_) return run_forward_impl<true>(tokens, out_logits, greedy, kind, preds);
+        return run_forward_impl<false>(tokens, out_logits, greedy, kind, preds);
     }
 
     template<class Enqueue>
@@ -3596,16 +4254,29 @@ private:
     }
 
     template<bool Profile>
-    int32_t run_forward_impl(std::span<const int32_t> tokens, std::span<float> out_logits, bool greedy,
+    int32_t run_forward_impl(std::span<const int32_t> tokens, std::span<float> out_logits, bool greedy, ForwardKind kind,
                              int32_t* verify_preds) {
         const auto & cfg = model_->cfg;
         const int32_t M = static_cast<int32_t>(tokens.size());
+        const ForwardEffects effects = forward_effects(kind, M);
+        // Decode numerics for every row: each row is bit for bit the decode of its position (verify_policy.hpp).
+        const bool rows = decode_rows(kind, M, model_->exact);
+        require(kind != ForwardKind::Verify || (rows && M >= 2 && M <= verify_capacity_ && verify_preds),
+                "NemoChonk verification width exceeds the session's capacity");
+        require(kind != ForwardKind::Replay ||
+                    ((model_->exact || dev1_ >= 0) ? M == 1 : (rows && M <= std::max(2, verify_capacity_))),
+                "NemoChonk replay width");
+        require(kind != ForwardKind::Decode || M == 1, "NemoChonk decode is one row");
+        if (rows && M > 1) require(cfg.n_expert_used * M <= kVerifyRoutesMax, "NemoChonk rows exceed the route records");
+        PinnedExperts::PauseGuard pin_pause(effects.pause_pinning ? model_->pinned.get() : nullptr);
         const int32_t D = cfg.n_embd;
         const int32_t L = cfg.moe_latent_size;
         auto* events = Profile ? profile_events_.get() : nullptr;
         auto* cp = Profile ? &events->stats : nullptr;
 
         hip_require(hipSetDevice(dev0_), "set dev0");
+        // The drafter's context takes the rows the last forward committed before this one overwrites the tap staging.
+        if (df2_) df2_flush_pending();
         if constexpr (Profile) {
             events->begin(s0_);
             cp->detailed = profile_detail_;
@@ -3621,7 +4292,7 @@ private:
             }
             enqueue();
         };
-        auto* device_step = !Profile && M <= 2 && graph_enabled_
+        auto* device_step = !Profile && rows && effects.graphs && graph_enabled_
             ? static_cast<DecodeStepArgs*>(step_args_.ptr) : nullptr;
         const DecodeStepArgs step{pos_, ready_seq_};
         const bool sparse = pos_ + M > cfg.indexer_top_k;
@@ -3629,8 +4300,8 @@ private:
         const auto t_fwd0 = Profile ? Clock::now() : Clock::time_point{};
         stage_embeddings(tokens, pos_);
         if constexpr (Profile) cp->embed_host_ms += profile_ms(Clock::now() - t_fwd0);
-        if (M == 1) {
-            launch_hc_init_streams(s0_, d_h_embd_, static_cast<float *>(streams_buf_.ptr), 1, D, device_step, step);
+        if (M == 1 || rows) {
+            launch_hc_init_streams(s0_, d_h_embd_, static_cast<float *>(streams_buf_.ptr), M, D, device_step, step);
         } else {
             hip_require(rdna4::runtime::copy_pinned(embd_buf_.ptr, h_embd_, static_cast<size_t>(M) * D * sizeof(float),
                                        hipMemcpyHostToDevice, s0_), "upload embd");
@@ -3663,6 +4334,16 @@ private:
             stream_write = {};
         };
 
+        // The attention read of layer il; after a DFlash-2 tap layer it also leaves its rows in the drafter's tap staging.
+        auto attn_read = [&](int il, const LayerWeights& lw) {
+            HcRead read{lw.hc_attn_read, lw.attn_norm, static_cast<float*>(cur_buf_.ptr)};
+            if (const int tap = df2_ ? df2_tap_of(il) : -1; tap >= 0) {
+                read.copy16 = df2_taps_ + size_t(tap) * D;
+                read.copy_stride = df2::kTapWidth;
+            }
+            return read;
+        };
+
         // Publish the router first so routed CPU and GPU1 work can overlap
         // the attention and shared FFN queued immediately afterwards.
         auto queue_layer = [&](int il, int target_seq, const DecodeStepArgs* graph_step) {
@@ -3673,14 +4354,14 @@ private:
             if (is_moe) {
                 measure(DenseStage::RouterHandoff, [&] {
                     auto* shortcut = static_cast<float*>(shortcut_buf_.ptr);
-                    step_streams({lw.hc_moe_read, lw.ffn_pre_exp_norm, shortcut},
-                                 {lw.hc_attn_read, lw.attn_norm, static_cast<float*>(cur_buf_.ptr)});
+                    step_streams({lw.hc_moe_read, lw.ffn_pre_exp_norm, shortcut}, attn_read(il, lw));
                     auto* router_logits = static_cast<float*>(router_logits_buf_.ptr);
                     auto* latent = static_cast<float*>(latent_in_buf_.ptr);
-                    if (M <= 2) {
+                    if (M <= 2 || rows) {
                         launch_router_latent(s0_, lw.ffn_gate_inp, lw.ffn_latent_down, shortcut, router_logits, latent, M);
-                        launch_route_and_publish(s0_, router_logits, lw.ffn_exp_probs_b, latent,
-                                                 {d_h_ids_, d_h_wts_, d_h_lat_in_, d_ready_flag_}, M, L,
+                        const RouteToHost to{d_h_ids_, d_h_wts_, d_h_lat_in_, d_ready_flag_,
+                                             M >= 3 ? static_cast<unsigned*>(route_done_.ptr) : nullptr};
+                        launch_route_and_publish(s0_, router_logits, lw.ffn_exp_probs_b, latent, to, M, L,
                                                  cfg.expert_weights_scale, cfg.router_bias_on_logits, target_seq, graph_step);
                         return;
                     }
@@ -3706,7 +4387,7 @@ private:
             // --- Phase B: IMMEDIATELY Enqueue GPU 0 SSM/Attn + Shared Expert (ZERO GPU 0 idle bubble!) ---
             if (!is_moe)
                 measure(DenseStage::HcNorm, [&] {
-                    step_streams({lw.hc_attn_read, lw.attn_norm, static_cast<float*>(cur_buf_.ptr)});
+                    step_streams(attn_read(il, lw));
                 });
 
             if (cfg.is_recr(il)) {
@@ -3715,7 +4396,7 @@ private:
                 float * ssm_st = static_cast<float *>(ssm_states_.ptr) + static_cast<size_t>(ri) * cfg.ssm_n_group * cfg.ssm_v_dim() * cfg.ssm_d_state;
 
                 measure(DenseStage::ProjQkv, [&] {
-                    if (M <= 2 && (!model_->exact || M == 1)) {
+                    if (rows || M == 1) {
                         // Q, K, V, gate, alpha and beta share a GEMV launch.
                         const Proj descs[6] = {
                             {lw.wq, static_cast<float *>(q_buf_.ptr), 0, 0},
@@ -3735,24 +4416,27 @@ private:
                         launch_bf16_linear(s0_, lw.ssm_beta,  static_cast<const float *>(cur_buf_.ptr), static_cast<float *>(beta_raw_buf_.ptr),  M, 72, D);
                     }
                 });
-                float * conv_first = nullptr;
-                float * ssm_first = nullptr;
-                if (verify_preds) {
-                    conv_first = static_cast<float *>(conv_snap_.ptr) + size_t(ri) * 3 * cfg.ssm_channels();
-                    ssm_first = static_cast<float *>(ssm_snap_.ptr) +
+                // Slot-major snapshots: slot t (all layers) is the state after row t, for rows 0 .. M - 2.
+                float * conv_snaps = nullptr;
+                float * ssm_snaps = nullptr;
+                if (effects.snapshots && M >= 2) {
+                    conv_snaps = static_cast<float *>(conv_snap_.ptr) + size_t(ri) * 3 * cfg.ssm_channels();
+                    ssm_snaps = static_cast<float *>(ssm_snap_.ptr) +
                                 size_t(ri) * cfg.ssm_n_group * cfg.ssm_v_dim() * cfg.ssm_d_state;
                 }
+                const size_t conv_slot = conv_states_.bytes / sizeof(float), ssm_slot = ssm_states_.bytes / sizeof(float);
                 measure(DenseStage::SsmConvGdp, [&] {
                     launch_ssm_conv1d_silu(s0_, static_cast<const float *>(q_buf_.ptr),
                                            static_cast<const float *>(k_buf_.ptr), static_cast<const float *>(v_buf_.ptr),
                                            lw.ssm_conv1d, conv_st,
                                            static_cast<float *>(q_conv_buf_.ptr), static_cast<float *>(k_conv_buf_.ptr),
-                                           static_cast<float *>(v_conv_buf_.ptr), M, conv_first);
-                    if (M <= 2 && !model_->exact) {
+                                           static_cast<float *>(v_conv_buf_.ptr), M, conv_snaps, conv_slot, rows || M <= 2);
+                    if (rows) {
                         launch_gdp_recurrence_fused(s0_, static_cast<const float *>(q_conv_buf_.ptr),
                             static_cast<const float *>(k_conv_buf_.ptr), static_cast<const float *>(v_conv_buf_.ptr),
                             static_cast<const float *>(alpha_raw_buf_.ptr), static_cast<const float *>(beta_raw_buf_.ptr),
-                            lw.ssm_dt_b, lw.ssm_a, cfg.ssm_decay_min, ssm_st, static_cast<float *>(gdp_out_buf_.ptr), M, ssm_first);
+                            lw.ssm_dt_b, lw.ssm_a, cfg.ssm_decay_min, ssm_st, static_cast<float *>(gdp_out_buf_.ptr), M,
+                            ssm_snaps, ssm_slot);
                     } else {
                         launch_gdp_alpha_beta(s0_, static_cast<const float *>(alpha_raw_buf_.ptr), lw.ssm_dt_b, lw.ssm_a,
                                               static_cast<float *>(g_buf_.ptr),
@@ -3761,7 +4445,7 @@ private:
                         launch_gdp_recurrence(s0_, static_cast<const float *>(q_conv_buf_.ptr),
                                               static_cast<const float *>(k_conv_buf_.ptr), static_cast<const float *>(v_conv_buf_.ptr),
                                               static_cast<const float *>(g_buf_.ptr), static_cast<const float *>(beta_buf_.ptr),
-                                              ssm_st, static_cast<float *>(gdp_out_buf_.ptr), M, ssm_first);
+                                              ssm_st, static_cast<float *>(gdp_out_buf_.ptr), M, ssm_snaps, ssm_slot);
                     }
                     launch_gdp_gate_rmsnorm(s0_, static_cast<const float *>(gdp_out_buf_.ptr),
                                             static_cast<const float *>(gate_buf_.ptr), lw.ssm_norm,
@@ -3775,7 +4459,7 @@ private:
                 uint16_t * ikc = static_cast<uint16_t *>(idx_k_caches_.ptr) + static_cast<size_t>(ai) * context_ * cfg.indexer_head_dim;
 
                 measure(DenseStage::ProjQkv, [&] {
-                    if (M <= 2 && (!model_->exact || M == 1)) {
+                    if (rows || M == 1) {
                         const Proj descs[4] = {
                             {lw.wq, static_cast<float *>(q_buf_.ptr), 0, 0},
                             {lw.wk, static_cast<float *>(k_buf_.ptr), 0, 0},
@@ -3799,8 +4483,8 @@ private:
                     if (sparse) {
                         launch_layernorm_f32(s0_, static_cast<const float *>(cur_buf_.ptr), lw.idx_q_norm, lw.idx_q_norm_b,
                                              static_cast<float *>(idx_q_norm_buf_.ptr), M, D, cfg.ln_eps);
-                        launch_bf16_linear(s0_, lw.idx_attn_q_b, static_cast<const float *>(idx_q_norm_buf_.ptr),
-                                           static_cast<float *>(idx_q_buf_.ptr), M, 512, D);
+                        project_bf16(lw.idx_attn_q_b, static_cast<const float *>(idx_q_norm_buf_.ptr),
+                                     static_cast<float *>(idx_q_buf_.ptr), M, 512, D, rows);
                         launch_f32_linear(s0_, lw.idx_proj, static_cast<const float *>(cur_buf_.ptr),
                                           static_cast<float *>(idx_w_buf_.ptr), M, 4, D);
                         for (int32_t off = 0; off < M; off += 256) {
@@ -3827,7 +4511,7 @@ private:
                     // Reuse k_buf_ as MQA output (size M * 4096 floats fits easily inside k_buf_ [M * 9216])
                     launch_mqa_attn_d256(s0_, static_cast<const float *>(q_buf_.ptr), kc, vc, kv_q8_cells(), sparse_ptr,
                                          static_cast<float *>(k_buf_.ptr), pos_, M, cfg.indexer_top_k,
-                                         static_cast<float *>(mqa_partial_buf_.ptr), graph_step);
+                                         static_cast<float *>(mqa_partial_buf_.ptr), graph_step, rows);
                     project_dense(lw.wo, static_cast<const float *>(k_buf_.ptr), static_cast<float *>(out_buf_.ptr), M);
                 });
             }
@@ -3843,7 +4527,7 @@ private:
                 measure(DenseStage::SharedDenseFfn, [&] {
                     auto* hidden = static_cast<float*>(ffn_h_buf_.ptr);
                     auto* down = static_cast<float*>(is_moe ? shared_buf_.ptr : out_buf_.ptr);
-                    project_ffn_up(is_moe ? lw.ffn_up_shexp : lw.ffn_up, static_cast<const float*>(cur_buf_.ptr), hidden, M);
+                    project_ffn_up(is_moe ? lw.ffn_up_shexp : lw.ffn_up, static_cast<const float*>(cur_buf_.ptr), hidden, M, rows);
                     project_dense(is_moe ? lw.ffn_down_shexp : lw.ffn_down, hidden, down, M);
                 });
                 if (!is_moe) stream_write = {lw.hc_ffn_mix, lw.hc_ffn_write, static_cast<const float*>(out_buf_.ptr)};
@@ -3853,13 +4537,13 @@ private:
         auto queue_moe_output = [&](int il) {
             const auto& lw = model_->layers[il];
             measure(DenseStage::LatentUp, [&] {
-                if (M > 1)
+                if (M > 1 && !rows) // Decode-numerics rows were normalized by launch_reduce_local_rmsnorm_rows.
                     launch_rmsnorm_f32(s0_, static_cast<const float*>(latent_out_buf_.ptr), lw.ffn_routed_norm,
                                        static_cast<float*>(latent_norm_buf_.ptr), M, L, cfg.rms_eps);
                 const auto* latent = static_cast<const float*>(latent_norm_buf_.ptr);
                 auto* shared = static_cast<float*>(shared_buf_.ptr);
                 auto* out = static_cast<float*>(out_buf_.ptr);
-                if (M <= 2 && !model_->exact) {
+                if (rows) {
                     project_dense(lw.ffn_latent_up, latent, shared, M, true);
                 } else {
                     project_dense(lw.ffn_latent_up, latent, out, M);
@@ -3867,7 +4551,7 @@ private:
                 }
             });
             stream_write = {lw.hc_ffn_mix, lw.hc_ffn_write,
-                            static_cast<const float*>(M <= 2 && !model_->exact ? shared_buf_.ptr : out_buf_.ptr)};
+                            static_cast<const float*>(rows ? shared_buf_.ptr : out_buf_.ptr)};
         };
 
         int first = 0;
@@ -3883,10 +4567,10 @@ private:
             };
             bool replayed = false;
             if (device_step && graph_enabled_) {
-                const int shape = M == 1 ? 0 : verify_preds ? 2 : 1;
+                // One graph per width, MQA kind and snapshot use; the live and snapshot buffers never move.
                 const bool sparse_shape = segment.has_attention && sparse;
-                const int parity = state_parity_ ? 1 : 0;
-                replayed = replay_dense_segment(segment.exec[shape][sparse_shape][parity], [&] {
+                const bool snap_shape = effects.snapshots && M >= 2;
+                replayed = replay_dense_segment(segment.exec[M - 1][sparse_shape][snap_shape], [&] {
                     queue_segment(device_step, target_seq - step.ready_base);
                 });
             }
@@ -3916,7 +4600,7 @@ private:
                 cp->layers[il].gpu0_ms += profile_ms(sample.start - t_wait0);
             }
 
-            const int local = run_experts<Profile>(il, lw, M, L, ff);
+            const int local = run_experts<Profile>(il, lw, M, L, ff, kind, rows);
             const auto reduce_start = Profile ? events->record(s0_) : nullptr;
 
             // Combine CPU+GPU1 latent sum with GPU0 hot experts and run routed_norm -> latent_up.
@@ -3925,6 +4609,12 @@ private:
                 launch_reduce_local_rmsnorm_f32(
                     s0_, d_h_lat_out_, static_cast<const float *>(gpu0_exp_part_.ptr), local,
                     lw.ffn_routed_norm, static_cast<float *>(latent_norm_buf_.ptr), L, cfg.rms_eps);
+                if constexpr (Profile) dense_start = events->record(s0_);
+            } else if (rows) {
+                // Every row: its mapped host sum plus its GPU 0 partials in rank order, then the routed norm, as at M = 1.
+                launch_reduce_local_rmsnorm_rows(
+                    s0_, d_h_lat_out_, static_cast<const float *>(gpu0_exp_part_.ptr), verify_local_, M,
+                    cfg.n_expert_used, lw.ffn_routed_norm, static_cast<float *>(latent_norm_buf_.ptr), L, cfg.rms_eps);
                 if constexpr (Profile) dense_start = events->record(s0_);
             } else {
                 hip_require(rdna4::runtime::copy_pinned(latent_out_buf_.ptr, h_lat_out_, static_cast<size_t>(M) * L * sizeof(float),
@@ -3957,29 +4647,44 @@ private:
         int32_t best_id = -1;
         hipEvent_t head_start = nullptr;
         Clock::time_point t_head_start, t_head_done;
-        const bool output = verify_preds || !out_logits.empty() || greedy;
+        const bool output = effects.all_rows || !out_logits.empty() || greedy;
+        // DFlash-2 tap 4 (layer 39) is the head's read. When the head reads fewer rows than ran (prefill, replay), read them all.
+        HcRead head_read{model_->hc_head_read, model_->output_norm, static_cast<float*>(cur_buf_.ptr)};
+        if (df2_) {
+            head_read.copy16 = df2_taps_ + size_t(df2::kTaps - 1) * D;
+            head_read.copy_stride = df2::kTapWidth;
+            if (!output || (effects.all_rows ? M : 1) != M) {
+                launch_hc_step(s0_, static_cast<float*>(streams_buf_.ptr), {}, head_read, {}, M, cfg.rms_eps);
+                head_read.copy16 = nullptr;
+            }
+            // Rows of a verification enter the context once commit_verify() knows how many stay.
+            if (kind != ForwardKind::Verify) df2_pending_ = {pos_ - M, M};
+        }
+        struct MoveCleanup {
+            ModelState* m = nullptr;
+            ~MoveCleanup() { if (m) m->drop_moves(); }
+        } move_cleanup;
         if (output) {
             if constexpr (Profile) {
                 t_head_start = Clock::now();
                 head_start = events->record(s0_);
             }
-            const int32_t rows = verify_preds ? M : 1;
-            const bool find_best = verify_preds || greedy;
-            auto* head = static_cast<float*>(streams_buf_.ptr) + size_t(M - rows) * 3 * D;
+            const int32_t head_rows = effects.all_rows ? M : 1;
+            const bool find_best = effects.all_rows || greedy;
+            auto* head = static_cast<float*>(streams_buf_.ptr) + size_t(M - head_rows) * 3 * D;
             auto * logits = static_cast<float *>(logits_buf_.ptr);
-            launch_hc_step(s0_, head, {}, {model_->hc_head_read, model_->output_norm, static_cast<float*>(cur_buf_.ptr)}, {},
-                           rows, cfg.rms_eps);
-            project_dense(model_->output_w, static_cast<const float *>(cur_buf_.ptr), logits, rows);
+            launch_hc_step(s0_, head, {}, head_read, {}, head_rows, cfg.rms_eps);
+            project_dense(model_->output_w, static_cast<const float *>(cur_buf_.ptr), logits, head_rows);
             if (find_best) {
                 launch_argmax_f32(s0_, logits, cfg.n_vocab, static_cast<int32_t *>(argmax_id_.ptr),
-                                  static_cast<float *>(argmax_val_.ptr), static_cast<int32_t *>(nonfinite_.ptr), rows);
-                hip_require(rdna4::runtime::copy_pinned(h_best_id_, argmax_id_.ptr, size_t(rows) * sizeof(int32_t),
+                                  static_cast<float *>(argmax_val_.ptr), static_cast<int32_t *>(nonfinite_.ptr), head_rows);
+                hip_require(rdna4::runtime::copy_pinned(h_best_id_, argmax_id_.ptr, size_t(head_rows) * sizeof(int32_t),
                                            hipMemcpyDeviceToHost, s0_), "d2h id");
-                hip_require(rdna4::runtime::copy_pinned(h_nonfinite_, nonfinite_.ptr, size_t(rows) * sizeof(int32_t),
+                hip_require(rdna4::runtime::copy_pinned(h_nonfinite_, nonfinite_.ptr, size_t(head_rows) * sizeof(int32_t),
                                            hipMemcpyDeviceToHost, s0_), "d2h nonfinite");
             }
             if (!out_logits.empty()) {
-                const size_t count = size_t(rows) * cfg.n_vocab;
+                const size_t count = size_t(head_rows) * cfg.n_vocab;
                 if (h_logits_count_ < count) {
                     if (h_logits_) (void)hipHostFree(h_logits_);
                     h_logits_ = nullptr;
@@ -3989,18 +4694,26 @@ private:
                 }
                 hip_require(rdna4::runtime::copy_pinned(h_logits_, logits, count * sizeof(float), hipMemcpyDeviceToHost, s0_), "d2h logits");
             }
-            hip_require(done0_.finish(s0_), "sync output head");
-            if (!out_logits.empty()) std::copy_n(h_logits_, size_t(rows) * cfg.n_vocab, out_logits.data());
+            // The moves after this step are looked for while the head runs; discard on error so stale state never leaks.
+            // A verification moves nothing before its committed rows are known (commit_verify).
+            done0_.arm(s0_);
+            if (effects.moves_now) {
+                move_cleanup.m = model_.get();
+                model_->prepare_moves();
+            }
+            hip_require(done0_.wait(s0_), "sync output head");
+            if (!out_logits.empty()) std::copy_n(h_logits_, size_t(head_rows) * cfg.n_vocab, out_logits.data());
             if (find_best) {
-                for (int r = 0; r < rows; ++r)
+                for (int r = 0; r < head_rows; ++r)
                     require(h_nonfinite_[r] == 0, "nonfinite logits");
-                if (verify_preds) std::copy_n(h_best_id_, rows, verify_preds);
-                best_id = h_best_id_[rows - 1];
+                if (verify_preds) std::copy_n(h_best_id_, head_rows, verify_preds);
+                best_id = h_best_id_[head_rows - 1];
             }
             if constexpr (Profile) t_head_done = Clock::now();
         }
         stop_persistent_peer(true);
-        if (output) model_->promote();
+        move_cleanup.m = nullptr;
+        if (output && effects.moves_now) model_->promote();
         if constexpr (Profile) {
             auto t_fwd1 = Clock::now();
             // The flag behind the head is seen before the runtime has retired the events.
@@ -4032,7 +4745,7 @@ private:
             ++cp->forwards;
             cp->tokens += static_cast<uint64_t>(M);
             cp->total_ms += profile_ms(t_fwd1 - t_fwd0);
-            profiler_.add(NemoProfiler::classify(M), *cp);
+            profiler_.add(NemoProfiler::classify(kind, M), *cp);
         }
         return best_id;
     }
@@ -4156,6 +4869,41 @@ private:
     bool mtp_embd_pending_ = false;
     double draft_ms_ = 0.0, verify_ms_ = 0.0;
     rdna4::Bytes mtp_extra_vram_ = 0;
+    // DFlash-2 drafter (ModelState::Df2Model): caches and scratch of this session, the rows the target's reads left in the tap
+    // staging (pending until flushed into the drafter's context), the ring bounds after rewinds, and the round policies.
+    bool df2_ = false;
+    df2::DflashLayout df2_layout_;
+    DevBuf df2_arena_;                    // df2_layout_.total - weight_bytes, from offset weight_bytes on
+    uint16_t* df2_taps_ = nullptr;        // [max_batch][5][3072] FP16
+    uint16_t* h_df2_anchor_ = nullptr;    // mapped pinned bf16 row of the anchor
+    const uint16_t* d_df2_anchor_ = nullptr;
+    df2::Pick* h_df2_picks_ = nullptr;    // mapped pinned, block - 1 rows
+    df2::Pick* d_df2_picks_ = nullptr;
+    struct Df2Pending { int32_t pos = 0, rows = 0; } df2_pending_;
+    int32_t df2_swa_lo_ = 0, df2_full_lo_ = 0, df2_written_ = 0; // positions below lo are not in the rings; written: end of context
+    hipGraphExec_t df2_exec_ = nullptr;
+    bool df2_graph_ = false;
+    // Rows after the anchor that get the head and the selector: the most a round can verify (dflash_max_drafts), not
+    // block - 1. All B rows still run through the five layers (the block attends to itself without a causal mask).
+    int df2_head_rows_ = 1;
+    df2::NemoDraftWindow df2_window_;
+    df2::NemoDraftPacer pacer_;
+    // Multi-row verification (verify_policy.hpp). The rows of a verification stay uncommitted until commit_verify().
+    int verify_capacity_ = 1;
+    DevBuf route_done_;               // block counter of k_route_and_publish for three rows or more
+    VerifyLocalMap verify_local_{};   // of the current decode-numerics MoE layer: route -> GPU 0 partial or -1
+    VerifyExpertGroups * h_verify_groups_ = nullptr; // mapped pinned per-layer GPU 0 expert groups (avoids 1.6 KB kernarg spill)
+    VerifyExpertGroups * d_h_verify_groups_ = nullptr;
+    enum class VerifyState : uint8_t { Idle, Running, Ready, Failed };
+    struct PendingVerify {
+        VerifyState state = VerifyState::Idle;
+        int32_t old_pos = 0, rows = 0;
+        std::array<int32_t, kVerifyMax> tokens{};
+    } pending_verify_;
+    // The routes of a verification by MoE layer, for the mover once the committed rows are known: ids [layer][row * K + r],
+    // and how many routes of a row ran on a GPU.
+    std::vector<int32_t> verify_ids_;
+    std::vector<uint8_t> verify_on_gpu_, verify_layer_seen_;
     rdna4::PrefixLedger ledger_;
     std::vector<rdna4::ImageInput> images_;
     rdna4::StateCheckpointStore ckpts_{rdna4::kv_prefix_max_checkpoints(4)};
@@ -4176,7 +4924,7 @@ private:
     bool peer_active_ = false;
     bool save_profile_ = false;
     int32_t peer_seq_ = 0;
-    int peer_route_order_[PeerDoorbell::max_routes]{};
+    int peer_route_order_[kVerifyRoutesMax]{};
     int32_t peer_blocks_ = 12;
     uint64_t peer_timeout_ticks_ = 50000000ull;
 
@@ -4326,8 +5074,14 @@ public:
         };
 
         // Keep token_embd on CPU mmap (saves 1.50 GiB VRAM!)
+        // Rows are read straight from the mapping (staged embeddings, the DFlash-2 anchor and mask rows): [n_embd, n_vocab] BF16,
+        // every byte inside its shard.
         const auto & t_embd = must_find("token_embd.weight");
         require(t_embd.type == 30, "expected BF16 token_embd.weight");
+        require(t_embd.dimensions.size() == 2 && t_embd.dimensions[0] == Bytes(cfg.n_embd) &&
+                    t_embd.dimensions[1] == Bytes(cfg.n_vocab) &&
+                    t_embd.bytes == Bytes(cfg.n_embd) * Bytes(cfg.n_vocab) * sizeof(uint16_t),
+                "bad BF16 shape: token_embd.weight");
         st->host_tok_embd = reinterpret_cast<const uint16_t *>(host_ptr(t_embd));
 
         std::vector<PlanEntry> plan;
@@ -4402,7 +5156,33 @@ public:
 
         const size_t mtp_first = plan.size();
         std::vector<float> draft_bias;
-        if (const char * draft_env = std::getenv("MOFU_NEMO_DRAFT"); draft_env && *draft_env) {
+        // Drafts: MOFU_NEMO_DRAFT and MOFU_NEMO_DFLASH2 each name a native MTP GGUF or a DFlash-2 folder (one of each at most).
+        df2::NemoDraftSpec drafts;
+        for (const char* name : {"MOFU_NEMO_DRAFT", "MOFU_NEMO_DFLASH2"}) {
+            const char* value = std::getenv(name);
+            if (!value || !*value) continue;
+            try {
+                drafts.add(std::filesystem::path(value));
+            } catch (const std::exception& e) {
+                throw std::invalid_argument(std::string(name) + ": " + e.what());
+            }
+        }
+        if (drafts.dflash) {
+            require(!st->exact && st->dev1 < 0, "NemoChonk DFlash-2 currently requires single-GPU non-exact mode");
+            auto& d = st->df2;
+            d.config = df2::DflashConfig::load(drafts.dflash->config);
+            d.options = df2::DflashOptions::from_env();
+            require(d.options.block <= d.config.block_size, "MOFU_NEMO_DF2_BLOCK exceeds the drafter's block_size " +
+                                                                std::to_string(d.config.block_size));
+            require(cfg.n_embd == df2::kHidden && cfg.n_layers == d.config.num_target_layers &&
+                        cfg.n_vocab == d.config.vocab_size && d.config.mask_token_id < cfg.n_vocab,
+                    "NemoChonk DFlash-2 drafter does not match the target");
+            const uint32_t batch = std::max(1u, std::min(opts_.max_batch, opts_.inference.context));
+            d.layout = df2::dflash_layout(d.options.quant, d.options.head, d.options.block,
+                                          d.options.full_cap(opts_.inference.context), batch, size_t(cfg.n_vocab));
+        }
+        if (const std::string mtp_path = drafts.mtp ? drafts.mtp->weights.string() : std::string(); !mtp_path.empty()) {
+            const char* draft_env = mtp_path.c_str();
             g4::GGUFFile df;
             std::string derr;
             require(df.open(draft_env, derr), "NemoChonk MTP open: " + derr);
@@ -4494,14 +5274,18 @@ public:
             Bytes(opts_.inference.context) * cfg.indexer_head_dim * sizeof(uint16_t);
         const Bytes state_kv_b = recurrent_b + cfg.n_attn_layers() * kv_layer_b;
         const Bytes mtp_batch = std::max(1u, std::min(opts_.max_batch, opts_.inference.context));
-        const Bytes mtp_reserve = st->mtp.loaded ? kv_layer_b + (4 * mtp_batch + 1) * D * sizeof(float) +
-            (!st->exact && mtp_batch >= 2 ? recurrent_b : 0) : 0;
+        const Bytes mtp_reserve = (st->mtp.loaded ? Bytes(mtp_session_bytes(kv_layer_b, mtp_batch, size_t(D))) : 0) +
+                                  (drafts.dflash ? Bytes(st->df2.layout.total) : 0); // DFlash-2 weights, caches and scratch
         const Bytes ordered_scratch = st->bucket == BucketMode::Legacy || opts_.max_batch < 2 ? 0 :
             std::min<Bytes>(1024, Bytes(opts_.max_batch) * cfg.n_expert_used) * cfg.moe_latent_size * sizeof(float) +
             (Bytes(opts_.max_batch) * (1 + cfg.n_expert_used) + 1 +
              (opts_.max_batch >= 64 ? 4 * (Bytes(opts_.max_batch) + 1 + 1024) : 0)) * sizeof(int32_t);
-        const Bytes verify_scratch = !st->exact && opts_.max_batch >= 2 ?
-            Bytes(cfg.n_vocab) * sizeof(float) + kArgmaxScratchPerRow * (sizeof(float) + sizeof(int32_t)) + sizeof(int32_t) : 0;
+        // Snapshots, extra head rows and MQA partials of the widest verification (the defaults reserve what they always did).
+        st->verify_cap = verify_capacity(verify_capacity_request(), st->mtp.loaded, bool(drafts.dflash), st->df2.options.block,
+                                         st->exact, opts_.max_batch, opts_.inference.context, st->dev1 >= 0);
+        const Bytes verify_scratch = verify_reserve_bytes(
+            st->verify_cap, st->exact, opts_.max_batch, recurrent_b, size_t(cfg.n_vocab), size_t(kArgmaxScratchPerRow),
+            size_t(kMqaMaxSplits) * cfg.n_head * (cfg.head_dim + 2) * sizeof(float));
         const Bytes topk_scratch = opts_.inference.context > static_cast<uint32_t>(topk::kMultiMinKv) ? topk::kScratchBytes : 0;
         const Bytes scratch_b = ordered_scratch + verify_scratch + topk_scratch + (opts_.max_batch >= 64 ? 320 : 192) * MiB + Bytes(opts_.max_batch) * (340u * 1024u)
                               + Bytes(std::min<uint32_t>(opts_.max_batch, 256u)) * opts_.inference.context * sizeof(float);
@@ -4534,6 +5318,50 @@ public:
             std::fprintf(stderr, "[mofu] nemochonk-95b MTP: loaded blk.40 (%.1f MiB %s dense GPU0 + %d MXFP4 CPU mmap)\n",
                          double(st->mtp.vram_bytes) / double(MiB), st->dense_kind == DenseKind::Q8 ? "Q8" : "BF16",
                          cfg.n_expert);
+        }
+        if (drafts.dflash) {
+            // Quantized on the host from the mapped BF16 file (and the target's output.weight for a Q4_0 head copy), then uploaded.
+            auto& d = st->df2;
+            const auto t0 = std::chrono::steady_clock::now();
+            const df2::DflashWeights weights(drafts.dflash->weights);
+            const unsigned threads = std::max(1u, std::thread::hardware_concurrency());
+            const auto* output_bf16 = reinterpret_cast<const uint16_t*>(host_ptr(must_find("output.weight")));
+            const auto bytes = df2::build_df2_weights(weights, d.config, d.layout, d.options.quant, output_bf16,
+                                                      st->host_tok_embd + size_t(d.config.mask_token_id) * D, threads);
+            d.arena.alloc(st->dev0, bytes.size());
+            hip_require(hipSetDevice(st->dev0), "set dev0 DFlash-2");
+            hip_require(hipMemcpy(d.arena.ptr, bytes.data(), bytes.size(), hipMemcpyHostToDevice), "upload DFlash-2 weights");
+            const size_t V = size_t(cfg.n_vocab);
+            constexpr unsigned kMapFlags = hipHostMallocMapped | hipHostMallocCoherent | hipHostMallocPortable;
+            hip_require(nemo_host_malloc(reinterpret_cast<void**>(&d.codes), 2 * V * df2::kSelRank, kMapFlags), "DFlash-2 codebooks");
+            hip_require(nemo_host_malloc(reinterpret_cast<void**>(&d.scales), 2 * V * (df2::kSelRank / 32) * sizeof(uint16_t), kMapFlags),
+                        "DFlash-2 codebook scales");
+            df2::build_df2_codebooks(weights, d.codes, d.scales, d.codes + V * df2::kSelRank, d.scales + V * (df2::kSelRank / 32), V,
+                                     threads);
+            void* codes = nullptr;
+            void* scales = nullptr;
+            hip_require(hipHostGetDevicePointer(&codes, d.codes, 0), "map DFlash-2 codebooks");
+            hip_require(hipHostGetDevicePointer(&scales, d.scales, 0), "map DFlash-2 codebook scales");
+            const auto* q = static_cast<const int8_t*>(codes);
+            const auto* sc = static_cast<const uint16_t*>(scales);
+            d.codebooks = {q, q + V * df2::kSelRank, sc, sc + V * (df2::kSelRank / 32)};
+            d.loaded = true;
+            std::fprintf(stderr, "[mofu] nemochonk-95b DFlash-2: %s block=%d %s head=%s selector=%d weights %.1f MiB + %.1f MiB "
+                                 "caches/scratch, codebooks %.1f MiB pinned, %.2f s\n",
+                         drafts.dflash->path.string().c_str(), d.options.block,
+                         d.options.quant == df2::DraftQuant::Q4_0 ? "q4_0" : "q8_0",
+                         d.options.head == df2::DraftHead::Shared ? "shared" : "q4_0", int(d.options.selector),
+                         double(d.layout.weight_bytes) / double(MiB), double(d.layout.total - d.layout.weight_bytes) / double(MiB),
+                         double(2 * V * (df2::kSelRank + df2::kSelRank / 16)) / double(MiB),
+                         std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+        }
+        // The dense weights are in VRAM now, their mapped pages can go. token_embd and the experts stay: the CPU reads them.
+        {
+            std::vector<HostRange> uploaded;
+            uploaded.reserve(plan.size());
+            for (const auto& entry : plan)
+                uploaded.push_back({reinterpret_cast<uintptr_t>(entry.src), reinterpret_cast<uintptr_t>(entry.src) + entry.bytes});
+            release_whole_pages(std::move(uploaded));
         }
 
         // Fill spare VRAM on GPU 0 (and optional GPU 1) with hot MXFP4 experts (round-robin across 28 MoE layers)
@@ -4618,7 +5446,9 @@ public:
         };
 
         st->cpu_ops = &select_mxfp4_cpu_ops();
-        st->pool = std::make_unique<CpuExpertPool>(opts_.cpu_threads, opts_.cpu_set);
+        int cpu_pin = 1;
+        if (const char* v = std::getenv("MOFU_NEMO_CPU_PIN"); v && *v) cpu_pin = std::atoi(v);
+        st->pool = std::make_unique<CpuExpertPool>(opts_.cpu_threads, opts_.cpu_set, cpu_pin);
         if (st->zero_prune != ExpertSlotKind::Dense) st->scan_zero_neurons();
         int dense_remaining = remaining;
         auto place_cache = [&](int gpu, int dev, Bytes budget, int draft_slots) {
@@ -4662,9 +5492,15 @@ public:
             cache1 = opts_.expert_cache_secondary ? std::min(opts_.expert_cache_secondary, free1) : free1;
             place_cache(1, st->dev1, cache1, draft_limit(1, cache1));
         }
-        for (const auto& shard : st->shards) rdna4::runtime::release_pages(shard.base, shard.size);
+        // The experts whose mapped pages were read here: those now on a GPU, or all of them after a zero scan.
+        std::vector<int> read;
+        for (int id = 0; id < int(st->exp_table.size()); ++id)
+            if (cfg.is_moe(id / cfg.n_expert) && (st->zero_prune != ExpertSlotKind::Dense || st->exp_table[id].gpu >= 0)) read.push_back(id);
         if (const auto budget = pinned_expert_budget(opts_.expert_pin, st->pair_bytes); budget && opts_.max_batch >= 64)
-            st->pin_experts(pin_order(ranking, [&](int id) { return cfg.is_moe(id / cfg.n_expert) ? int(st->exp_table[id].gpu) : -2; }), budget);
+            st->pin_experts(pin_order(ranking, [&](int id) { return cfg.is_moe(id / cfg.n_expert) ? int(st->exp_table[id].gpu) : -2; }), budget,
+                            std::move(read));
+        else
+            for (const int id : read) st->release_expert_pages(id);
         if (opts_.inference.placement != rdna4::Placement::Frozen && st->zero_prune == ExpertSlotKind::Dense &&
             st->exp_slots[0] + st->exp_slots[1] > 0)
             st->start_mover();
