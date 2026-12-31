@@ -182,7 +182,7 @@ void EngineImpl::draft_block(std::int32_t next, std::span<std::int32_t> tokens, 
     flush_taps();
     std::fill_n(d.tokens.host<int>(), kBlockRows, d.mask);
     *d.tokens.host<int>() = next;
-    launch_embed(s, embedding_.device<void>(), embedding_super_, d.tokens.device<int>(), d.x, 1, kBlockRows, c.E);
+    launch_embed(s, embedding_.device<void>(), embedding_type_, d.tokens.device<int>(), d.x, 1, kBlockRows, c.E);
     const auto weights = [&](const Mat8& w) { // Sums of the convolution depend on the row.
         for (int m = 0; m < kBlockRows; m += kMaxRows)
             launch_gemv8(s, {w, d.dyn + std::size_t(m) * w.rows}, {}, {}, d.act + std::size_t(m) * c.E / 32, std::min(kMaxRows, kBlockRows - m), c.E);

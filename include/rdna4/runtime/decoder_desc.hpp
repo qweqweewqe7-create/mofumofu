@@ -32,7 +32,8 @@ constexpr std::optional<DenseArch> dense_arch(std::string_view a) noexcept {
 }
 // Projection matrices: every type the shared GEMV paths (g4 sdot4 / rdna4 gemv_q8_1) execute.
 constexpr bool dense_matrix_type(QType t) noexcept {
-    return t == QType::Q4_0 || t == QType::Q8_0 || t == QType::Q4_K || t == QType::Q5_K || t == QType::Q6_K;
+    return t == QType::Q4_0 || t == QType::Q8_0 || t == QType::Q4_K || t == QType::Q5_K || t == QType::Q6_K || t == QType::IQ4_XS ||
+           (rdna4::kernels::slices_only(t) && rdna4::kernels::block_elems(t) > 0);
 }
 constexpr bool dense_embd_type(QType t) noexcept { return dense_matrix_type(t) || t == QType::F16 || t == QType::F32; }
 

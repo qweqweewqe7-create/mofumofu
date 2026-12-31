@@ -7,9 +7,12 @@
 #include "files.hpp"
 #include "kernels.hpp"
 #include "prefill.hpp"
+#include "readable.hpp"
+#include "records.hpp"
 
 #include "../generic/kernels.hpp"
 
+#include <rdna4/load_phases.hpp>
 #include <rdna4/runtime/stream_done.hpp>
 
 #include <algorithm>
@@ -133,15 +136,23 @@ struct Layer {
 class EngineImpl final : public Engine {
 public:
     EngineImpl(const rdna4::WeightIndex& index, const Options& o) : weights_(index), c_(weights_.config), opt_(o), prefill_mode_(prefill_mode_from_env()) {
+        // A switch that asks for eight bits under --reproducible fails before anything is read.
+        if (opt_.autotune) reject_low_bit_overrides(prefill_overrides_from_env(), autotune_reproducible());
         opt_.context = unsigned(align_up(opt_.context, kPool));
+        rdna4::LoadPhases phases("qwen4exp");
         ok(hipSetDevice(opt_.device), "device");
         for (const auto& f : weights_.files) files_.push_back(std::make_unique<File>(f));
         ok(hipStreamCreateWithFlags(&stream_, hipStreamNonBlocking), "stream");
         ok(hipStreamCreateWithFlags(&copies_, hipStreamNonBlocking), "stream");
+        phases.mark("map");
         load_dense();
-        load_experts();
+        phases.mark("dense");
+        load_experts(phases);
+        if (opt_.autotune) tune_prefill();
         reset();
         ok(hipStreamSynchronize(stream_), "load");
+        phases.mark("init");
+        phases.print();
     }
     ~EngineImpl() override {
         stop_serving();
@@ -195,7 +206,7 @@ public:
 private:
     Bytes state_bytes() const { return Bytes(c_.linear_heads) * kState * kState * sizeof(float); }
     void load_dense();
-    void load_experts();
+    void load_experts(rdna4::LoadPhases&); // Marks "pin" (allocation), "read" (file to RAM) and "experts" (to VRAM).
     void upload(void* to, const void* from, Bytes bytes) const { ok(hipMemcpy(to, from, bytes, hipMemcpyHostToDevice), "upload"); }
     std::vector<std::uint8_t> bytes_of(const rdna4::Tensor& t) const {
         std::vector<std::uint8_t> b(t.bytes);
@@ -308,7 +319,7 @@ private:
     void* head_ = nullptr;
     quant::QType head_type_{};
     Pinned embedding_;
-    bool embedding_super_ = false;
+    std::uint32_t embedding_type_ = 0;
     Mat8 ngram_key_, ngram_value_;
     float *ngram_norm_key_ = nullptr, *ngram_norm_query_ = nullptr, *ngram_norm_conv_ = nullptr, *ngram_conv_ = nullptr, *ngram_ring_ = nullptr;
 
@@ -398,7 +409,11 @@ private:
         Fp8Rows n, h, mid, act, low;
         Int8Rows8 h_int8, mid_int8;
     };
-    const PrefillMode prefill_mode_;
+    // From the switches; --autotune and --reproducible change it at load (tune_prefill), never after. Batches placed with it
+    // need no more room than with the switches alone: the lent slots are counted before.
+    PrefillMode prefill_mode_;
+    bool autotune_reproducible() const;
+    void tune_prefill(); // prefill_tune.cpp
     static Bytes eight_rows(const Config&, int rows, const PrefillMode&, std::uint8_t* base, std::uint8_t* low, EightRows* out);
     EightRows eight_{};
     struct BatchHost {
@@ -517,7 +532,8 @@ private:
     bool broken_ = false;
     Faults* faults() const { return split_ ? faults_.device<Faults>() : nullptr; }
     void start_split();
-    void place_all(const std::vector<int>& kind_of, const std::vector<int>& vram, const std::vector<Bytes>& total, Bytes sum, std::vector<std::uint64_t>& table);
+    void place_all(const std::vector<int>& kind_of, const std::vector<int>& vram, const std::vector<Bytes>& total, Bytes sum, std::vector<std::uint64_t>& table,
+                   rdna4::LoadPhases& phases);
     void fetch_part(Key k, int part, std::uint8_t* record) const;
     void fetch(std::span<const Key> keys, int first);
     void serve();

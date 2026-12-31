@@ -6,7 +6,7 @@
 
 **A native GGUF & FITQ inference engine for AMD Radeon RDNA 4 GPUs on Windows and Linux (experimental), with a built-in web UI and an OpenAI-compatible API.**
 
-[![Release v0.4.0](https://img.shields.io/badge/release-v0.4.0-f0604d)](https://github.com/qweqweewqe7-create/mofumofu/releases/tag/v0.4.0)
+[![Release v0.4.1](https://img.shields.io/badge/release-v0.4.1-f0604d)](https://github.com/qweqweewqe7-create/mofumofu/releases/tag/v0.4.1)
 ![Runs on Windows, and on Linux as an experiment](https://img.shields.io/badge/platform-Windows_%7C_Linux_(experimental)-0078d4)
 ![AMD RDNA 4 gfx1200 / gfx1201](https://img.shields.io/badge/AMD_RDNA_4-gfx1200%2F1201-c8102e)
 ![Built on ROCm / HIP](https://img.shields.io/badge/ROCm-HIP-2d7d46)
@@ -14,7 +14,7 @@
 
 **English** | [한국어](README.ko.md)
 
-**[Download for Windows](https://github.com/qweqweewqe7-create/mofumofu/releases/tag/v0.4.0)** · **[Build on Linux (experimental)](#linux-experimental)** · [Quick start](#quick-start) · [Performance](#performance) · [Supported models](#supported-models) · [Current limits](#current-limits)
+**[Download for Windows](https://github.com/qweqweewqe7-create/mofumofu/releases/tag/v0.4.1)** · **[Build on Linux (experimental)](#linux-experimental)** · [Quick start](#quick-start) · [Performance](#performance) · [Supported models](#supported-models) · [Current limits](#current-limits)
 
 </div>
 
@@ -27,6 +27,7 @@
 ## Highlights
 
 - **Fast on a single 16 GB card.** On one RX 9070 XT, Gemma 4 26B A4B writes **306 tok/s** with its MTP draft, against 222 tok/s for the best `llama.cpp` setup on the same inputs.
+- **New in v0.4.1 — nearly every GGUF quantization.** Gemma 4, Muse-Glimmer, Qwen4, Qwen3.5, NemoChonk and generic models now read 21 quantized formats, from `IQ1_S` to `Q8_0`, also mixed in one file ([which files load](#supported-models)). `--autotune` (off by default) times the kernels on your GPU at load and keeps the faster ones.
 - **New in v0.4.0 — 2×-rate RDNA 4 INT8/FP8 WMMA prefill, faster MoE residency, and interactive context picker.**
   - **`Qwen4-35B-A3B` + MTP**: reaches **226.1 TG / 6,072 PP** on one RX 9070 XT (**3.25× TG / 4.23× PP** vs `llama.cpp`), driven by fast linear/sum prefill, hybrid INT8/FP8 2×-rate WMMA, and fixed multi-request expert slot residency.
   - **2×-rate INT8/FP8 WMMA prefill across dense & hybrid backends**: **Gemma 4 31B** TP2 reaches **88.0 TG / 1,872 PP** (**3.81× TG / 3.33× PP** vs `llama.cpp`), **Muse-Glimmer-1.5-30B** GGUF TP2 + DFlash-2 reaches **140.1 TG / 2,619 PP** (**2.66× TG / 2.87× PP**), and **Qwen3.5** (not in the main tables below) reaches **137.0 TG / 6,343 PP** (`35B-A3B`) and **99.4 TG / 6,462 PP** (`9B`, **+76% PP** vs v0.3.2) on SpeedBench.
@@ -38,13 +39,13 @@
 - **Tool calling, JSON output, and image input.** The OpenAI API supports `tool_calls` and grammar-constrained `response_format` (`json_object` / `json_schema`), streamed or not, and works with clients such as Open WebUI. With `--mmproj`, **Gemma 4 26B/31B**, **Qwen4-35B-A3B**, **Qwen3.8-Flash-Next**, **Muse-Glimmer** and **NemoChonk** also read images.
 - **Fast long context up to 512K–1M.** Context limits follow each model's GGUF ceiling (up to 1M). On a single RX 9070 XT, **Qwen4-35B-A3B** sustains **4,325 tok/s PP** and **138–142 tok/s TG** at **500K** tokens; **Gemma 4 26B** Elastic KV keeps **174 tok/s** at 4K even with `--ctx 262144`. Mixed dual-GPU setups (RX 9070 XT + RX 9060 XT) are also supported.
 - **Shares the GPU with your desktop.** Plans leave the VRAM that a monitor or other programs hold and keep the rest of a MoE model in RAM. With 5 GB of VRAM taken on one RX 9070 XT, Gemma 4 26B A4B with its MTP draft still writes **262 tok/s** (v0.3.3: 71).
-- **Easy to set up on Windows and Linux.** On Windows, one ~66 MB ZIP holds the engine, web UI, API server, ROCm 10.4 runtime and Visual C++ runtime, with no toolkit to install. On Linux (experimental), one script builds the same engine against your ROCm.
+- **Easy to set up on Windows and Linux.** On Windows, one ~80 MB ZIP holds the engine, web UI, API server, ROCm 10.4 runtime and Visual C++ runtime, with no toolkit to install. On Linux (experimental), one script builds the same engine against your ROCm.
 
 ## Quick Start
 
 ### Windows
 
-1. Download **`mofu-0.4.0-win64-rdna4-standalone.zip`** (~66 MB) from the [v0.4.0 release](https://github.com/qweqweewqe7-create/mofumofu/releases/tag/v0.4.0) and unzip it. All you need besides is a current AMD graphics driver. *(Binaries are not code-signed, so Windows SmartScreen may show a one-time warning on first run.)*
+1. Download **`mofu-0.4.1-win64-rdna4-standalone.zip`** (~80 MB) from the [v0.4.1 release](https://github.com/qweqweewqe7-create/mofumofu/releases/tag/v0.4.1) and unzip it. All you need besides is a current AMD graphics driver. *(Binaries are not code-signed, so Windows SmartScreen may show a one-time warning on first run.)*
 2. Download a GGUF model (models are not included in the ZIP). On a single 16 GB GPU, [`gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf`](https://huggingface.co/unsloth/gemma-4-26B-A4B-it-qat-GGUF/blob/main/gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf) is a great starting point.
 3. Open PowerShell in the unzipped folder:
 
@@ -62,7 +63,7 @@ $model = 'D:\models\gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf'        # your model 
 
 Linux support is experimental. It has run on a Radeon GPU, but newer versions are only compiled and CPU-tested on Linux, so reports are very welcome in [Issues](https://github.com/qweqweewqe7-create/mofumofu/issues).
 
-There is no prebuilt package yet, so you build it once. You need a ROCm with RDNA 4 support, CMake, Ninja and Python 3 ([details](#linux-build-rocm--rdna-4)).
+A prebuilt Linux package is coming soon. Until then you build it once. You need a ROCm with RDNA 4 support, CMake, Ninja and Python 3 ([details](#linux-build-rocm--rdna-4)).
 
 ```bash
 git clone https://github.com/qweqweewqe7-create/mofumofu.git
@@ -76,7 +77,7 @@ Then open **http://127.0.0.1:8080**. The options are the same on both systems: w
 
 ### Faster replies with a draft
 
-To enable speculative decoding in chat, download the matching [MTP draft](https://huggingface.co/unsloth/gemma-4-26B-A4B-it-qat-GGUF/blob/main/mtp-gemma-4-26B-A4B-it.gguf) (252 MB, `Q4_0`; the 462 MB `Q8_0` file with the same name from the non-QAT repository does not load) and pass `--draft`:
+To enable speculative decoding in chat, download the matching [MTP draft](https://huggingface.co/unsloth/gemma-4-26B-A4B-it-qat-GGUF/blob/main/mtp-gemma-4-26B-A4B-it.gguf) (252 MB, `Q4_0`) and pass `--draft`:
 
 ```powershell
 .\mofu.exe serve $model --draft 'D:\models\mtp-gemma-4-26B-A4B-it.gguf'
@@ -177,24 +178,26 @@ MTP and DFlash-2 also work with sampling. At `temp 0.7, top-p 0.9` on one RX 907
 | **Muse-Glimmer-1.5-30B** (GGUF & **FITQ `t4`**) | `muse` dense | Yes (**FITQ + `5l-kor`/`3l-kor`**) | Yes (GGUF TP2) | **Yes** (GGUF) | DFlash-2 (GGUF & FITQ) | DFlash-2 / Lookup |
 | **NemoChonk-Nano-95B** | `nemochonk` MoE | Yes | Yes | **Yes** | MTP-1 | MTP-1 |
 | **DeepSeek-V4.1-Flash** | `deepseek41` MoE | Yes (RAM + SSD) | Yes | No | — | Lookup |
-| **Generic Dense** | `llama`, `qwen2`, `qwen3`, `mistral` | Yes (`Q4_0`–`Q8_0`) | Yes | No | — | — |
+| **Generic Dense** | `llama`, `qwen2`, `qwen3`, `mistral` | Yes | Yes | No | — | — |
 
 - Speculative decoding is off by default, except **Qwen4-35B-A3B**, whose GGUF carries a built-in MTP layer. Pass `--draft FILE` for MTP or DFlash-2, or `--draft-lookup` for prompt lookup (choose one).
 - Greedy-only methods require `temperature=0` and `repeat_penalty=1`; with sampling enabled, they fall back to the target model. Check `timings.draft_steps` and `timings.accepted_draft_tokens` in API responses to verify draft activity.
 - **QFN DFlash-2** uses a GGUF drafter (`dflash` architecture, as produced by llama.cpp's `convert_hf_to_gguf.py`).
 - **Generic Dense** passes CPU unit tests and GPU kernel benchmarks; broader community GGUF testing is ongoing.
 
-**Which quantizations load.** Each engine reads a few formats, so not every GGUF of a supported model works. Check a file before you load it with `mofu FILE.gguf --plan-only`: it reads only the header, and names the first tensor that the engine cannot read.
+**Which quantizations load.** Most engines read nearly every GGUF quantization, but some files of a supported model still do not work. Check a file before you load it with `mofu FILE.gguf --plan-only`: it reads only the header, and names the first tensor that the engine cannot read.
 
 | Model | Files that work |
 |---|---|
-| Gemma 4 26B A4B | QAT files with every matrix in `Q4_0` |
-| Gemma 4 31B | `Q4_0`, `Q8_0`, `Q4_K`, `Q6_K` |
-| Qwen4-35B-A3B, Qwen3.8-Flash-Next | Experts in `Q4_K`, `Q5_K`, `Q6_K`, `Q4_0`, `Q8_0`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`, `IQ4_XS`, `IQ4_NL` or `Q2_0`, and `token_embd` in `IQ4_NL` or `IQ4_XS`. Not `IQ1_M`, `IQ2_XXS` or `Q2_K` experts |
-| Qwen3.5 | `Q4_0`, `Q8_0`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ4_XS`, `F16`, `BF16` |
+| Gemma 4 26B A4B | `Q2_K` to `Q6_K`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `Q2_0`, `MXFP4` or any `IQ` format, also mixed in one file. `Q4_0` (the QAT files) is the fastest, and the only one whose experts can run on the CPU when there is too little RAM to pin |
+| Gemma 4 31B | As Gemma 4 26B A4B. `Q4_0`, `Q8_0`, `Q4_K` and `Q6_K` have the fastest kernels |
+| Qwen4-35B-A3B, Qwen3.8-Flash-Next | Experts and the output head support the Gemma 4 26B A4B quantizations, with `gate` and `up` of a layer in the same one. `token_embd` in any of these, `BF16` or `F16`, and the n-gram table also in `Q5_1`. Prompts run fastest with `Q4_K` to `Q6_K` experts |
+| Qwen3.5 | As Gemma 4 26B A4B, and `F16` or `BF16`. Prompts run fastest with `Q4_0`, `Q8_0`, `Q4_K` to `Q6_K` and `IQ4_XS` |
 | Inkling-2-Mini | The release with `NVFP4` and `Q8_0` experts (`UD-Q4_K_XL`) |
-| Muse-Glimmer | GGUF with every matrix in `Q4_K`; FITQ codes `t2`, `t4`, `t5` and `t6`, so not the `t3` release |
-| NemoChonk | `BF16` files with `MXFP4` experts, `token_embd` and `output` in `BF16` too |
+| Muse-Glimmer | GGUF as Gemma 4 26B A4B, fastest with every matrix in `Q4_K`; FITQ codes `t2`, `t3`, `t3p5`, `t4`, `t5` and `t6`. The GGUF DFlash-2 draft takes the same formats and is fastest in `Q4_K` |
+| Generic Dense | As Gemma 4 26B A4B |
+| DeepSeek-V4.1-Flash | Experts in `IQ1_S`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS` or `Q2_K` |
+| NemoChonk | Matrices, `token_embd` and `output` in `BF16`, `F16` or any quantization in the Qwen4 row. Quantized matrices smaller than `Q8_0` keep their size in VRAM. Experts in `MXFP4` or in the formats of the Qwen4 experts: those run on one GPU, which also reads the ones that do not fit into VRAM. The MTP draft needs `MXFP4` experts |
 
 ## Web UI and OpenAI API
 
@@ -233,7 +236,7 @@ The API reports the file name as the model name. Use `--alias NAME` to choose a 
 | Inkling-2-Mini | none, minimal, low, medium, **high**, xhigh |
 | DeepSeek-V4.1-Flash | **off**, low, high, max |
 
-Other OpenAI names (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`) go to the closest level. `chat_template_kwargs: {"enable_thinking": false}` works too. NemoChonk cannot be told not to think. Inkling-2-Mini thinks even at effort 0, so at `none` mofu opens the answer for it; in requests with tools it may still think.
+Other OpenAI names (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`) go to the closest level. `chat_template_kwargs: {"enable_thinking": false}` works too. NemoChonk cannot be told not to think. Inkling-2-Mini thinks even at effort 0, so at `none` mofu opens the answer for it; in requests with tools it may still think. On Inkling-2-Mini, `--reasoning low` gives the best balance of quality and speed; `none` (or `off`) answers directly.
 
 **Unloading an idle model.** By default the model stays loaded until the server stops. If you want the memory back while nobody uses it, start the server with `--keep-alive 5m`: five minutes after the last reply the model is unloaded, and the next request loads it again and waits for it. With this option a request may also bring its own `keep_alive` (`"5m"`, seconds, `0` for right after the reply, `-1` for never), and the web UI shows **Unload when idle**. `--keep-alive -1` unloads only when a request or the web UI asks for it. The `mofu` process that holds the model ends when it is unloaded, so all of its VRAM and RAM is free again. After loading, mofu plans with the memory that is free at that moment, so the model may be placed differently; if there is no room, the request fails with HTTP 503 and the server keeps running. The conversation cache is lost: the next prompt is read from the start.
 
@@ -268,7 +271,7 @@ JSON output requires an empty `stop` and disabled tools. Describe the desired ou
 .\mofu.exe serve $model --draft D:\models\mtp-gemma-4-26B-A4B-it.gguf --ctx 262144
 ```
 
-Already have the matching ROCm runtime (`amdhip64_7.dll`) on `PATH` and the [Visual C++ Redistributable](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist)? Download the smaller **`mofu-0.4.0-win64-rdna4-bin.zip`** (~15 MB) instead.
+Already have the matching ROCm runtime (`amdhip64_7.dll`) on `PATH` and the [Visual C++ Redistributable](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist)? Download the smaller **`mofu-0.4.1-win64-rdna4-bin.zip`** (~32 MB) instead.
 
 ### Context length
 
@@ -282,7 +285,7 @@ The context is how much of a conversation the model can keep. Coding agents fill
 
 ## Current Limits
 
-- **Hardware:** RDNA 4 (`gfx1200`, `gfx1201`) only. Runs on Windows 11 and, experimentally, on x86-64 Linux. Prebuilt downloads are for Windows; on Linux you [build from source](#linux-build-rocm--rdna-4). WSL2 is not supported yet. The published benchmarks are from Windows. 32–64 GB RAM machines were tested via `--host-limit` simulation on a larger host (close other large apps before running Qwen models).
+- **Hardware:** RDNA 4 (`gfx1200`, `gfx1201`) only. Runs on Windows 11 and, experimentally, on x86-64 Linux. Prebuilt downloads are for Windows; a Linux package is coming soon, until then you [build from source](#linux-build-rocm--rdna-4). WSL2 is not supported yet. The published benchmarks are from Windows. 32–64 GB RAM machines were tested via `--host-limit` simulation on a larger host (close other large apps before running Qwen models).
 - **Memory:** Gemma 4 31B does not fit on a single 16 GB card. Driving a monitor from the compute GPU reduces usable VRAM.
 - **Speculative decoding:** MTP, DFlash-2, and Gemma 4 `--draft-lookup` work with sampling. Prompt lookup on other models requires `temperature 0` and `repeat_penalty 1`.
 - **Images:** not for DeepSeek and Generic Dense. Only via `mofu serve` (web UI and API). No audio or video.
@@ -318,7 +321,9 @@ The context is how much of a conversation the model can keep. Coding agents fill
 | `--placement frozen\|async\|epoch` | Expert residency policy for DeepSeek and NemoChonk |
 | `--host-limit MIB` | Simulate a PC with this much total RAM (OS reserve is still subtracted; use `--pin-limit` to cap pinned experts) |
 | `--vram-limit MIB` | Plan with at most this much VRAM on each GPU, for example to leave room for a game. No effect above what is free anyway; to keep a fixed amount free on a GPU with a monitor, set `MOFU_DISPLAY_RESERVE_MIB` instead |
-| `--pin-limit MIB` | Pin at most this much RAM for experts, at least `2048` (Qwen4, QFN, Qwen3.5 MoE, NemoChonk). The Task Manager counts it as shared GPU memory. The others stay in ordinary RAM, which is slower |
+| `--pin-limit MIB` | Pin at most this much RAM for experts, at least `2048` (Qwen4, QFN, Qwen3.5 MoE, NemoChonk, Inkling-2-Mini). The Task Manager counts it as shared GPU memory. The others stay in ordinary RAM, which is slower |
+| `--autotune off\|fast\|full` | Kernel autotuning at load, off by default: `fast` times for about 3 s, `full` for 30 s, and another kernel replaces the default only with a median 3% faster beyond the jitter and a p95 at most 5% worse. Each layer's real weights are cycled, every choice is made before any HIP graph is captured, one line per shape goes to stderr, and the choices are cached in `autotune-v1-<key>.txt` beside the calibration profiles (a new build, driver, file or limit measures again). Candidates: Qwen3.5 prefill FP8 or FP16 WMMA per product and format (`MOFU_QWEN35_FP8` wins), Muse-Glimmer Q4_K prefill FP8 or FP16 WMMA, and in files of other formats (`UD-Q3_K_XL`: IQ3_S, IQ3_XXS, Q5_K, Q6_K, Q4_K) FP16 or FP8 E4M3 block tiles per format (`MOFU_MUSE_FP8` wins; `=1` also asks for the FP8 tiles with `--autotune off`), Gemma 4 31B prefill int8 (Q4_0/Q8_0 files), FP16 or Q8_1 WMMA (`G4_Q32_I8`/`G4_F16X` win), and with FP16 the FP16 or FP8 block tiles for each format without kernels of its own (Q3_K, IQ3_*, Q5_K, IQ4_XS, ...), Gemma 4 26B A4B dense prefill on the native Q8_1 kernels or the shared block tiles (not for `Q4_0` matrices until an accuracy gate passes), Qwen4-35B-A3B and Qwen3.8-Flash-Next prefill dense products int8 or FP16 WMMA, mixers FP8 or FP16 WMMA, experts FP8 or FP16 tiles (`MOFU_QWEN4_FP8`, `MOFU_QWEN4_INT8`, `MOFU_QWEN4_FP8_EXPERTS` win), NemoChonk prompt expert transfers: experts per staging chunk, timed end to end by a fixed routing replay (IQ2_XXS and other block formats, and MXFP4 with `--placement frozen`; MXFP4 with the mover running keeps its default). The CPU share of cold MXFP4 experts runs only where `MOFU_NEMO_MOE_TRANSFER=gpu_stream_all\|cpu_split_wide` names it, as the short replay does not price it; block formats run on the GPU only and have no CPU split. `MOFU_NEMO_MOE_TRANSFER=stage_full\|stage_half\|stage_quarter` wins over the measurements. A kernel other than the default can change the logits slightly; `--plan-only` shows the mode and the tensor types of the file. Not measured and not cached: a shape with a single eligible candidate (the stderr line names the others and why they were left out), shapes that `--reproducible` leaves one bit-exact kernel, and NemoChonk MXFP4 with the mover running |
+| `--reproducible` | Prefill products that have an FP16 kernel use it instead of the FP8 or int8 one (Qwen3.5, also its layers in RAM, Muse-Glimmer Q4_K and its block tiles, Gemma 4 31B and its block tiles, Qwen4-35B-A3B and Qwen3.8-Flash-Next in every layer, wherever its experts lie), also with `--autotune off`; Gemma 4 26B A4B has no FP16 prefill kernel and keeps its Q8_1 one. NemoChonk keeps the default MXFP4 transfer schedule and never leaves more cold experts to the CPU; block-format files may still take another chunk size, which leaves every bit as it was. A switch above that asks for an FP8, int8 or Q8_32 path (`MOFU_QWEN35_FP8=1`, `MOFU_MUSE_FP8=1`, `MOFU_QWEN4_FP8=1`, `MOFU_NEMO_MOE_TRANSFER=cpu_split_wide` and the like) is refused with it. DeepSeek publishes expert placements at token boundaries |
 | `--plan-only` | Emit JSON placement plan without loading weights |
 | `--tokens ... --steps N --repeat K --json OUT` | Deterministic token-ID benchmark and parity harness |
 
@@ -381,12 +386,12 @@ ctest --test-dir build-hip --output-on-failure
 ```
 
 - Outputs: `bin\mofu.exe`, `bin\mofu-calibrate.exe`, `bin\mofu-inspect.exe` and test executables. Keep `mofu.exe` and `mofu-calibrate.exe` in the same directory.
-- Package a Release build with `python tools/package_windows.py bin --sdk "$env:ROCM_PATH"` from a Visual Studio prompt (Python 3.10+). It verifies the bundled DLLs against the SDK, smoke-tests the extracted standalone binaries with a clean `PATH`, and writes both ZIPs plus `SHA256SUMS.txt` to `out/mofu-0.4.0` (pass `--out` for a custom folder).
+- Package a Release build with `python tools/package_windows.py bin --sdk "$env:ROCM_PATH"` from a Visual Studio prompt (Python 3.10+). It verifies the bundled DLLs against the SDK, smoke-tests the extracted standalone binaries with a clean `PATH`, and writes both ZIPs plus `SHA256SUMS.txt` to `out/mofu-0.4.1` (pass `--out` for a custom folder).
 - `MOFU_BUNDLE_ROCM=ON` (default) copies the minimal ROCm runtime DLLs beside `mofu.exe`; `MOFU_PATH_PREFIX_MAP=ON` (default) strips checkout paths from compiled `__FILE__` strings.
 
 ### Linux Build (ROCm / RDNA 4)
 
-There is no prebuilt Linux release yet. Build from source; performance figures in this README were measured on Windows.
+A prebuilt Linux package is coming soon. Until then, build from source; performance figures in this README were measured on Windows.
 
 **Requirements**
 

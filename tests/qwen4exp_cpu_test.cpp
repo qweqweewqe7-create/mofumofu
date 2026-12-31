@@ -2,9 +2,15 @@
 #include "../backends/qwen4exp/cache.hpp"
 #include "../backends/qwen4exp/host_budget.hpp"
 #include "../backends/qwen4exp/draft_depth.hpp"
+#include "../backends/qwen4exp/records.hpp"
+#include "../backends/qwen4exp/prefill_tune.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <set>
+#include <stdexcept>
+#include <string>
+#include <vector>
 
 namespace {
 int failures = 0;
@@ -133,13 +139,127 @@ void drafting() {
     for (int i = 0; i < 100; ++i) block.observe(guess, i % 2, false);
     check(block.depth() == qx::DraftDepth::kMost, "a block is drafted whole");
 }
+
+void records() {
+    const auto merged = [](std::vector<std::uint64_t> v) {
+        qx::merge_records(v);
+        return v;
+    };
+    const std::vector<std::uint64_t> usual{12, 12, 12, 12, 14, 14, 17}, one{5, 5, 5}, none;
+    check(merged(usual) == usual && merged(one) == one && merged(none) == none, "a common size stays as it is");
+    check(merged({10, 20, 21, 25, 26}) == std::vector<std::uint64_t>({10, 21, 21, 25, 26}), "the nearest sizes become one");
+    std::vector<std::uint64_t> many;
+    for (std::uint64_t i = 0; i < 41; ++i) many.push_back(700 + i % 17 * 60);
+    const auto fewer = merged(many);
+    std::uint64_t before = 0, after = 0, most = 0;
+    bool grew = true;
+    for (std::size_t i = 0; i < many.size(); ++i) {
+        before += many[i], after += fewer[i], grew = grew && fewer[i] >= many[i];
+        most = std::max(most, fewer[i] * std::uint64_t(std::count(fewer.begin(), fewer.end(), fewer[i])));
+    }
+    check(grew && most * 3 >= after && after < before * 5 / 4, "one size has a third, at little waste");
+}
+// The kernels of the prefill (prefill_tune.hpp): the switches as before, the candidates of each group, --reproducible against
+// a switch that asks for eight bits, and the choices in the mode.
+void prefill_tuning() {
+    using qx::PrefillGroup;
+    const auto same = [](const qx::PrefillMode& a, bool fast, bool fp8, bool dense8, bool int8, bool experts) {
+        return a.fast == fast && a.fp8 == fp8 && a.dense8 == dense8 && a.int8 == int8 && a.fp8_experts == experts;
+    };
+    check(same(qx::prefill_mode(nullptr, nullptr, nullptr, nullptr), true, true, true, true, true), "eight bits by default");
+    check(same(qx::prefill_mode("0", "0", "1", "1"), false, false, false, false, false), "MOFU_QWEN4_FP8=0 leaves FP16 everywhere");
+    check(same(qx::prefill_mode(nullptr, "1", "0", nullptr), true, true, true, false, true), "MOFU_QWEN4_INT8=0: dense products in FP8");
+    check(same(qx::prefill_mode(nullptr, nullptr, nullptr, "0"), true, true, true, true, false), "MOFU_QWEN4_FP8_EXPERTS=0: FP16 experts");
+    check(qx::prefill_mode(nullptr, nullptr, nullptr, nullptr).eight() && !qx::prefill_mode(nullptr, "0", nullptr, nullptr).eight(), "eight-bit rows");
+
+    const auto none = qx::prefill_overrides(nullptr, nullptr, nullptr);
+    check(none.dense.empty() && none.mixer.empty() && none.experts.empty(), "no switch, no override");
+    const auto off = qx::prefill_overrides("0", "1", "1");
+    check(off.dense == "fp16_wmma" && off.mixer == "fp16_wmma" && off.experts == "fp16_experts", "MOFU_QWEN4_FP8=0 wins");
+    const auto on = qx::prefill_overrides("1", "0", nullptr);
+    check(on.dense == "fp8_wmma" && on.mixer == "fp8_wmma" && on.experts == "fp8_experts", "MOFU_QWEN4_FP8=1 names eight bits");
+    const auto one = qx::prefill_overrides(nullptr, nullptr, "0");
+    check(one.dense.empty() && one.mixer.empty() && one.experts == "fp16_experts", "one switch, one group");
+
+    // --reproducible with a switch that asks for eight bits: refused before the load. FP16 switches stand.
+    const auto refused = [](const qx::PrefillOverrides& o, const char* what) {
+        try {
+            qx::reject_low_bit_overrides(o, true);
+        } catch (const std::invalid_argument& e) {
+            return std::string(e.what()).find(what) != std::string::npos;
+        }
+        return false;
+    };
+    check(refused(on, "--reproducible conflicts with explicit LowBit8 override 'fp8_wmma' (qwen4exp prefill dense, MOFU_QWEN4_INT8)"),
+          "MOFU_QWEN4_INT8=0 with --reproducible");
+    check(refused(qx::prefill_overrides(nullptr, "1", nullptr), "'int8_wmma'"), "MOFU_QWEN4_INT8=1 with --reproducible");
+    check(refused(qx::prefill_overrides(nullptr, nullptr, "1"), "'fp8_experts' (qwen4exp prefill experts, MOFU_QWEN4_FP8_EXPERTS)"),
+          "MOFU_QWEN4_FP8_EXPERTS=1 with --reproducible");
+    bool fine = true;
+    try {
+        qx::reject_low_bit_overrides(off, true);
+        qx::reject_low_bit_overrides(none, true);
+        qx::reject_low_bit_overrides(on, false);
+    } catch (const std::exception&) {
+        fine = false;
+    }
+    check(fine, "FP16 switches, none, or no --reproducible");
+
+    // Candidates: one default each, the eight-bit one where the switches leave it; FP8 dense products only on request.
+    const qx::PrefillMode all;
+    for (const auto g : {PrefillGroup::Dense, PrefillGroup::Mixer, PrefillGroup::Experts}) {
+        const auto list = qx::prefill_candidates(g, all, {});
+        check(std::count_if(list.begin(), list.end(), [](const auto& c) { return c.is_default; }) == 1, "one default");
+        check(list.front().is_default && list.front().precision == rdna4::PrecisionClass::LowBit8 && list.front().eligible, "eight bits by default");
+        check(list.back().precision == rdna4::PrecisionClass::BitExact && list.back().eligible, "an FP16 kernel");
+    }
+    const auto dense = qx::prefill_candidates(PrefillGroup::Dense, all, {});
+    check(!dense[1].eligible && dense[1].id == "fp8_wmma", "FP8 dense products only with MOFU_QWEN4_INT8=0");
+    const auto narrow = qx::prefill_candidates(PrefillGroup::Mixer, all, "the width is not a multiple of 256");
+    check(!narrow[0].eligible && *narrow[0].ineligible_reason == "the width is not a multiple of 256" && narrow[1].eligible, "why not");
+    const auto sixteen = qx::prefill_candidates(PrefillGroup::Experts, qx::prefill_mode(nullptr, "0", nullptr, nullptr), {});
+    check(sixteen[1].is_default && !sixteen[0].eligible, "MOFU_QWEN4_FP8=0: FP16 by default");
+
+    // Through select_kernel: --reproducible leaves FP16 in every group, and an eight-bit switch under it throws.
+    auto ctx = rdna4::TuneContext::for_mode(rdna4::AutotuneMode::Off);
+    ctx.reproducible = true;
+    const rdna4::KernelShapeKey key{"qwen4exp", rdna4::OpKind::Prefill, "Q8_0", 512, 2048, 2048, "f16", "f32"};
+    unsigned calls = 0;
+    const rdna4::MeasureFn measure = [&](const rdna4::KernelCandidate&, unsigned, unsigned) {
+        ++calls;
+        return std::vector<double>{1.0};
+    };
+    qx::PrefillMode mode;
+    for (const auto g : {PrefillGroup::Dense, PrefillGroup::Mixer, PrefillGroup::Experts}) {
+        const auto list = qx::prefill_candidates(g, mode, {});
+        qx::apply_prefill_choice(mode, g, rdna4::select_kernel(key, list, ctx, measure).selected_id);
+    }
+    check(same(mode, true, false, false, false, false) && !calls, "--reproducible: FP16 for all groups, nothing measured");
+    bool threw = false;
+    try {
+        auto with = ctx;
+        with.explicit_override_id = "int8_wmma";
+        (void)rdna4::select_kernel(key, qx::prefill_candidates(PrefillGroup::Dense, all, {}), with, measure);
+    } catch (const std::invalid_argument&) {
+        threw = true;
+    }
+    check(threw, "an eight-bit override under --reproducible throws");
+    qx::PrefillMode applied;
+    qx::apply_prefill_choice(applied, PrefillGroup::Dense, "fp8_wmma");
+    qx::apply_prefill_choice(applied, PrefillGroup::Experts, "");
+    check(applied.dense8 && !applied.int8 && applied.fp8_experts, "an empty choice keeps what was there");
+    qx::bit_exact_prefill(applied);
+    check(!applied.eight() && applied.fast, "--reproducible keeps the bit-exact fast kernels");
+}
 } // namespace
 
 int main() {
+    records();
     cache();
     lending();
     host_budget();
     drafting();
+    prefill_tuning();
     if (!failures) std::puts("qwen4exp host tests passed");
     return failures != 0;
 }

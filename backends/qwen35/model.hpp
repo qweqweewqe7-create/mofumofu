@@ -2,6 +2,7 @@
 // Weights, caches and buffers of a Qwen3.5 hybrid on its GPUs, and its experts in VRAM, pinned RAM or only in the file.
 #include "kernels.hpp"
 
+#include <rdna4/kernels/gguf_rows.hpp>
 #include <rdna4/plan.hpp>
 #include <rdna4/runtime/host_objects.hpp>
 #include <rdna4/runtime/launch_profile.hpp>
@@ -51,6 +52,7 @@ struct Layer {
     Cache cache;
     Experts experts;
     int kind{}; // Of its experts, by the size of a record.
+    std::uint8_t fp16{}; // Roles (engine.cpp) whose prefill products keep FP16 inputs: the autotuner found FP8 no faster.
 
     // The same with the weights in another place.
     Layer moved(const std::uint8_t* to) const {
@@ -206,7 +208,7 @@ private:
         return files_[v.tensor->shard]->at(at, v.row_bytes() * std::size_t(v.rows - row));
     }
     void dequantize(const View& v, int row, std::vector<double>& wide, float* out) const {
-        if (!rdna4::kernels::dequantize_row(v.type(), file(v, 0, row), wide.data(), v.cols)) throw std::runtime_error("cannot read " + v.tensor->name);
+        if (!rdna4::kernels::read_row(v.type(), file(v, 0, row), wide.data(), v.cols)) throw std::runtime_error("cannot read " + v.tensor->name);
         for (std::size_t i = 0; i < std::size_t(v.cols); ++i) out[i] = float(wide[i]);
     }
 

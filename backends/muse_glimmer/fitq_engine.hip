@@ -1,4 +1,4 @@
-// Native Windows RDNA 4 (gfx1200 / gfx1201) GPU backend for Muse-Glimmer FITQ-Lightning checkpoints (t4).
+// Native Windows RDNA 4 (gfx1200 / gfx1201) GPU backend for Muse-Glimmer FITQ-Lightning checkpoints (t2, t3, t4).
 // Supports target-only inference plus FITQ DFlash-2 (5l-kor / 3l-kor) and GGUF DFlash-2 speculative drafters
 // on a single 16 GB GPU, using shared FITQ 1.0 linear kernels (include/rdna4/fitq_kernels.hpp) and Muse kernels.
 #include "backend.hpp"
@@ -1858,8 +1858,8 @@ public:
                 d.centre = 128.0f;
             } else {
                 require(t.code != nullptr, "packed matrix missing code: " + t.name);
-                require(t.code->kS % 8 == 0 || t.code->kS == 20, "unsupported FITQ code " + std::string(t.code->name) + ": " + t.name);
-                d.bits = static_cast<int>(t.code->kS / 4);
+                d.bits = rdna4::fitq::gpu::code_bits(t.code->kS);
+                require(d.bits != 0, "unsupported FITQ code " + std::string(t.code->name) + ": " + t.name);
                 d.unit = t.unit;
                 d.centre = t.code->centre();
             }

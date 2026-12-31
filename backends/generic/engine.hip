@@ -8,6 +8,7 @@
 #include "desc_gguf.hpp"
 #include "kernels.hpp"
 #include "../gemma4/hip_common.hpp"
+#include "../gemma4/kernels_blocks.hpp"
 #include "../gemma4/kernels_fast.hpp"
 #include "../muse_glimmer/kernels.hpp"
 #include "../../src/runtime/tp2_hip_graph.hpp"
@@ -178,6 +179,11 @@ void linear(hipStream_t s, const Mat & W, Act & a, float * y, int32_t M) {
         if (g4::launch_gemm_wmma_f16x_fast(s, gt, W.w, a.h16(s, M), y, M, W.N, W.K)) return;
     } else if (M > 4 && g4_gemv(W.t)) {
         if (g4::launch_gemm_wmma_q8_1_fast(s, gt, W.w, a.g8(s, M), y, M, W.N, W.K)) return;
+    }
+    if (M > 4 && g4::reads_blocks(gt, W.K)) return g4::launch_block_tiles(s, gt, W.w, a.h16(s, M), y, M, W.N, W.K);
+    if (rdna4::kernels::slices_only(W.t)) {
+        const g4::BlockMatrix w{gt, W.w, W.N, y};
+        return g4::launch_block_rows(s, &w, 1, a.g8(s, M), M, W.K);
     }
     launch_gemv(s, W.t, W.w, a.g8(s, M), y, M, W.N, W.K);
 }

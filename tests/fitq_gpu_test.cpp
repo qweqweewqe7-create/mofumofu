@@ -54,12 +54,12 @@ void test_case(const char* label, const char* code_name, int N, int K, int rot_i
         mat.info.kind = Kind::Packed;
         mat.info.code = find_code(code_name);
         if (!mat.info.code) throw std::runtime_error(std::string("unknown code ") + code_name);
-        bits = int(mat.info.code->kS / 4); // t2=2, t4=4, t5=5, t6=6
-        unit = (bits == 2) ? 0.0188f : (bits == 4) ? 0.1202f : (bits == 5) ? 0.0330f : 0.0155f;
+        bits = code_bits(mat.info.code->kS);
+        unit = (bits == 2 || bits == 3) ? 0.0188f : (bits == 4 || bits == 35) ? 0.1202f : (bits == 5) ? 0.0330f : 0.0155f;
         centre = mat.info.code->centre();
         mat.info.unit = unit;
         const std::size_t tiles = std::size_t(N / 16) * std::size_t(K / 16);
-        mat.data.resize(tiles * std::size_t(8 * bits) * 4);
+        mat.data.resize(tiles * mat.info.code->words() * 4);
         for (auto& b : mat.data) b = std::uint8_t(rng() & 255u);
     }
     mat.scale.resize(std::size_t(N) * 2);
@@ -165,10 +165,10 @@ void test_fused_multi_and_swiglu(std::mt19937& rng) {
                         std::unique_ptr<DevBuf>& d_data, std::unique_ptr<DevBuf>& d_scale,
                         std::unique_ptr<DevBuf>& d_si, std::unique_ptr<DevBuf>& d_so) -> MatrixDesc {
         const auto* code = find_code(code_name);
-        const int bits = int(code->kS / 4);
-        const float unit = (bits == 2) ? 0.0188f : (bits == 4) ? 0.1202f : (bits == 5) ? 0.0330f : 0.0155f;
+        const int bits = code_bits(code->kS);
+        const float unit = (bits == 2 || bits == 3) ? 0.0188f : (bits == 4 || bits == 35) ? 0.1202f : (bits == 5) ? 0.0330f : 0.0155f;
         const std::size_t tiles = std::size_t(N / 16) * std::size_t(K / 16);
-        std::vector<std::uint8_t> data(tiles * std::size_t(8 * bits) * 4);
+        std::vector<std::uint8_t> data(tiles * code->words() * 4);
         for (auto& b : data) b = std::uint8_t(rng() & 255u);
         std::vector<std::uint8_t> scale(std::size_t(N) * 2);
         std::uniform_real_distribution<float> sdist(0.01f, 0.25f);
@@ -196,8 +196,7 @@ void test_fused_multi_and_swiglu(std::mt19937& rng) {
     };
 
     std::normal_distribution<float> xdist(0.f, 1.f);
-    for (int rot_out : {1, 128}) {
-        const char* code = rot_out == 1 ? "t2" : "t4";
+    for (const auto& [rot_out, code] : {std::pair{1, "t2"}, {128, "t4"}, {1, "t3"}, {128, "t3"}, {128, "t3p5"}}) {
         const int K = 512, N0 = 256, N1 = 384;
         std::vector<std::uint8_t> si(K / 8);
         for (auto& b : si) b = std::uint8_t(rng() & 255u);
@@ -312,6 +311,11 @@ int main() try {
     test_case("t2_drafter_small", "t2", 256, 512, 512, 1, {1, 2, 4, 5, 6, 7, 8, 9, 17, 33, 127, 128, 129, 256}, rng);
     test_case("t2_drafter_fc_33280", "t2", 128, 33280, 512, 1, {1, 8}, rng);
     test_case("t2_drafter_down_9984", "t2", 128, 9984, 256, 1, {1, 8}, rng);
+    test_case("t3_muse_q", "t3", 256, 6656, 512, 128, {1, 2, 3, 4, 5, 8, 9, 17, 64, 128, 256}, rng);
+    test_case("t3_coop8_wide", "t3", 4688, 512, 512, 1, {192, 193, 257}, rng);
+    test_case("t3_muse_head", "t3", 272, 6656, 512, 1, {1, 4, 5, 17, 130}, rng);
+    test_case("t3_muse_down", "t3", 256, 19968, 512, 128, {1, 8}, rng);
+    test_case("t3p5_muse_o", "t3p5", 256, 4096, 4096, 128, {1, 2, 4, 5, 8, 9, 17, 33, 128, 256}, rng);
     test_case("t4_muse_q_ro128", "t4", 256, 6656, 512, 128, {1, 2, 4, 5, 17, 64, 128, 256}, rng);
     test_case("t4_muse_q_ro128_fused", "t4", 4096, 512, 512, 128, {1, 2, 4, 5, 8, 129, 256}, rng);
     test_case("t4_muse_coop8_wide", "t4", 4688, 512, 512, 1, {192, 193, 256, 257}, rng); // Exercises coop8<4,4,2> + N%64==16 tail!

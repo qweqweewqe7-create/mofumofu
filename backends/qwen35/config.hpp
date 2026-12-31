@@ -15,6 +15,7 @@
 namespace q35 {
 using rdna4::Bytes;
 using rdna4::kernels::QType;
+using rdna4::kernels::slices_only;
 
 struct Config {
     bool moe{}, tied{};                  // tied: no output.weight, token_embd.weight is the head.

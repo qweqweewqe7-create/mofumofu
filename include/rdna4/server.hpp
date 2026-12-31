@@ -100,6 +100,7 @@ struct ServerStatusSnapshot {
     double last_pp_tok_s = 0, last_tg_tok_s = 0, last_ttft_ms = 0;
     double last_acceptance_rate = 0, last_tokens_per_verify = 0;
     std::vector<ServerTurn> history; // Oldest first.
+    ExpertCacheStats expert_cache;   // As of the last turn. Shown only if valid.
 };
 
 // Thread-safe live counters. Hardware is sampled only while idle and at most once per cache interval.
@@ -109,7 +110,8 @@ public:
     explicit ServerTelemetry(ServerModelInfo info = {}, std::function<HardwareProfile()> hardware = {},
                              std::chrono::milliseconds hardware_cache = std::chrono::milliseconds(1000));
     void begin();                   // The worker took a request.
-    void finish(const ServerTurn&); // The worker produced a turn (including cancelled turns).
+    // The worker produced a turn (including cancelled turns). The session's expert counters come with it, read on that thread.
+    void finish(const ServerTurn&, const ExpertCacheStats& experts = {});
     void fail();                    // The worker gave up on a request without a turn.
     ServerStatusSnapshot snapshot(std::size_t pending_requests = 0) const;
     const ServerModelInfo& info() const { return info_; }
@@ -125,6 +127,7 @@ private:
     bool busy_ = false;
     std::uint64_t total_requests_ = 0, failed_requests_ = 0, prompt_tokens_ = 0, generated_tokens_ = 0;
     std::deque<ServerTurn> history_;
+    ExpertCacheStats experts_;
 };
 
 std::string status_json(const ServerStatusSnapshot&);

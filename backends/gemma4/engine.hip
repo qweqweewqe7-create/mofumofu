@@ -1,14 +1,20 @@
+#include <rdna4/autotuner.hpp>
+#include <rdna4/runtime/autotune_timer.hpp>
 #include <rdna4/runtime/device_clear.hpp>
 #include <fstream>
 #include <type_traits>
 #include "engine_impl.hpp"
+#include "kernels_blocks.hpp"
 #include "kernels_fast.hpp"
 #include "kernels_ref.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <limits>
+#include <stdexcept>
 #include <vector>
 
 namespace g4 {
@@ -211,6 +217,9 @@ void dev_free(int dev, T *& ptr) {
     }
 }
 
+// Rows of a prefill chunk above which a matrix of DevWeight::blocks_fp8 takes the FP8 tiles (128 rows a tile).
+constexpr int32_t kBlocksFp8MinRows = 16;
+
 inline void linear_dispatch(
     hipStream_t stream, bool use_fast, const DevWeight & W,
     const float * X_fp32, const block_q8_1 * X_q8, float * Y, int32_t M,
@@ -223,6 +232,8 @@ inline void linear_dispatch(
             if (X_q8 && launch_gemv_q8_1_fast(stream, W.type, W.ptr, X_q8, Y, M, W.rows, W.cols)) return;
         } else {
             if (X_fp8 && X_fp8_sc && launch_gemm_wmma_fp8x_fast(stream, W.type, W.ptr, W.d_fp8_ps, X_fp8, X_fp8_sc, Y, M, W.rows, W.cols)) return;
+            if (X_f16 && W.blocks_fp8 && M > kBlocksFp8MinRows && !x_tiled && !swizzle)
+                return launch_block_tiles_fp8(stream, W.type, W.ptr, X_f16, Y, M, W.rows, W.cols, W.blocks_fp8);
             if (X_f16 && launch_gemm_wmma_f16x_fast(stream, W.type, W.ptr, X_f16, Y, M, W.rows, W.cols, x_tiled, swizzle)) return;
             if (X_q8 && launch_gemm_wmma_q8_1_fast(stream, W.type, W.ptr, X_q8, Y, M, W.rows, W.cols)) return;
         }
@@ -630,7 +641,7 @@ bool EngineImpl::load(const g4_load_params_t & p, const g4_tune_params_t * tune,
     };
     auto is_f16x_quant = [&](const DevWeight & w) {
         return is_k_quant(w) ||
-               ((w.cols & 31) == 0 && (w.type == GGMLType::Q4_0 || w.type == GGMLType::Q8_0));
+               ((w.cols & 31) == 0 && (w.type == GGMLType::Q4_0 || w.type == GGMLType::Q8_0)) || reads_blocks(w.type, w.cols);
     };
     // MOFU_G4_Q40_PIPE=0 keeps prefill of Q4_0 / Q8_0 weights out of the AllReduce pipeline. Both give the same bits.
     q32_pipe = !fit && setting(-1, "MOFU_G4_Q40_PIPE", 1) != 0;
@@ -642,14 +653,17 @@ bool EngineImpl::load(const g4_load_params_t & p, const g4_tune_params_t * tune,
     }
     has_all_k_quants = true;
     has_all_f16x_quants = true;
+    f16x_tiles = true;
     for (int r = 0; r < plan.n_ranks; ++r) {
         const auto & rs = ranks[r];
         if (!is_k_quant(rs.output))    has_all_k_quants = false;
         if (!is_f16x_quant(rs.output)) has_all_f16x_quants = false;
+        // The head packs its own linear FP16 input; its format does not constrain layer tiles.
         for (const auto & dl : rs.layers) {
             for (const auto * w : {&dl.wq, &dl.wk, &dl.wv, &dl.wo, &dl.ffn_gate, &dl.ffn_up, &dl.ffn_down}) {
                 if (!is_k_quant(*w))    has_all_k_quants = false;
                 if (!is_f16x_quant(*w)) has_all_f16x_quants = false;
+                if (w->ptr && !native_blocks(w->type)) f16x_tiles = false;
             }
         }
     }
@@ -661,7 +675,244 @@ bool EngineImpl::load(const g4_load_params_t & p, const g4_tune_params_t * tune,
         }
     }
 
+    if (t.autotune) {
+        try {
+            tune_prefill(*static_cast<const rdna4::AutotuneConfig *>(t.autotune),
+                         t.f16x != -1 || std::getenv("G4_Q32_I8") || std::getenv("G4_F16X"));
+        } catch (const std::exception & e) {
+            err = std::string("autotune: ") + e.what();
+            destroy();
+            return false;
+        }
+    }
     return true;
+}
+
+void EngineImpl::tune_prefill(const rdna4::AutotuneConfig & config, bool explicit_mode) {
+    using namespace rdna4;
+    // The paths below are those of the fast prefill; FITQ, the reference kernels and FP8 (G4_FP8X, on top of FP16) stay.
+    if (!(params.fast_kernels & 1) || ranks[0].output.fit.bits || fp8x || (cfg.n_embd & 31) || cfg.n_embd > 256 * 24) return;
+    const int32_t M = std::min(params.max_batch, 256);
+    if (M <= 4) return;
+    enum Mode { kQ32, kF16x, kQ8 };
+    static constexpr const char * kIds[] = {"q32_i8_wmma", "f16x_wmma", "q8_1_wmma"};
+    const bool can_q32 = q32_pipe && ranks[0].d_q8_act, can_f16x = has_all_f16x_quants && ranks[0].d_x_f16;
+    const Mode usual = can_q32 && q32_i8 ? kQ32 : can_f16x && f16x ? kF16x : kQ8;
+    KernelCandidate c[3];
+    for (int i = 0; i < 3; ++i) c[i].id = kIds[i], c[i].is_default = i == usual;
+    c[kQ32].label = "int8 WMMA over Q4_0 / Q8_0 blocks", c[kQ32].precision = PrecisionClass::LowBit8, c[kQ32].eligible = can_q32;
+    if (!can_q32) c[kQ32].ineligible_reason = "not every layer matrix is Q4_0 or Q8_0";
+    c[kF16x].label = "FP16 WMMA (shared block tiles for other formats)", c[kF16x].precision = PrecisionClass::BitExact, c[kF16x].eligible = can_f16x;
+    if (!can_f16x) c[kF16x].ineligible_reason = "a matrix has no FP16 kernel";
+    c[kQ8].label = "block_q8_1 WMMA (shared block tiles for other formats)", c[kQ8].precision = PrecisionClass::LowBit8;
+    // What the layers hold, for the cache: "Q4_0+Q8_0" and the like.
+    std::string sig;
+    for (int r = 0; r < plan.n_ranks; ++r)
+        for (const auto & dl : ranks[r].layers)
+            for (const auto * w : {&dl.wq, &dl.wk, &dl.wv, &dl.wo, &dl.ffn_gate, &dl.ffn_up, &dl.ffn_down})
+                if (w->ptr) {
+                    const std::string name = ggml_type_name(w->type);
+                    if (("+" + sig + "+").find("+" + name + "+") == std::string::npos) sig += (sig.empty() ? "" : "+") + name;
+                }
+    const KernelShapeKey key{plan.n_ranks == 2 ? "gemma4-tp2" : "gemma4", OpKind::Prefill, sig.empty() ? "none" : sig, uint32_t(M),
+                             uint32_t(plan.rank[0].ff_count), uint32_t(cfg.n_embd), "mode", "f32"};
+    AutotuneSession tune(config);
+    const auto hip_ok = [](hipError_t e) {
+        if (e != hipSuccess) throw std::runtime_error(std::string("HIP error ") + hipGetErrorString(e));
+    };
+    const bool tiles = f16x_tiles;
+    bool launched = true;
+    const auto run_layer = [&](int r, const DevLayer & dl, Mode mode) {
+        auto & rs = ranks[r];
+        const auto st = rs.stream;
+        const auto & ls = cfg.layers[size_t(&dl - rs.layers.data())];
+        const int32_t m = M, ff = plan.rank[r].ff_count;
+        float * q = rs.d_q, * k = rs.d_k, * v = rs.d_v, * proj = rs.d_proj;
+        if (mode == kQ32) {
+            const void * x = rs.d_q8_act;
+            const bool inc_v = ls.has_kv && !ls.k_eq_v && dl.wv.type == dl.wq.type;
+            if (!(ls.has_kv && dl.wq.type == dl.wk.type &&
+                  launch_gemm_wmma_q32_i8_multi(st, dl.wq.type, dl.wq.ptr, dl.wq.rows, q, dl.wk.ptr, dl.wk.rows, k, inc_v ? dl.wv.ptr : nullptr,
+                                                inc_v ? dl.wv.rows : 0, inc_v ? v : nullptr, x, m, cfg.n_embd, true))) {
+                launched &= launch_gemm_wmma_q32_i8_fast(st, dl.wq.type, dl.wq.ptr, x, q, m, dl.wq.rows, dl.wq.cols);
+                if (ls.has_kv) launched &= launch_gemm_wmma_q32_i8_fast(st, dl.wk.type, dl.wk.ptr, x, k, m, dl.wk.rows, dl.wk.cols);
+            }
+            if (ls.has_kv && !ls.k_eq_v && !inc_v) launched &= launch_gemm_wmma_q32_i8_fast(st, dl.wv.type, dl.wv.ptr, x, v, m, dl.wv.rows, dl.wv.cols);
+            launched &= launch_gemm_wmma_q32_i8_fast(st, dl.wo.type, dl.wo.ptr, x, proj, m, dl.wo.rows, dl.wo.cols);
+            if (dl.ffn_gate.type == dl.ffn_up.type &&
+                launch_gemm_wmma_q32_i8_geglu(st, dl.ffn_gate.type, dl.ffn_gate.ptr, dl.ffn_up.ptr, x, rs.d_ff_gate, m, ff, cfg.n_embd, true)) {
+                launched &= launch_gemm_wmma_q32_i8_fast(st, dl.ffn_down.type, dl.ffn_down.ptr, rs.d_ff_gate, proj, m, dl.ffn_down.rows, dl.ffn_down.cols);
+                return;
+            }
+            launched &= launch_gemm_wmma_q32_i8_fast(st, dl.ffn_gate.type, dl.ffn_gate.ptr, x, rs.d_ff_gate, m, dl.ffn_gate.rows, dl.ffn_gate.cols);
+            launched &= launch_gemm_wmma_q32_i8_fast(st, dl.ffn_up.type, dl.ffn_up.ptr, x, rs.d_ff_up, m, dl.ffn_up.rows, dl.ffn_up.cols);
+            launched &= launch_gemm_wmma_q32_i8_fast(st, dl.ffn_down.type, dl.ffn_down.ptr, x, proj, m, dl.ffn_down.rows, dl.ffn_down.cols);
+            return;
+        }
+        if (mode == kF16x) {
+            const auto * x = rs.d_x_f16;
+            const bool inc_v = ls.has_kv && !ls.k_eq_v && dl.wv.type == dl.wq.type;
+            if (!(ls.has_kv && dl.wq.type == dl.wk.type &&
+                  launch_gemm_wmma_f16x_multi(st, dl.wq.type, dl.wq.ptr, dl.wq.rows, q, dl.wk.ptr, dl.wk.rows, k, inc_v ? dl.wv.ptr : nullptr,
+                                              inc_v ? dl.wv.rows : 0, inc_v ? v : nullptr, x, m, cfg.n_embd, tiles, tiles))) {
+                linear_dispatch(st, true, dl.wq, nullptr, nullptr, q, m, x, nullptr, nullptr, tiles, tiles);
+                if (ls.has_kv) linear_dispatch(st, true, dl.wk, nullptr, nullptr, k, m, x, nullptr, nullptr, tiles, tiles);
+            }
+            if (ls.has_kv && !ls.k_eq_v && !inc_v) linear_dispatch(st, true, dl.wv, nullptr, nullptr, v, m, x, nullptr, nullptr, tiles, tiles);
+            linear_dispatch(st, true, dl.wo, nullptr, nullptr, proj, m, x, nullptr, nullptr, tiles, tiles);
+            const bool ff_tiled = tiles && (ff & 31) == 0;
+            auto * h = reinterpret_cast<uint16_t *>(rs.d_ff_gate);
+            if (dl.ffn_gate.type == dl.ffn_up.type &&
+                launch_gemm_wmma_f16x_geglu(st, dl.ffn_gate.type, dl.ffn_gate.ptr, dl.ffn_up.ptr, x, h, m, ff, cfg.n_embd, tiles, ff_tiled, tiles)) {
+                linear_dispatch(st, true, dl.ffn_down, nullptr, nullptr, proj, m, h, nullptr, nullptr, ff_tiled, tiles);
+                return;
+            }
+            linear_dispatch(st, true, dl.ffn_gate, nullptr, nullptr, rs.d_ff_gate, m, x, nullptr, nullptr, tiles, tiles);
+            linear_dispatch(st, true, dl.ffn_up, nullptr, nullptr, rs.d_ff_up, m, x, nullptr, nullptr, tiles, tiles);
+            launch_geglu_f16(st, rs.d_ff_gate, rs.d_ff_up, rs.d_x_f16, int64_t(m) * ff);
+            linear_dispatch(st, true, dl.ffn_down, nullptr, nullptr, proj, m, rs.d_x_f16, nullptr, nullptr, ff_tiled, tiles);
+            return;
+        }
+        const auto * x = rs.d_q8_act;
+        linear_dispatch(st, true, dl.wq, nullptr, x, q, m);
+        if (ls.has_kv) {
+            linear_dispatch(st, true, dl.wk, nullptr, x, k, m);
+            if (!ls.k_eq_v) linear_dispatch(st, true, dl.wv, nullptr, x, v, m);
+        }
+        linear_dispatch(st, true, dl.wo, nullptr, x, proj, m);
+        linear_dispatch(st, true, dl.ffn_gate, nullptr, x, rs.d_ff_gate, m);
+        linear_dispatch(st, true, dl.ffn_up, nullptr, x, rs.d_ff_up, m);
+        launch_geglu_q8_1(st, rs.d_ff_gate, rs.d_ff_up, rs.d_q8_act, m, ff);
+        linear_dispatch(st, true, dl.ffn_down, nullptr, x, proj, m);
+    };
+    std::vector<const void *> layers[2];
+    for (int r = 0; r < plan.n_ranks; ++r) {
+        auto & rs = ranks[r];
+        hip_ok(hipSetDevice(rs.dev_id));
+        int32_t widest = cfg.n_embd;
+        std::vector<const void *> all;
+        for (const auto & dl : rs.layers) {
+            all.push_back(&dl);
+            for (const auto * w : {&dl.wo, &dl.ffn_down}) widest = std::max(widest, w->cols);
+        }
+        // Spread over the model: layers differ in their attention, and a few of them hold far more than the caches.
+        layers[r] = runtime::spread_layers(all, 6);
+        // Defined inputs: activations of a usual size, all-zero activation blocks.
+        const size_t rows = size_t(M + 127) / 128 * 128;
+        if (rs.d_x_f16) hip_ok(hipMemsetD16Async(rs.d_x_f16, 0x2c00, rows * size_t(widest), rs.stream));
+        if (rs.d_q8_act) hip_ok(hipMemsetAsync(rs.d_q8_act, 0, rows * size_t(widest / 32) * sizeof(block_q8_1), rs.stream));
+    }
+    // A sample: one layer of each rank, one after the other.
+    const auto measure = [&](const KernelCandidate & k, unsigned warmup, unsigned timed) {
+        const Mode mode = k.id == kIds[kQ32] ? kQ32 : k.id == kIds[kF16x] ? kF16x : kQ8;
+        std::vector<double> sum(timed, 0.0);
+        launched = true;
+        for (int r = 0; r < plan.n_ranks; ++r) {
+            hip_ok(hipSetDevice(ranks[r].dev_id));
+            const auto one = runtime::time_layers_hip(ranks[r].stream, layers[r], warmup, timed,
+                                                      [&](const void * dl) { run_layer(r, *static_cast<const DevLayer *>(dl), mode); });
+            for (size_t i = 0; i < sum.size(); ++i) sum[i] += i < one.size() ? one[i] : std::numeric_limits<double>::quiet_NaN();
+        }
+        if (!launched) std::fill(sum.begin(), sum.end(), std::numeric_limits<double>::quiet_NaN()); // Not the path it would run.
+        return sum;
+    };
+    const auto d = tune.select(key, c, measure, explicit_mode ? kIds[usual] : "");
+    if (!d.ok()) return;
+    const Mode chosen = d.selected_id == kIds[kQ32] ? kQ32 : d.selected_id == kIds[kF16x] ? kF16x : kQ8;
+    q32_i8 = chosen == kQ32;
+    f16x = chosen != kQ8;
+    if (chosen == kF16x) tune_block_tiles(tune, M, explicit_mode, layers);
+    for (int r = 0; r < plan.n_ranks; ++r) {
+        hip_ok(hipSetDevice(ranks[r].dev_id));
+        hip_ok(hipStreamSynchronize(ranks[r].stream));
+    }
+}
+
+// The FP16 prefill sends formats without kernels of their own (Q3_K, IQ3_*, Q5_K, IQ4_XS, ...) to the shared block tiles: for
+// each such format, the FP16 tiles (bit-exact, the default) or the FP8 ones, timed over the layers that hold it, on every rank.
+// The FP8 room of a rank is allocated only once a format takes it. The products of a layer as linear_dispatch runs them.
+void EngineImpl::tune_block_tiles(rdna4::AutotuneSession & tune, int32_t M, bool explicit_mode, const std::vector<const void *> (&layers)[2]) {
+    using namespace rdna4;
+    const auto hip_ok = [](hipError_t e) {
+        if (e != hipSuccess) throw std::runtime_error(std::string("HIP error ") + hipGetErrorString(e));
+    };
+    const auto matrices = [](DevLayer & dl) { return std::array<DevWeight *, 7>{&dl.wq, &dl.wk, &dl.wv, &dl.wo, &dl.ffn_gate, &dl.ffn_up, &dl.ffn_down}; };
+    uint64_t seen = 0;
+    int32_t widest = cfg.n_embd;
+    for (int r = 0; r < plan.n_ranks; ++r)
+        for (auto & dl : ranks[r].layers)
+            for (auto * w : matrices(dl))
+                if (w->ptr && !w->fit.bits && !native_blocks(w->type) && reads_blocks_fp8(w->type, w->cols) && unsigned(w->type) < 64) {
+                    seen |= uint64_t(1) << unsigned(w->type);
+                    widest = std::max(widest, w->cols);
+                }
+    if (!seen) return;
+    void * room[2] = {};
+    struct Free {
+        void * (&p)[2];
+        const EngineImpl & e;
+        ~Free() {
+            for (int r = 0; r < 2; ++r)
+                if (p[r]) (void)hipSetDevice(e.ranks[r].dev_id), (void)hipFree(p[r]);
+        }
+    } free_room{room, *this};
+    bool ready = false, failed = false;
+    const auto prepare = [&] { // At the first measurement only.
+        if (ready || failed) return ready;
+        for (int r = 0; r < plan.n_ranks && !failed; ++r) {
+            hip_ok(hipSetDevice(ranks[r].dev_id));
+            if (hipMalloc(&room[r], block_tiles_fp8_bytes(M, widest)) != hipSuccess) {
+                (void)hipGetLastError();
+                std::fprintf(stderr, "[autotune] gemma4: no room to time the FP8 block tiles; default kept\n");
+                failed = true;
+            }
+        }
+        return ready = !failed;
+    };
+    for (unsigned t = 0; t < 64; ++t) {
+        if (!(seen >> t & 1u)) continue;
+        const auto type = GGMLType(t);
+        KernelCandidate c[2];
+        c[0].id = "block_tiles_f16", c[0].label = "FP16 WMMA on the shared block tiles", c[0].precision = PrecisionClass::BitExact, c[0].is_default = true;
+        c[1].id = "block_tiles_fp8", c[1].label = "FP8 E4M3 WMMA on the shared block tiles", c[1].precision = PrecisionClass::LowBit8;
+        if (M <= kBlocksFp8MinRows) c[1].eligible = false, c[1].ineligible_reason = "prefill chunks of 16 rows or fewer";
+        const KernelShapeKey key{plan.n_ranks == 2 ? "gemma4-tp2" : "gemma4", OpKind::Prefill, ggml_type_name(type), uint32_t(M),
+                                 uint32_t(plan.rank[0].ff_count), uint32_t(cfg.n_embd), "f16", "f32"};
+        const auto run = [&](int r, const DevLayer & dl, bool eight) {
+            auto & rs = ranks[r];
+            float * out[7] = {rs.d_q, rs.d_k, rs.d_v, rs.d_proj, rs.d_ff_gate, rs.d_ff_up, rs.d_proj};
+            const auto all = matrices(const_cast<DevLayer &>(dl));
+            for (int i = 0; i < 7; ++i) {
+                if (!all[size_t(i)]->ptr || all[size_t(i)]->type != type) continue;
+                DevWeight w = *all[size_t(i)];
+                w.blocks_fp8 = eight ? room[r] : nullptr;
+                linear_dispatch(rs.stream, true, w, nullptr, nullptr, out[i], M, rs.d_x_f16);
+            }
+        };
+        const auto measure = [&](const KernelCandidate & k, unsigned warmup, unsigned timed) {
+            if (!prepare()) return std::vector<double>{}; // Not measured: the default stays.
+            std::vector<double> sum(timed, 0.0);
+            for (int r = 0; r < plan.n_ranks; ++r) {
+                hip_ok(hipSetDevice(ranks[r].dev_id));
+                const auto one = runtime::time_layers_hip(ranks[r].stream, layers[r], warmup, timed,
+                                                          [&](const void * dl) { run(r, *static_cast<const DevLayer *>(dl), k.id == "block_tiles_fp8"); });
+                for (size_t i = 0; i < sum.size(); ++i) sum[i] += i < one.size() ? one[i] : std::numeric_limits<double>::quiet_NaN();
+            }
+            return sum;
+        };
+        const auto d = tune.select(key, c, measure, explicit_mode ? "block_tiles_f16" : "");
+        if (!d.ok() || d.selected_id != "block_tiles_fp8") continue;
+        for (int r = 0; r < plan.n_ranks; ++r) {
+            auto & rs = ranks[r];
+            hip_ok(hipSetDevice(rs.dev_id));
+            if (!rs.d_blocks_fp8) hip_ok(hipMalloc(&rs.d_blocks_fp8, block_tiles_fp8_bytes(params.max_batch, widest)));
+            for (auto & dl : rs.layers)
+                for (auto * w : matrices(dl))
+                    if (w->ptr && w->type == type && !w->fit.bits) w->blocks_fp8 = rs.d_blocks_fp8;
+        }
+    }
+    for (int r = 0; r < plan.n_ranks; ++r)
+        if (room[r]) hip_ok(hipSetDevice(ranks[r].dev_id)), hip_ok(hipStreamSynchronize(ranks[r].stream));
 }
 
 void EngineImpl::destroy() {
@@ -737,6 +988,11 @@ void EngineImpl::destroy() {
         dev_free(dev, rs.d_h_nextn); dev_free(dev, rs.d_logits);
         dev_free(dev, rs.fit_tmp);
         dev_free(dev, rs.d_q8_act); dev_free(dev, rs.d_x_f16); dev_free(dev, rs.d_x_fp8_sc); dev_free(dev, rs.d_fd_partial);
+        if (rs.d_blocks_fp8) {
+            (void)hipSetDevice(dev);
+            (void)hipFree(rs.d_blocks_fp8);
+            rs.d_blocks_fp8 = nullptr;
+        }
         dev_free(dev, rs.d_prof_stamps);
         if (rs.h_logits_pinned) { (void)hipHostFree(rs.h_logits_pinned); rs.h_logits_pinned = nullptr; }
         if (rs.ar_stream) {
@@ -810,8 +1066,8 @@ int EngineImpl::forward(
                            ((cfg.n_embd & 31) == 0) && cfg.n_embd <= 256 * 24 && ranks[0].d_x_f16 != nullptr);
     const int fp8_mode = (use_f16x && has_all_k_quants && fp8x >= 1 && fp8x <= 3 && ranks[0].d_x_fp8_sc != nullptr) ? fp8x : 0;
     const bool use_fp8x = (fp8_mode > 0);
-    const bool use_f16_tiled_embd = (use_f16x && !use_fp8x && ((cfg.n_embd & 31) == 0));
-    const bool use_f16_swizzle    = ((use_f16x && !use_fp8x) || use_q32_i8);
+    const bool use_f16_tiled_embd = (use_f16x && !use_fp8x && f16x_tiles && ((cfg.n_embd & 31) == 0));
+    const bool use_f16_swizzle    = ((use_f16x && !use_fp8x && f16x_tiles) || use_q32_i8);
     const bool use_f16_fuse_qkv   = ((use_f16x && !use_fp8x) || use_q32_i8);
     const bool use_f16_fuse_ffn   = ((use_f16x && !use_fp8x) || use_q32_i8);
     auto qkv_use_fp8 = [&](int32_t layer_idx) -> bool {
@@ -966,7 +1222,7 @@ int EngineImpl::forward(
         auto ffn_f16x = [&](hipStream_t st, const DevLayer & dl,
                             const uint16_t * x_f16, float * ff_gate_base, float * ff_gate_buf, float * ff_up_buf,
                             uint16_t * tmp_f16, float * proj_out, int32_t m, int32_t ff_count) {
-            const bool ff_tiled = use_f16x && !use_fp8x && ((ff_count & 31) == 0);
+            const bool ff_tiled = use_f16x && !use_fp8x && f16x_tiles && ((ff_count & 31) == 0);
             uint16_t * h_f16 = (uint16_t *)ff_gate_base;
             if (use_f16_fuse_ffn && dl.ffn_gate.type == dl.ffn_up.type &&
                 launch_gemm_wmma_f16x_geglu(
@@ -1125,7 +1381,7 @@ int EngineImpl::forward(
                             launch_quantize_q8_1(rs.stream, rs.d_attn_out, q8, mc, q_dim);
                             linear_dispatch(rs.stream, true, dl.wo, nullptr, q8, proj, mc, nullptr);
                         } else {
-                            const bool wo_tiled = ((q_dim & 31) == 0);
+                            const bool wo_tiled = f16x_tiles && ((q_dim & 31) == 0);
                             if (wo_tiled) launch_fp32_to_f16_tiled(rs.stream, rs.d_attn_out, f16, mc, q_dim);
                             else          launch_fp32_to_f16(rs.stream, rs.d_attn_out, f16, (int64_t)mc * q_dim);
                             linear_dispatch(rs.stream, true, dl.wo, nullptr, nullptr, proj, mc, f16, nullptr, nullptr, wo_tiled, use_f16_swizzle);
@@ -1290,7 +1546,7 @@ int EngineImpl::forward(
                         launch_quantize_q8_1(rs.stream, rs.d_attn_out, rs.d_q8_act, n_tokens, q_dim);
                     } else if (wo_use_fp8(il)) {
                         launch_fp32_to_fp8_rows(rs.stream, rs.d_attn_out, (uint8_t *)rs.d_x_f16, rs.d_x_fp8_sc, n_tokens, q_dim);
-                    } else if (!use_fp8x && ((base_chunk & 127) == 0) && ((q_dim & 31) == 0)) {
+                    } else if (!use_fp8x && f16x_tiles && ((base_chunk & 127) == 0) && ((q_dim & 31) == 0)) {
                         launch_fp32_to_f16_tiled(rs.stream, rs.d_attn_out, rs.d_x_f16, n_tokens, q_dim);
                     } else {
                         launch_fp32_to_f16(rs.stream, rs.d_attn_out, rs.d_x_f16, (int64_t)n_tokens * q_dim);
@@ -1322,7 +1578,7 @@ int EngineImpl::forward(
                             const uint8_t * x_q8_c = (const uint8_t *)rs.d_x_f16 + (size_t)mo * q_dim;
                             linear_dispatch(rs.stream, true, dl.wo, rs.d_attn_out, nullptr, d_proj_c, mc, nullptr, x_q8_c, rs.d_x_fp8_sc + mo);
                         } else {
-                            const bool wo_tiled = !use_fp8x && ((base_chunk & 127) == 0) && ((q_dim & 31) == 0);
+                            const bool wo_tiled = !use_fp8x && f16x_tiles && ((base_chunk & 127) == 0) && ((q_dim & 31) == 0);
                             const uint16_t * x_q_c = rs.d_x_f16 + (size_t)mo * q_dim;
                             linear_dispatch(rs.stream, true, dl.wo, rs.d_attn_out, nullptr, d_proj_c, mc, x_q_c, nullptr, nullptr, wo_tiled, use_f16_swizzle);
                         }
@@ -1576,7 +1832,7 @@ int EngineImpl::forward(
                 }
                 stamp(r, lb + 2); // end Attn
                 const bool l_wo_fp8 = wo_use_fp8(il);
-                const bool l_wo_tiled = use_f16x && !use_fp8x && !l_wo_fp8 && ((q_dim & 31) == 0);
+                const bool l_wo_tiled = use_f16x && !use_fp8x && f16x_tiles && !l_wo_fp8 && ((q_dim & 31) == 0);
                 if (l_wo_fp8) {
                     launch_fp32_to_fp8_rows(rs.stream, rs.d_attn_out, (uint8_t *)rs.d_x_f16, rs.d_x_fp8_sc, n_tokens, q_dim);
                 } else if (use_f16x) {

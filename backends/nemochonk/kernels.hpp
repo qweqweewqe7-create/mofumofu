@@ -97,14 +97,14 @@ void launch_bf16_linear(
     bool add_to_y = false);
 
 // Fused multi-matrix BF16 GEMV for M=1 decode (up to 6 projections sharing one X vector -> 1 launch!)
-enum class DenseKind : uint32_t { BF16, Q8 };
+enum class DenseKind : uint32_t { BF16, Q8, Blocks }; // Blocks: dense_blocks.hpp
 
 struct alignas(16) DenseView {
     const void* data = nullptr;
     const void* scale = nullptr;
     int32_t N = 0, K = 0;
     DenseKind kind = DenseKind::BF16;
-    uint32_t reserved = 0;
+    uint32_t format = 0; // Of Blocks.
 };
 
 struct alignas(16) Proj {

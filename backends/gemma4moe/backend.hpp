@@ -37,6 +37,7 @@ struct Options {
     bool elastic_kv = true;          // lend unused global KV to cold experts (MOFU_G4MOE_ELASTIC_KV=0 disables)
     bool compact_logits = true;      // GPU-compacted candidate transfer for temp > 0 (MOFU_G4MOE_COMPACT_LOGITS=0 disables)
     std::vector<std::uint32_t> cpu_set; // optional CPU affinity hint (planner format), unused when empty
+    std::shared_ptr<const rdna4::AutotuneConfig> autotune; // --autotune / --reproducible; null: the default kernels
 };
 inline constexpr Bytes kDefaultReserve = 768 * kMiB;
 
@@ -57,6 +58,7 @@ public:
     // out[m] = sum over the token's CPU experts (k order) of wts[m][k] * expert(pre2[m]); returns false when none ran.
     // ids / wts come from the GPU router (wts already include the per-expert down scale).
     bool run(int layer, int M, const float* pre2, const int* ids, const float* wts, float* out);
+    std::size_t last_routes() const { return jobs_.size(); } // Those that the last run() computed.
 
 private:
     struct Expert {
@@ -131,6 +133,8 @@ public:
                               float* /*logits_all*/, std::int32_t* /*argmax_all*/,
                               std::span<const float>* /*staged*/ = nullptr) {}
     virtual void commit_verify(int /*new_kv_max_pos*/, int /*accepted_row*/) {}
+    // Routes of steps of up to kMaxDecodeRows rows since the engine was created. Host counters only.
+    virtual rdna4::ExpertCacheStats expert_cache_stats() const { return {}; }
 };
 
 } // namespace g4moe

@@ -10,6 +10,10 @@
 #include <span>
 #include <vector>
 
+namespace rdna4 {
+struct AutotuneConfig;
+}
+
 namespace qx {
 struct Options {
     int device = 0;
@@ -25,6 +29,9 @@ struct Options {
                                               // The rest is read from the file.
     int peer = -1;                            // A second GPU for experts.
     rdna4::Bytes peer_reserve = 3072 * rdna4::MiB; // VRAM to leave free there.
+    // --autotune and --reproducible (prefill_tune.hpp): the kernels of the prefill products, chosen before the first batch.
+    // Null: those the MOFU_QWEN4_* switches leave, and nothing is measured.
+    std::shared_ptr<const rdna4::AutotuneConfig> autotune;
     // Receives the experts of each step, [layers][tokens][top].
     std::function<void(std::span<const std::int32_t>)> routes;
     // Tests: GPU milliseconds of each stage of a step.

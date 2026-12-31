@@ -1,4 +1,4 @@
-// Shared RDNA 4 (gfx1200 / gfx1201) FITQ 1.0 linear algebra kernels (t2/t4/t5/t6 packed and plain8).
+// Shared RDNA 4 (gfx1200 / gfx1201) FITQ 1.0 linear algebra kernels (t2 to t6 packed, and plain8).
 // Layout and decode constants from Morrowmake/fitq FORMAT.md v1.0.5 (Copyright 2026 Morrowmake, Apache-2.0).
 #include <rdna4/fitq_kernels.hpp>
 #include <stdexcept>
@@ -16,18 +16,53 @@ __device__ __forceinline__ float fp16_to_f32(std::uint16_t h) {
     return static_cast<float>(__builtin_bit_cast(_Float16, h));
 }
 
+// Bits of a weight, the template parameter B: 2 (t2), 3 (t3), 4 (t4), 5 (t5), 6 (t6), 8 (plain8) and kT3p5 for 3.5.
+constexpr int kT3p5 = 35;
+// Words of a tile of 16 rows and 16 weights.
+template<int B> constexpr int kTile = B == kT3p5 ? 28 : 8 * B;
+
+// The low 32 bits of hi:lo >> shift, shift 0..31.
+__device__ __forceinline__ unsigned align_bits(unsigned hi, unsigned lo, int shift) {
+#ifdef __HIP_DEVICE_COMPILE__
+    return __builtin_amdgcn_alignbit(hi, lo, shift);
+#else
+    return unsigned(((std::uint64_t(hi) << 32) | lo) >> (shift & 31));
+#endif
+}
+
+// A tile is a ring of 64 steps of four weights, four steps a row. A step takes its weights from the last 32 bits (t3p5: 24)
+// of the ring up to its own end. from_above(v, u) gives what row - 1 passes: v of its lane, or u() if every lane loads it.
+template<int B, typename Above>
+__device__ __forceinline__ Fit4 fit_windows(const unsigned* p, int row, Above&& from_above) {
+    if constexpr (B == 3) { // Two rows share three words.
+        const int odd = row & 1, at = 3 * (row >> 1) + odd;
+        unsigned v[2];
+        __builtin_memcpy(v, p + at, sizeof v);
+        const unsigned u = from_above(v[odd], [&] { return p[at ? at - 1 : 23]; });
+        return {align_bits(u, v[0], odd ? 4 : 20), align_bits(odd ? v[0] : u, v[odd], odd ? 24 : 8),
+                align_bits(v[0], v[1], odd ? 12 : 28), align_bits(v[0], v[1], odd ? 0 : 16)};
+    } else if constexpr (B == kT3p5) { // 24 bits a row.
+        const auto own = [&](int r) {
+            const int at = (3 * r + 2) >> 2;
+            return align_bits(p[at ? at - 1 : 0], p[at], 8 * (r + 1) & 31);
+        };
+        const unsigned cur = own(row), prev = from_above(cur, [&] { return own((row + 15) & 15); });
+        const unsigned hi = prev >> 8, lo = (prev << 24) | (cur & 0xffffffu);
+        return Fit4{align_bits(hi, lo, 18), align_bits(hi, lo, 12), align_bits(hi, lo, 6), lo} & 0xffffffu;
+    } else {
+        const unsigned cur = p[row], prev = from_above(cur, [&] { return p[(row + 15) & 15]; });
+        return {(prev << 8) | (cur >> 24), (prev << 16) | (cur >> 16), (prev << 24) | (cur >> 8), cur};
+    }
+}
 template<int B>
-__device__ __forceinline__ Fit4 fit_decode_shfl(const unsigned* p, int row, int shfl_base) {
-    const unsigned cur = p[row];
-    const unsigned prev = __shfl(cur, shfl_base | ((row + 15) & 15), 32);
-    const Fit4 x = {(prev << 8) | (cur >> 24), (prev << 16) | (cur >> 16), (prev << 24) | (cur >> 8), cur};
-    if constexpr (B == 2) {
+__device__ __forceinline__ Fit4 fit_values(const unsigned* p, int row, Fit4 x) {
+    if constexpr (B == 2 || B == 3) {
         const Fit4 r1 = x * Fit4{0x229C08B7u, 0x1721C301u, 0x1CBE79B1u, 0xEF93FDEDu};
         return r1 + (r1 & 0x87878787u) * 0x11u;
     } else {
-        const unsigned* f = p + 16;
+        const unsigned* f = p + (B == kT3p5 ? 12 : 16);
         Fit4 fine;
-        if constexpr (B == 4) {
+        if constexpr (B == 4 || B == kT3p5) {
             const unsigned u = f[row];
             fine = Fit4{u, u >> 2, u >> 4, u >> 6} & 0x03030303u;
         } else if constexpr (B == 5) {
@@ -45,44 +80,22 @@ __device__ __forceinline__ Fit4 fit_decode_shfl(const unsigned* p, int row, int 
             fine = Fit4{u, u >> 4, v, v >> 4} & 0x0f0f0f0fu;
         }
         const Fit4 a = x * Fit4{0xA4B0A0D3u, 0x56A38BFBu, 0x67BC822Du, 0xED744423u};
-        const Fit4 b = x * Fit4{0xCA260199u, 0xE0A3BAE7u, 0x30541CA5u, 0x6764AA37u};
-        const Fit4 coarse = (a & 0x0f0f0f0fu) + ((a >> 4) & 0x0f0f0f0fu) + (b & 0x0f0f0f0fu);
-        return coarse * (B == 4 ? 1u : 4u) + fine * (B == 4 ? 4u : B == 5 ? 7u : 3u);
+        Fit4 coarse = (a & 0x0f0f0f0fu) + ((a >> 4) & 0x0f0f0f0fu);
+        if constexpr (B != kT3p5) coarse += (x * Fit4{0xCA260199u, 0xE0A3BAE7u, 0x30541CA5u, 0x6764AA37u}) & 0x0f0f0f0fu;
+        constexpr bool kFour = B == 4 || B == kT3p5;
+        return coarse * (kFour ? 1u : 4u) + fine * (kFour ? 4u : B == 5 ? 7u : 3u);
     }
 }
 
+// Sixteen weights of a row. Lanes base .. base + 15 of a wave hold the rows of one tile.
+template<int B>
+__device__ __forceinline__ Fit4 fit_decode_shfl(const unsigned* p, int row, int base) {
+    return fit_values<B>(p, row, fit_windows<B>(p, row, [&](unsigned v, auto&&) { return __shfl(v, base | ((row + 15) & 15), 32); }));
+}
+// The same without the other lanes.
 template<int B>
 __device__ __forceinline__ Fit4 fit_decode(const unsigned* p, int row) {
-    const unsigned prev = p[(row + 15) & 15], cur = p[row];
-    const Fit4 x = {(prev << 8) | (cur >> 24), (prev << 16) | (cur >> 16), (prev << 24) | (cur >> 8), cur};
-    if constexpr (B == 2) {
-        const Fit4 r1 = x * Fit4{0x229C08B7u, 0x1721C301u, 0x1CBE79B1u, 0xEF93FDEDu};
-        return r1 + (r1 & 0x87878787u) * 0x11u;
-    } else {
-        const unsigned* f = p + 16;
-        Fit4 fine;
-        if constexpr (B == 4) {
-            const unsigned u = f[row];
-            fine = Fit4{u, u >> 2, u >> 4, u >> 6} & 0x03030303u;
-        } else if constexpr (B == 5) {
-            const unsigned* g = f + 3 * (row >> 1);
-            const unsigned a = g[0], b = g[1], c = g[2];
-            if (row & 1) {
-                fine = Fit4{c, c >> 3, ((a >> 6) & 0x03030303u) | ((b >> 4) & 0x04040404u),
-                            ((b >> 7) & 0x01010101u) | ((c >> 5) & 0x06060606u)};
-            } else {
-                fine = Fit4{a, a >> 3, b, b >> 3};
-            }
-            fine &= 0x07070707u;
-        } else {
-            const unsigned u = f[2 * row], v = f[2 * row + 1];
-            fine = Fit4{u, u >> 4, v, v >> 4} & 0x0f0f0f0fu;
-        }
-        const Fit4 a = x * Fit4{0xA4B0A0D3u, 0x56A38BFBu, 0x67BC822Du, 0xED744423u};
-        const Fit4 b = x * Fit4{0xCA260199u, 0xE0A3BAE7u, 0x30541CA5u, 0x6764AA37u};
-        const Fit4 coarse = (a & 0x0f0f0f0fu) + ((a >> 4) & 0x0f0f0f0fu) + (b & 0x0f0f0f0fu);
-        return coarse * (B == 4 ? 1u : 4u) + fine * (B == 4 ? 4u : B == 5 ? 7u : 3u);
-    }
+    return fit_values<B>(p, row, fit_windows<B>(p, row, [](unsigned, auto&& load) { return load(); }));
 }
 
 __device__ __forceinline__ float fit_sign(const std::uint8_t* s, int i) {
@@ -375,7 +388,7 @@ __global__ __launch_bounds__(KSplit * 16) void k_fit_mv(const unsigned* __restri
     int acc[M] = {};
     __shared__ int partial[M][KSplit * 16];
     for (int k = lane; k < tiles; k += KSplit) {
-        const Fit4 vals = fit_decode_shfl<B>(p + (std::size_t(blockIdx.x) * tiles + k) * (8 * B), row, tid & 16);
+        const Fit4 vals = fit_decode_shfl<B>(p + (std::size_t(blockIdx.x) * tiles + k) * kTile<B>, row, tid & 16);
 #pragma unroll
         for (int m = 0; m < M; ++m) {
             const Fit4 act = x[std::size_t(m) * tiles + k];
@@ -433,7 +446,7 @@ __global__ __launch_bounds__(KSplit * 16) void k_fit_mv_multi(MultiMvArgs a, con
     int acc[M] = {};
     __shared__ int partial[M][KSplit * 16];
     for (int k = lane; k < tiles; k += KSplit) {
-        const Fit4 vals = fit_decode_shfl<B>(p + (std::size_t(local_bx) * tiles + k) * (8 * B), row, tid & 16);
+        const Fit4 vals = fit_decode_shfl<B>(p + (std::size_t(local_bx) * tiles + k) * kTile<B>, row, tid & 16);
 #pragma unroll
         for (int m = 0; m < M; ++m) {
             const Fit4 act = x[std::size_t(m) * tiles + k];
@@ -483,7 +496,7 @@ __global__ __launch_bounds__(KSplit * 16) void k_fit_mv_swiglu(const unsigned* _
     int acc_u[M] = {};
     __shared__ int partial[M][KSplit * 16];
     for (int k = lane; k < tiles; k += KSplit) {
-        const std::size_t off = (base + k) * (8 * B);
+        const std::size_t off = (base + k) * kTile<B>;
         const Fit4 wg = fit_decode_shfl<B>(p_gate + off, row, tid & 16);
         const Fit4 wu = fit_decode_shfl<B>(p_up + off, row, tid & 16);
 #pragma unroll
@@ -561,7 +574,7 @@ __global__ __launch_bounds__(KSplit * 16) void k_fit_mv_pair(const unsigned* __r
     int acc_u[M] = {};
     __shared__ int partial[M][KSplit * 16];
     for (int k = lane; k < tiles; k += KSplit) {
-        const std::size_t off = (base + k) * (8 * B);
+        const std::size_t off = (base + k) * kTile<B>;
         const Fit4 wg = fit_decode_shfl<B>(p_gate + off, row, tid & 16);
         const Fit4 wu = fit_decode_shfl<B>(p_up + off, row, tid & 16);
 #pragma unroll
@@ -678,7 +691,7 @@ __global__ __launch_bounds__(32) void k_fit_mm_small(const unsigned* __restrict_
         if constexpr (B == 8) {
             weight = (n < N) ? reinterpret_cast<const Fit2*>(p)[std::size_t(n) * (K / 8) + k * 2 + h] : Fit2{0, 0};
         } else {
-            const Fit4 a = fit_decode<B>(p + (std::size_t(blockIdx.x) * tiles + k) * (8 * B), i);
+            const Fit4 a = fit_decode<B>(p + (std::size_t(blockIdx.x) * tiles + k) * kTile<B>, i);
             weight = Fit2{int(a[2 * h]), int(a[2 * h + 1])};
         }
 #pragma unroll
@@ -718,7 +731,7 @@ __global__ __launch_bounds__(32 * WN) void k_fit_mm(const unsigned* __restrict__
     const int tiles = K / 16;
     Fit8 acc0[TM] = {}, acc1[TM] = {};
     const bool has_tile = (n_tile < total_n_tiles);
-    const unsigned* p_tile = has_tile ? (p + std::size_t(n_tile) * tiles * (8 * B)) : nullptr;
+    const unsigned* p_tile = has_tile ? (p + std::size_t(n_tile) * tiles * kTile<B>) : nullptr;
 #pragma unroll 2
     for (int k = 0; k < tiles; ++k) {
         // Hoist activation loads BEFORE weight decode so global loads overlap with decode VALU!
@@ -734,7 +747,7 @@ __global__ __launch_bounds__(32 * WN) void k_fit_mm(const unsigned* __restrict__
             weight0 = (n0 < N) ? p2[std::size_t(n0) * (K / 8) + k * 2 + h] : Fit2{0, 0};
             weight1 = (n1 < N) ? p2[std::size_t(n1) * (K / 8) + k * 2 + h] : Fit2{0, 0};
         } else {
-            const Fit4 w = has_tile ? fit_decode_shfl<B>(p_tile + std::size_t(k) * (8 * B), i, h << 4)
+            const Fit4 w = has_tile ? fit_decode_shfl<B>(p_tile + std::size_t(k) * kTile<B>, i, h << 4)
                                     : Fit4{0u, 0u, 0u, 0u};
             const unsigned send0 = h ? w[0] : w[2];
             const unsigned send1 = h ? w[1] : w[3];
@@ -784,13 +797,13 @@ __global__ __launch_bounds__(128) void k_fit_mm_coop8(const unsigned* __restrict
     const int m0 = blockIdx.y * (TM * 64) + wave * (TM * 16);
     const int tiles = K / 16;
     const bool has_tile = (n_tile < total_n_tiles);
-    const unsigned* p_tile = has_tile ? (p + std::size_t(n_tile) * tiles * (8 * B)) : nullptr;
+    const unsigned* p_tile = has_tile ? (p + std::size_t(n_tile) * tiles * kTile<B>) : nullptr;
 
     auto decode_stage = [&](int buf, int k0) __attribute__((always_inline)) {
 #pragma unroll
         for (int u = 0; u < 2; ++u) {
             const int ks = u * 4 + wave;
-            const Fit4 w = has_tile ? fit_decode_shfl<B>(p_tile + std::size_t(k0 + ks) * (8 * B), i, h << 4)
+            const Fit4 w = has_tile ? fit_decode_shfl<B>(p_tile + std::size_t(k0 + ks) * kTile<B>, i, h << 4)
                                     : Fit4{0u, 0u, 0u, 0u};
             const unsigned send0 = h ? w[0] : w[2];
             const unsigned send1 = h ? w[1] : w[3];
@@ -871,15 +884,15 @@ __global__ __launch_bounds__(128) void k_fit_mm_coop8_swiglu(const unsigned* __r
     const int m0 = blockIdx.y * (TM * 64) + wave * (TM * 16);
     const int tiles = K / 16;
     const bool has_tile = (n_tile < total_n_tiles);
-    const unsigned* pg_tile = has_tile ? (p_gate + std::size_t(n_tile) * tiles * (8 * B)) : nullptr;
-    const unsigned* pu_tile = has_tile ? (p_up + std::size_t(n_tile) * tiles * (8 * B)) : nullptr;
+    const unsigned* pg_tile = has_tile ? (p_gate + std::size_t(n_tile) * tiles * kTile<B>) : nullptr;
+    const unsigned* pu_tile = has_tile ? (p_up + std::size_t(n_tile) * tiles * kTile<B>) : nullptr;
 
     Fit8 ag0[TM] = {}, ag1[TM] = {}, au0[TM] = {}, au1[TM] = {};
     for (int k0 = 0; k0 < tiles; k0 += 8) {
 #pragma unroll
         for (int u = 0; u < 2; ++u) {
             const int ks = u * 4 + wave;
-            const std::size_t off = std::size_t(k0 + ks) * (8 * B);
+            const std::size_t off = std::size_t(k0 + ks) * kTile<B>;
             const Fit4 wg = has_tile ? fit_decode_shfl<B>(pg_tile + off, i, h << 4) : Fit4{0u, 0u, 0u, 0u};
             const unsigned g_s0 = h ? wg[0] : wg[2], g_s1 = h ? wg[1] : wg[3];
             const unsigned g_r0 = __shfl_xor(g_s0, 16, 32), g_r1 = __shfl_xor(g_s1, 16, 32);
@@ -968,7 +981,7 @@ __global__ __launch_bounds__(32) void k_fit_mm_small_swiglu(const unsigned* __re
             const int m = m0 + 16 * j + i;
             act[j] = x[(std::size_t(k) * M + (m < M ? m : 0)) * 2 + h];
         }
-        const std::size_t off = (std::size_t(blockIdx.x) * tiles + k) * (8 * B);
+        const std::size_t off = (std::size_t(blockIdx.x) * tiles + k) * kTile<B>;
         const Fit4 wg = fit_decode_shfl<B>(p_gate + off, i, h << 4);
         const Fit4 wu = fit_decode_shfl<B>(p_up + off, i, h << 4);
         const Fit2 g2{int(wg[2 * h]), int(wg[2 * h + 1])};
@@ -1211,6 +1224,8 @@ void linear_prepared(hipStream_t stream, const MatrixDesc& W, const PreparedActi
         throw std::invalid_argument("FITQ linear_prepared: bad matrix rows");
     switch (W.bits) {
         case 2: launch_matmul<2>(stream, W, act, y); break;
+        case 3: launch_matmul<3>(stream, W, act, y); break;
+        case kT3p5: launch_matmul<kT3p5>(stream, W, act, y); break;
         case 4: launch_matmul<4>(stream, W, act, y); break;
         case 5: launch_matmul<5>(stream, W, act, y); break;
         case 6: launch_matmul<6>(stream, W, act, y); break;
@@ -1233,7 +1248,7 @@ void linear_prepared_multi(hipStream_t stream, const OutputPart* parts, int coun
         return;
     }
     const int bits = parts[0].w.bits;
-    bool can_fuse = (bits == 2 || bits == 4 || bits == 5 || bits == 6);
+    bool can_fuse = bits != 8;
     MultiMvArgs a{};
     MultiHadOutArgs ha{};
     a.count = count;
@@ -1267,6 +1282,8 @@ void linear_prepared_multi(hipStream_t stream, const OutputPart* parts, int coun
     }
     switch (bits) {
         case 2: launch_mv_multi<2>(stream, a, act); break;
+        case 3: launch_mv_multi<3>(stream, a, act); break;
+        case kT3p5: launch_mv_multi<kT3p5>(stream, a, act); break;
         case 4: launch_mv_multi<4>(stream, a, act); break;
         case 5: launch_mv_multi<5>(stream, a, act); break;
         case 6: launch_mv_multi<6>(stream, a, act); break;
@@ -1286,6 +1303,8 @@ void linear_swiglu_prepared(hipStream_t stream, const MatrixDesc& gate, const Ma
         throw std::invalid_argument("FITQ linear_swiglu_prepared: incompatible gate/up matrices");
     switch (gate.bits) {
         case 2: launch_swiglu_matmul<2>(stream, gate, up, act, y, up_tmp); break;
+        case 3: launch_swiglu_matmul<3>(stream, gate, up, act, y, up_tmp); break;
+        case kT3p5: launch_swiglu_matmul<kT3p5>(stream, gate, up, act, y, up_tmp); break;
         case 4: launch_swiglu_matmul<4>(stream, gate, up, act, y, up_tmp); break;
         case 5: launch_swiglu_matmul<5>(stream, gate, up, act, y, up_tmp); break;
         case 6: launch_swiglu_matmul<6>(stream, gate, up, act, y, up_tmp); break;

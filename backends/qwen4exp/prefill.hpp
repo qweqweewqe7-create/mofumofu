@@ -1,19 +1,10 @@
 #pragma once
 // Kernels for long inputs. Activations are FP16 rows and matrices run on the WMMA units.
 #include "kernels.hpp"
+#include "prefill_tune.hpp"
 
 namespace qx {
-// Kernels the batches use. fast: kernels that give the same results bit for bit, only faster (MOFU_QWEN4_FAST_PREFILL=0
-// turns them off).
-// fp8: products in eight bits at twice the FP16 rate (MOFU_QWEN4_FP8=0: all in FP16, as before). The mixers in FP8 E4M3,
-// the dense products (but those of the delta rule's gates, the router, keys, values and the indexer) in INT8 with the int8
-// weights as they are (int8; MOFU_QWEN4_INT8=0: in FP8, which rounds the weights again: faster, less exact). fp8_experts:
-// the routed and shared experts in FP8, in tiles of 128 routes (MOFU_QWEN4_FP8_EXPERTS=0: FP16).
-struct PrefillMode {
-    bool fast = true;
-    bool fp8 = true, int8 = true, fp8_experts = true;
-    bool eight() const { return fp8 || int8 || fp8_experts; }
-};
+// PrefillMode (prefill_tune.hpp): the kernels the batches use.
 PrefillMode prefill_mode_from_env(); // Read once per engine load.
 
 // Rows in FP8 E4M3 for the products at twice the FP16 rate: q [rows][stride] codes, scale [rows][k / 256], value = code *

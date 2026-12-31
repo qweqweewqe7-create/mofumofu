@@ -30,7 +30,7 @@ namespace {
     "line " + std::to_string(__LINE__) + ": " #__VA_ARGS__); } while (false)
 
 constexpr Bytes GiB = 1024 * MiB;
-enum : std::uint32_t { F32 = 0, F16 = 1, Q3_K = 11, Q4_K = 12, Q5_K = 13, Q6_K = 14, Q8_0 = 8, IQ4_XS = 23 };
+enum : std::uint32_t { F32 = 0, F16 = 1, NVFP4 = 40, Q4_K = 12, Q5_K = 13, Q6_K = 14, Q8_0 = 8, IQ4_XS = 23 };
 
 bool near(double a, double b, double relative = 1e-4, double absolute = 1e-5) {
     return std::isfinite(a) && std::fabs(a - b) <= absolute + relative * std::fabs(b);
@@ -607,7 +607,7 @@ void manifest_tests() {
     REQUIRE(broken([](WeightIndex&) {}).empty() && broken([](WeightIndex&) {}, shape_35b).empty());
     REQUIRE(has(broken([&](WeightIndex& w) { at(w, "blk.5.ssm_a").name = "blk.5.ssm_b"; }), "missing tensor blk.5.ssm_a"));
     REQUIRE(has(broken([&](WeightIndex& w) { at(w, "blk.7.attn_k.weight").dimensions[1] = 512; }), "blk.7.attn_k.weight is [4096, 512], expected [4096, 1024]"));
-    REQUIRE(has(broken([&](WeightIndex& w) { at(w, "blk.0.ffn_up.weight").type = Q3_K; }), "blk.0.ffn_up.weight has the unsupported GGML type 11"));
+    REQUIRE(has(broken([&](WeightIndex& w) { at(w, "blk.0.ffn_up.weight").type = NVFP4; }), "blk.0.ffn_up.weight has the unsupported GGML type 40"));
     REQUIRE(has(broken([&](WeightIndex& w) { at(w, "blk.0.ffn_up.weight").bytes -= 4; }), "wrong byte count"));
     REQUIRE(has(broken([&](WeightIndex& w) { at(w, "blk.0.ssm_conv1d.weight").type = Q8_0; }), "blk.0.ssm_conv1d.weight"));
     REQUIRE(has(broken([](WeightIndex& w) { w.tensors.push_back({"blk.0.attn_qkv.bias", 0, 0, {8192}, 0, 32768}); }), "unexpected tensor blk.0.attn_qkv.bias"));
@@ -777,7 +777,7 @@ void plan_tests() {
 
     // What does not work says why.
     auto w = index_35b();
-    std::ranges::find(w.tensors, "blk.3.ffn_up_exps.weight", &Tensor::name)->type = Q3_K;
+    std::ranges::find(w.tensors, "blk.3.ffn_up_exps.weight", &Tensor::name)->type = NVFP4;
     auto p = make_plan(h, nullptr, w, u);
     REQUIRE(!p.runnable && p.shortfall && has(p.rationale.back(), "blk.3.ffn_up_exps.weight"));
     REQUIRE(!make_plan(pc(64, {}), nullptr, index_9b(), u).runnable);

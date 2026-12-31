@@ -1,6 +1,6 @@
 #include <rdna4/plan.hpp>
 
-#include "../backends/gemma4moe/budget.hpp"
+#include "../backends/gemma4moe/weights.hpp"
 
 #include <algorithm>
 #include <charconv>
@@ -62,7 +62,7 @@ ModelNeeds needs_gemma(const WeightIndex& w) {
     n.active = w.model.active;
     n.dense = w.bytes;
     if (detail::gemma_a4b(w.model)) {
-        const auto cfg = g4moe::default_a4b_config();
+        const auto cfg = g4moe::a4b_config(w);
         for (const auto& t : w.tensors) detail::count_expert_tensor(n, t, n.experts_per_layer);
         // Size-only indexes (no tensor directory) assume the Q4_0 expert geometry of the GGUF release.
         if (!n.experts && w.tensors.empty())

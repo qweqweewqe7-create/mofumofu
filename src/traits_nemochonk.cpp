@@ -1,6 +1,7 @@
 #include <rdna4/plan.hpp>
 
 #include "../backends/muse_glimmer/kv_q8.hpp"
+#include "../backends/nemochonk/readable.hpp"
 
 #include <cstdlib>
 
@@ -12,8 +13,8 @@ ModelNeeds needs_nemochonk(const WeightIndex& w) {
     n.experts_per_layer = w.model.experts ? w.model.experts : 512u;
     n.active = w.model.active ? w.model.active : 10u;
 
-    // Classify tensors: token_embd stays mmap'd on CPU (1.50 GiB), MXFP4 routed experts stay mmap'd
-    // with hot VRAM cache; all other BF16/F32 dense weights live on primary GPU (~11.08 GiB).
+    // Classify tensors: token_embd stays mmap'd on CPU (1.50 GiB as BF16), routed experts stay mmap'd with hot VRAM cache; all
+    // other weights live on primary GPU (~11.08 GiB), matrices as BF16 or packed from it whatever the file has.
     for (const auto& t : w.tensors) {
         if (t.name == "token_embd.weight") {
             n.mapped += t.bytes;
@@ -22,7 +23,9 @@ ModelNeeds needs_nemochonk(const WeightIndex& w) {
             n.experts += t.bytes;
             n.mapped += t.bytes;
         } else {
-            n.dense += t.bytes;
+            Bytes count = 1;
+            for (const auto d : t.dimensions) count *= d;
+            n.dense += t.dimensions.empty() ? t.bytes : count * (t.type == 0 || t.dimensions.size() < 2 ? 4 : 2);
         }
     }
     if (!n.dense && w.bytes) {
@@ -31,7 +34,8 @@ ModelNeeds needs_nemochonk(const WeightIndex& w) {
         n.experts = Bytes(42456) * MiB;        // ~41.46 GiB MXFP4 routed experts
         n.mapped = n.experts + Bytes(1536) * MiB;
     }
-    n.per_expert = Bytes(3342336); // 2 * (4096 * 24 * 17) = 3,342,336 B (3.1875 MiB)
+    const auto files = nc::expert_files(w, n.experts_per_layer);
+    n.per_expert = files.blocks ? files.record : Bytes(3342336); // MXFP4: 2 * (4096 * 24 * 17) = 3,342,336 B (3.1875 MiB)
     n.max_expert = n.per_expert;
     // 8 MQA layers * (K + V of 256 values + 128 * 2 B indexer K): 6,400 B/tok with the default Q8_0 K/V,
     // 10,240 B/tok in FP16 (MOFU_NEMO_KV_Q8=0 or MOFU_NEMO_EXACT=1).

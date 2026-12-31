@@ -1,3 +1,4 @@
+#include "kernels_blocks.hpp"
 #include "kernels_fast.hpp"
 
 #include <hip/hip_runtime.h>
@@ -4720,7 +4721,9 @@ bool launch_gemm_wmma_q8_1_fast(
             k_gemm_wmma_q32<true><<<grid64, block128, 0, stream>>>(W, X_q8, Y, M, N, K);
             return true;
         default:
-            return false;
+            if (!reads_blocks(wtype, K)) return false;
+            launch_block_tiles(stream, wtype, W, X_q8, Y, M, N, K);
+            return true;
     }
 }
 
@@ -5470,7 +5473,9 @@ bool launch_gemm_wmma_f16x_fast(
                 (const block_q6_K *)W, (const _Float16 *)X_f16, Y, M, N, K, x_tiled, swizzle);
             return true;
         default:
-            return false;
+            if (x_tiled || swizzle || !reads_blocks(wtype, K)) return false;
+            launch_block_tiles(stream, wtype, W, X_f16, Y, M, N, K);
+            return true;
     }
 }
 
@@ -6330,9 +6335,13 @@ bool launch_gemv_q8_1_fast(
         case GGMLType::Q6_K: DISPATCH_M(k_gemv_q6_K_sdot4, block_q6_K);
         case GGMLType::Q4_0: DISPATCH_M(k_gemv_q4_0_sdot4, block_q4_0);
         case GGMLType::Q8_0: DISPATCH_M(k_gemv_q8_0_sdot4, block_q8_0);
-        default: return false;
+        default: break;
     }
 #undef DISPATCH_M
+    if (!reads_blocks(wtype, K)) return false;
+    const BlockMatrix one{wtype, W, N, Y};
+    launch_block_rows(stream, &one, 1, X_q8, M, K);
+    return true;
 }
 
 bool launch_gemv_multi_q8_1_fast(
@@ -6341,7 +6350,13 @@ bool launch_gemv_multi_q8_1_fast(
     const void * W1, int32_t N1, float * Y1,
     const void * W2, int32_t N2, float * Y2,
     const block_q8_1 * X_q8, int32_t M, int32_t K) {
-    if (wtype != GGMLType::Q4_K || M <= 0 || M > 4 || N0 <= 0 || N1 <= 0) return false;
+    if (M <= 0 || M > 4 || N0 <= 0 || N1 <= 0) return false;
+    if (wtype != GGMLType::Q4_K) {
+        if (native_blocks(wtype) || !reads_blocks(wtype, K)) return false;
+        const BlockMatrix all[3] = {{wtype, W0, N0, Y0}, {wtype, W1, N1, Y1}, {wtype, W2, N2, Y2}};
+        launch_block_rows(stream, all, W2 ? 3 : 2, X_q8, M, K);
+        return true;
+    }
     const int32_t Ntot = N0 + N1 + N2;
     constexpr int kWarps = 8;
     const dim3 grid((Ntot + kWarps - 1) / kWarps);
@@ -6381,7 +6396,9 @@ bool launch_gemv_gate_up_geglu_q8_1_fast(
             default: return false;
         }
     }
-    return false;
+    if (!reads_blocks(wtype, K)) return false;
+    launch_block_glu(stream, wtype, W_gate, wtype, W_up, X_q8, q8_out, M, N, K, false);
+    return true;
 }
 
 // Decode attention kernel version: G4_FD_VER=1 -> v1 token-serial kernels, default 2 -> WMMA (D512).

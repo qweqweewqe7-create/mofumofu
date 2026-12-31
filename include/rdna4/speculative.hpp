@@ -94,7 +94,8 @@ public:
     virtual Bytes extra_vram_bytes() const { return 0; }
 };
 
-std::unique_ptr<ModelBackend> gemma_planned_backend(GemmaPlan);
+// autotune: InferenceOptions::autotune, null to measure nothing.
+std::unique_ptr<ModelBackend> gemma_planned_backend(GemmaPlan, std::shared_ptr<const AutotuneConfig> autotune = {});
 
 namespace detail {
 inline unsigned accepted_prefix(std::span<const std::int32_t> draft,

@@ -22,7 +22,7 @@ std::string plan_json(const PlacementPlan& p, const HardwareProfile& h, bool cal
     const auto& b=p.budget;
     const auto& n=p.needs;
     j<<"{\"family\":"<<jstr(p.family)<<",\"runnable\":"<<p.runnable<<",\"calibrated\":"<<calibrated
-     <<",\"calibration_lookup_ms\":"<<calibration_ms
+     <<",\"calibration_lookup_ms\":"<<calibration_ms<<",\"autotune\":"<<jstr(autotune_mode_name(p.autotune))
      <<",\"gpu_weights\":"<<p.gpu_weights<<",\"host_weights\":"<<p.host_weights
      <<",\"shortfall\":"<<p.shortfall<<",\"cpu\":{\"isa\":"<<jstr(isa_names[unsigned(p.cpu.isa)])
      <<",\"threads\":"<<p.cpu.threads<<",\"spin_us\":"<<p.cpu.spin_us<<",\"cpu_set\":";
@@ -131,7 +131,12 @@ std::string plan_json(const PlacementPlan& p, const HardwareProfile& h, bool cal
     } else if (const auto* q35=std::get_if<Qwen35Plan>(&p.backend)) {
         j<<plan_json(*q35);
     } else j<<"null";
-    j<<",\"rationale\":[";
+    j<<",\"tensor_types\":{\"signature\":"<<jstr(p.tensor_signature)<<",\"types\":[";
+    for(std::size_t i=0;i<p.tensor_types.size();++i) {
+        const auto& t=p.tensor_types[i];
+        j<<(i?",":"")<<"{\"name\":"<<jstr(t.name)<<",\"id\":"<<t.type<<",\"tensors\":"<<t.tensors<<",\"bytes\":"<<t.bytes<<'}';
+    }
+    j<<"]},\"rationale\":[";
     for(std::size_t i=0;i<p.rationale.size();++i) j<<(i?",":"")<<jstr(p.rationale[i]);
     j<<"]}\n";
     return j.str();

@@ -1,14 +1,17 @@
 #include "kernels.hpp"
 #include "decode_policy.hpp"
 #include "topk_select.hpp"
+#include "dense_blocks.hpp"
 
 #include <hip/hip_fp16.h>
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
+#include <utility>
 
 namespace nc {
 
@@ -610,6 +613,7 @@ __global__ __launch_bounds__(128) void k_dense_gemm_wmma(
 }
 
 void launch_dense(hipStream_t stream, DenseView w, const float* x, float* y, int M, bool add) {
+    if (w.kind == DenseKind::Blocks) return launch_dense_blocks(stream, w, x, y, M, add, 0.f);
     // Verification widths read every weight once. Q8 rows equal the M = 1 kernel's bit for bit.
     if (M >= 2 && M <= kVerifyMax && w.K % 8 == 0) {
         if (w.kind == DenseKind::Q8) launch_dense_rows<true, false>(stream, w, x, y, M, add, 0.f);
@@ -634,6 +638,17 @@ void launch_dense_q8_up_act(hipStream_t stream, DenseView w, const float* x, flo
 
 void launch_dense_multi(hipStream_t stream, Multi multi, const float* x, int M) {
     require_rows(M, "fused projections");
+    // Matrices in the blocks of the file have a kernel of their own, which takes the BF16 ones along.
+    if (std::any_of(multi.p, multi.p + multi.count, [](const Proj& p) { return p.w.kind == DenseKind::Blocks; })) {
+        Multi blocks = multi;
+        blocks.count = 0;
+        const int all = std::exchange(multi.count, 0);
+        for (int i = 0; i < all; ++i) {
+            Multi& to = multi.p[i].w.kind == DenseKind::Q8 ? multi : blocks;
+            to.p[to.count++] = multi.p[i];
+        }
+        launch_dense_blocks_multi(stream, blocks, x, M);
+    }
     if (multi.count <= 0) return;
     uint32_t end4 = 0;
     for (int i = 0; i < multi.count; ++i) {

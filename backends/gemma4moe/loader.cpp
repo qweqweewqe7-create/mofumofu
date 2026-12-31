@@ -1,6 +1,7 @@
 #include "loader.hpp"
 
 #include "../gemma4/gguf.hpp"
+#include "../qwen4exp/readable.hpp"
 
 #include <algorithm>
 #include <cstdlib>
@@ -25,11 +26,13 @@ std::string shape_text(const std::array<std::int64_t, 4>& ne) {
     return s + "]";
 }
 
+constexpr std::uint32_t kMatrix = ~0u; // Any format that the kernels read.
+
 struct Mapper {
     const g4::GGUFFile& f;
     std::string& err;
     Bytes total = 0;
-    std::size_t q4 = 0, f32 = 0;
+    std::size_t q4 = 0, f32 = 0, other = 0;
     std::unordered_set<std::string> mapped;
 
     // Maps a tensor that must exist with the given type and shape (trailing dims default to 1).
@@ -49,18 +52,19 @@ struct Mapper {
             err = name + " has shape " + shape_text(have) + ", expected " + shape_text(want);
             return false;
         }
-        if (std::uint32_t(t->type) != type) {
-            err = name + " has GGML type " + std::to_string(std::uint32_t(t->type)) + ", expected " +
-                  std::to_string(type) + (type == kGgmlQ4_0 ? " (Q4_0; only Q4_0 QAT checkpoints are supported)" : "");
+        const auto have_type = std::uint32_t(t->type);
+        if (type == kMatrix ? !qx::reads_experts(have_type) : have_type != type) {
+            err = name + " has GGML type " + std::to_string(have_type) +
+                  (type == kMatrix ? ", which the kernels do not read" : ", expected " + std::to_string(type));
             return false;
         }
         out.offset = t->abs_offset;
         out.bytes = t->nbytes;
-        out.type = type;
+        out.type = have_type;
         out.ne = want;
         total += t->nbytes;
         mapped.insert(name);
-        (type == kGgmlQ4_0 ? q4 : f32) += 1;
+        ++(have_type == kGgmlQ4_0 ? q4 : have_type == kGgmlF32 ? f32 : other);
         return true;
     }
 };
@@ -154,7 +158,7 @@ bool ModelFile::open(const g4::GGUFFile& f, std::string& err) {
     }
     Mapper m{f, err};
     const std::int64_t E = cfg.n_embd, V = cfg.n_vocab, X = cfg.n_expert, F = cfg.ff, EF = cfg.expert_ff;
-    if (!m.need("token_embd.weight", kGgmlQ4_0, {E, V}, tok_embd) ||
+    if (!m.need("token_embd.weight", kMatrix, {E, V}, tok_embd) ||
         !m.need("output_norm.weight", kGgmlF32, {E}, output_norm) ||
         !m.need("rope_freqs.weight", kGgmlF32, {cfg.head_dim_glb / 2}, rope_freqs))
         return false;
@@ -165,17 +169,17 @@ bool ModelFile::open(const g4::GGUFFile& f, std::string& err) {
         const std::string b = "blk." + std::to_string(il) + ".";
         const std::int64_t Q = cfg.q_dim(il), KV = cfg.kv_dim(il), D = l.head_dim;
         if (!m.need(b + "attn_norm.weight", kGgmlF32, {E}, t.attn_norm) ||
-            !m.need(b + "attn_q.weight", kGgmlQ4_0, {E, Q}, t.wq) ||
-            !m.need(b + "attn_k.weight", kGgmlQ4_0, {E, KV}, t.wk) ||
-            !m.need(b + "attn_v.weight", kGgmlQ4_0, {E, KV}, t.wv, true) ||
+            !m.need(b + "attn_q.weight", kMatrix, {E, Q}, t.wq) ||
+            !m.need(b + "attn_k.weight", kMatrix, {E, KV}, t.wk) ||
+            !m.need(b + "attn_v.weight", kMatrix, {E, KV}, t.wv, true) ||
             !m.need(b + "attn_q_norm.weight", kGgmlF32, {D}, t.q_norm) ||
             !m.need(b + "attn_k_norm.weight", kGgmlF32, {D}, t.k_norm) ||
-            !m.need(b + "attn_output.weight", kGgmlQ4_0, {Q, E}, t.wo) ||
+            !m.need(b + "attn_output.weight", kMatrix, {Q, E}, t.wo) ||
             !m.need(b + "post_attention_norm.weight", kGgmlF32, {E}, t.post_attn_norm) ||
             !m.need(b + "ffn_norm.weight", kGgmlF32, {E}, t.ffn_norm) ||
-            !m.need(b + "ffn_gate.weight", kGgmlQ4_0, {E, F}, t.ffn_gate) ||
-            !m.need(b + "ffn_up.weight", kGgmlQ4_0, {E, F}, t.ffn_up) ||
-            !m.need(b + "ffn_down.weight", kGgmlQ4_0, {F, E}, t.ffn_down) ||
+            !m.need(b + "ffn_gate.weight", kMatrix, {E, F}, t.ffn_gate) ||
+            !m.need(b + "ffn_up.weight", kMatrix, {E, F}, t.ffn_up) ||
+            !m.need(b + "ffn_down.weight", kMatrix, {F, E}, t.ffn_down) ||
             !m.need(b + "post_ffw_norm_1.weight", kGgmlF32, {E}, t.post_ffw_norm_1) ||
             !m.need(b + "pre_ffw_norm_2.weight", kGgmlF32, {E}, t.pre_ffw_norm_2) ||
             !m.need(b + "ffn_gate_inp.weight", kGgmlF32, {E, X}, t.router) ||
@@ -186,15 +190,20 @@ bool ModelFile::open(const g4::GGUFFile& f, std::string& err) {
             !m.need(b + "ffn_down_exps.scale", kGgmlF32, {X}, t.down_scale))
             return false;
         const Bytes experts_before = m.total;
-        if (!m.need(b + "ffn_gate_up_exps.weight", kGgmlQ4_0, {E, 2 * EF, X}, t.gate_up_exps) ||
-            !m.need(b + "ffn_down_exps.weight", kGgmlQ4_0, {EF, E, X}, t.down_exps))
+        if (!m.need(b + "ffn_gate_up_exps.weight", kMatrix, {E, 2 * EF, X}, t.gate_up_exps) ||
+            !m.need(b + "ffn_down_exps.weight", kMatrix, {EF, E, X}, t.down_exps))
             return false;
         expert_bytes += m.total - experts_before;
+        cfg.layers[std::size_t(il)].gate_up_bytes = t.gate_up_exps.bytes / std::size_t(X);
+        cfg.layers[std::size_t(il)].down_bytes = t.down_exps.bytes / std::size_t(X);
         if (bool(t.wv) == l.k_eq_v) {
             err = b + "attn_v presence disagrees with the layer configuration";
             return false;
         }
     }
+    if (std::any_of(layers.begin(), layers.end(), [](const auto& t) {
+            return t.gate_up_exps.type != kGgmlQ4_0 || t.down_exps.type != kGgmlQ4_0;
+        })) cfg.use_expert_bytes();
     tensor_bytes = m.total;
     q4_0_tensors = m.q4;
     f32_tensors = m.f32;

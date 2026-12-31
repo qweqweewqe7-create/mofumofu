@@ -3,6 +3,10 @@
 #include "cpu_pool.hpp"
 #include "kernels.hpp"
 #include "mxfp4_cpu.hpp"
+#include "block_experts.hpp"
+#include "dense_blocks.hpp"
+#include "readable.hpp"
+#include <rdna4/kernels/gguf_rows.hpp>
 #include "prefill_policy.hpp"
 #include "decode_policy.hpp"
 #include "dflash_kernels.hpp"
@@ -11,13 +15,17 @@
 #include "expert_use.hpp"
 #include "host_pages.hpp"
 #include "topk_select.hpp"
+#include "transfer_tune.hpp"
 #include "../gemma4/gguf.hpp"
 
+#include <rdna4/autotuner.hpp>
 #include <rdna4/hardware.hpp>
+#include <rdna4/load_phases.hpp>
 #include <rdna4/prefix_cache.hpp>
 #include <rdna4/speculative.hpp>
 
 #include <hip/hip_runtime.h>
+#include <rdna4/runtime/autotune_timer.hpp>
 #include <rdna4/runtime/device_clear.hpp>
 #include <rdna4/runtime/file_pages.hpp>
 #include <rdna4/runtime/image_batch.hpp>
@@ -527,6 +535,11 @@ struct LayerWeights {
     // Routed MXFP4 experts (mmap host pointers -> zero copy!)
     const block_mxfp4 * host_up_exps = nullptr;   // [512, 4096, 768/32]
     const block_mxfp4 * host_down_exps = nullptr; // [512, 768, 4096/32]
+    // The same matrices as bytes: those of expert e start at e * up_each and e * down_each. Not of MXFP4 blocks if
+    // ModelState::block_experts is set, and then only the block kernels run them.
+    const uint8_t *raw_up = nullptr, *raw_down = nullptr;
+    size_t up_each = 0, down_each = 0;
+    BlockRecord block;
     // Pinned copies [512] of whole experts, null where there is none: up, then down from pinned_down_at on.
     const std::atomic<const uint8_t *> * pinned = nullptr;
     size_t pinned_down_at = 0;
@@ -564,13 +577,24 @@ public:
     }
     const std::atomic<const uint8_t*>* layer(size_t first) const { return at_.data() + first; }
 
-    void pause() noexcept { paused_.fetch_add(1, std::memory_order_release); }
+    void pause() noexcept { paused_.fetch_add(1, std::memory_order_seq_cst); }
     void resume() noexcept {
         if (paused_.fetch_sub(1, std::memory_order_acq_rel) == 1) paused_.notify_all();
+    }
+    // pause(), then wait until no thread is inside a copy or the allocation of a piece: nothing of the background work runs
+    // from here to resume().
+    void pause_and_drain() noexcept {
+        pause();
+        for (int n = busy_.load(std::memory_order_seq_cst); n > 0; n = busy_.load(std::memory_order_seq_cst)) busy_.wait(n, std::memory_order_seq_cst);
     }
     struct PauseGuard {
         PinnedExperts* p = nullptr;
         explicit PauseGuard(PinnedExperts* pe) noexcept : p(pe) { if (p) p->pause(); }
+        // drain: as pause_and_drain().
+        PauseGuard(PinnedExperts* pe, bool drain) noexcept : p(pe) {
+            if (p && drain) p->pause_and_drain();
+            else if (p) p->pause();
+        }
         ~PauseGuard() { if (p) p->resume(); }
         PauseGuard(const PauseGuard&) = delete;
         PauseGuard& operator=(const PauseGuard&) = delete;
@@ -593,6 +617,9 @@ public:
 
 private:
     static constexpr int kThreads = 4;
+    void leave() noexcept {
+        if (busy_.fetch_sub(1, std::memory_order_seq_cst) == 1) busy_.notify_all();
+    }
     // A copy may not cross pieces, so that records of two pieces must never look adjacent.
     static constexpr size_t kPiece = 256 * MiB, kGap = 4096;
 
@@ -650,32 +677,46 @@ private:
                 paused_.wait(p, std::memory_order_acquire);
             }
         };
+        // Work that pause_and_drain() waits for: busy_ is raised before paused_ is read again (both sequentially consistent),
+        // so either the drain sees this thread busy or this thread sees the pause and steps back.
+        auto enter = [&] {
+            for (;;) {
+                wait_unpaused();
+                if (stop_.load(std::memory_order_acquire)) return false;
+                busy_.fetch_add(1, std::memory_order_seq_cst);
+                if (paused_.load(std::memory_order_seq_cst) == 0) return true;
+                leave();
+            }
+        };
         while (!stop_ && !full_ && !failed_) {
-            wait_unpaused();
-            if (stop_ || full_ || failed_) break;
-            const size_t first = next_.fetch_add(each);
-            size_t n = first < ids_.size() ? std::min(each, ids_.size() - first) : 0;
-            if (!n) break;
+            if (!enter()) break;
+            size_t first = 0, n = 0;
             void* piece = nullptr;
-            {
+            const bool more = [&] { // The next piece, allocated inside enter() / leave() like a copy.
+                if (stop_ || full_ || failed_) return false;
+                first = next_.fetch_add(each);
+                n = first < ids_.size() ? std::min(each, ids_.size() - first) : 0;
+                if (!n) return false;
                 std::lock_guard lock(mutex_);
                 // The plan is older than what other programs have taken since. A smaller piece is the last one.
                 const size_t fits = stop_ || full_ || failed_ ? 0 : fit(n);
                 if (fits < n) full_ = true;
                 n = fits;
-                if (!n) break;
+                if (!n) return false;
                 if (hipHostMalloc(&piece, n * record_ + kGap, hipHostMallocPortable) != hipSuccess) {
                     (void)hipGetLastError();
                     full_ = true;
-                    break;
+                    return false;
                 }
                 pieces_.push_back(piece);
                 // Mark this piece's experts claimed under mutex_ so spare_() never trims an expert mid-copy.
                 for (size_t i = 0; i < n; ++i) claimed_[size_t(ids_[first + i])].store(1, std::memory_order_release);
-            }
+                return true;
+            }();
+            leave();
+            if (!more) break;
             for (size_t i = 0; i < n && !stop_; ++i) {
-                wait_unpaused();
-                if (stop_) break;
+                if (!enter()) break;
                 const int id = ids_[first + i];
                 auto* to = static_cast<uint8_t*>(piece) + i * record_;
                 copy_(id, to);
@@ -684,6 +725,7 @@ private:
                 claimed_[size_t(id)].store(2, std::memory_order_release);
                 count_.fetch_add(1, std::memory_order_relaxed);
                 if (pinned_) pinned_(id);
+                leave();
             }
         }
         if (working_.fetch_sub(1) == 1) {
@@ -703,7 +745,7 @@ private:
     Copy copy_;
     ProfileClock::time_point begin_;
     std::atomic<size_t> next_{0}, count_{0};
-    std::atomic<int> working_{0}, paused_{0};
+    std::atomic<int> working_{0}, paused_{0}, busy_{0}; // busy_: threads inside a copy or the allocation of a piece
     std::atomic<bool> stop_{false}, full_{false}, failed_{false}; // stop_: destructor, full_: RAM cap, failed_: device init
     Pinned pinned_;
     Spare spare_;
@@ -725,8 +767,25 @@ struct ModelState {
     NemoConfig cfg;
     std::vector<MappedFile> shards;
 
-    // CPU mmap token_embd [n_vocab, n_embd] BF16 (saves 1.50 GiB VRAM!)
-    const uint16_t * host_tok_embd = nullptr;
+    // CPU mmap token_embd [n_vocab, n_embd] in any format with a CPU decoder (BF16 would take 1.50 GiB of VRAM)
+    const uint8_t * host_tok_embd = nullptr;
+    uint32_t embd_type = 30;
+    size_t embd_row = 0;
+    void embedding(int32_t token, float* to) const {
+        const auto* row = host_tok_embd + size_t(token) * embd_row;
+        if (embd_type == 30)
+            for (int32_t d = 0; d < cfg.n_embd; ++d) to[d] = bf16_to_f32(reinterpret_cast<const uint16_t*>(row)[d]);
+        else (void)rdna4::kernels::decode_row(embd_type, row, to, cfg.n_embd);
+    }
+    void embedding16(int32_t token, uint16_t* to) const {
+        if (embd_type == 30) {
+            std::memcpy(to, host_tok_embd + size_t(token) * embd_row, embd_row);
+            return;
+        }
+        std::vector<float> row(size_t(cfg.n_embd));
+        embedding(token, row.data());
+        for (size_t d = 0; d < row.size(); ++d) to[d] = f32_to_bf16_rne(row[d]);
+    }
 
     // GPU 0 monolithic dense arena
     int dev0 = 0;
@@ -741,6 +800,7 @@ struct ModelState {
     BucketMode bucket = BucketMode::Bf16;
     bool stage2 = true;
     DenseKind dense_kind = DenseKind::Q8;
+    bool dense_blocks = true; // Those that keeps_blocks() names stay as they are in the file.
     std::vector<LayerWeights> layers;
 
     // Hot VRAM MXFP4 expert caches on GPU 0 and optional GPU 1
@@ -749,6 +809,8 @@ struct ModelState {
     size_t up_bytes = 0;
     size_t down_bytes = 0;
     size_t pair_bytes = 0;
+    bool block_experts = false; // Some experts are not MXFP4: slots hold records as in the file (block_experts.hpp).
+    TransferPlan transfer;      // How prompts stream cold experts (transfer_tune.hpp): set at load, before any session.
     // Flat lookup table [n_layers * n_expert] -> (gpu, slot)
     std::vector<ExpertSlotLoc> exp_table;
     ExpertSlotKind zero_prune = ExpertSlotKind::Dense;
@@ -798,31 +860,43 @@ struct ModelState {
         scan.reserve(exp_table.size());
         touched.reserve(size_t(kMovePlaces) + 2 * (kPromotions + kMoves[1]));
         mover = std::make_unique<ExpertMover>(std::array{dev0, dev1}, move_staging, pair_bytes, kMovePlaces, [this](int id, uint8_t* to) {
-            const auto& lw = layers[id / cfg.n_expert];
-            const size_t n_blk = size_t(cfg.n_ff_exp[3]) * (cfg.moe_latent_size / QK_MXFP4), expert = size_t(id % cfg.n_expert);
-            pack_mxfp4_split_plane(to, lw.up_exp(expert, n_blk), n_blk);
-            pack_mxfp4_split_plane(to + up_bytes, lw.down_exp(expert, n_blk), n_blk);
+            pack_slot(id, to);
         });
+    }
+
+    // The weights of an expert as they are in the file.
+    void copy_record(const LayerWeights& lw, size_t expert, uint8_t* to) const {
+        std::memcpy(to, lw.raw_up + expert * lw.up_each, lw.up_each);
+        std::memcpy(to + lw.pinned_down_at, lw.raw_down + expert * lw.down_each, lw.down_each);
+    }
+    // The weights of an expert as a slot of a GPU holds them.
+    void pack_slot(int id, uint8_t* to) const {
+        const auto& lw = layers[id / cfg.n_expert];
+        const size_t n_blk = size_t(cfg.n_ff_exp[3]) * (cfg.moe_latent_size / QK_MXFP4), expert = size_t(id % cfg.n_expert);
+        if (block_experts) {
+            if (const auto* p = lw.pinned_exp(expert)) std::memcpy(to, p, lw.block.bytes());
+            else copy_record(lw, expert, to);
+            return;
+        }
+        pack_mxfp4_split_plane(to, lw.up_exp(expert, n_blk), n_blk);
+        pack_mxfp4_split_plane(to + up_bytes, lw.down_exp(expert, n_blk), n_blk);
     }
 
     // The mapped pages of an expert's weights, except those it shares with its neighbours, go out of RAM without allocating.
     void release_expert_pages(int id) const noexcept {
         const auto& lw = layers[id / cfg.n_expert];
-        const size_t n_blk = size_t(cfg.n_ff_exp[3]) * (cfg.moe_latent_size / QK_MXFP4), first = size_t(id % cfg.n_expert) * n_blk;
-        release_whole_page_range(lw.host_up_exps + first, cfg.expert_up_bytes(3));
-        release_whole_page_range(lw.host_down_exps + first, cfg.expert_down_bytes(3));
+        const size_t expert = size_t(id % cfg.n_expert);
+        release_whole_page_range(lw.raw_up + expert * lw.up_each, lw.up_each);
+        release_whole_page_range(lw.raw_down + expert * lw.down_each, lw.down_each);
     }
 
     // read: the experts whose mapped pages load() read. They stay in RAM until their copy exists, or RAM runs short.
     void pin_experts(std::vector<int> ids, size_t budget, std::vector<int> read) {
         pinned = std::make_unique<PinnedExperts>(exp_table.size());
         for (int il = 0; il < cfg.n_layers; ++il)
-            if (cfg.is_moe(il)) layers[il].pinned = pinned->layer(size_t(il) * cfg.n_expert), layers[il].pinned_down_at = up_bytes;
+            if (cfg.is_moe(il)) layers[il].pinned = pinned->layer(size_t(il) * cfg.n_expert);
         pinned->start(dev0, std::move(ids), pair_bytes, budget, [this](int id, uint8_t* to) {
-            const auto& lw = layers[id / cfg.n_expert];
-            const size_t n_blk = size_t(cfg.n_ff_exp[3]) * (cfg.moe_latent_size / QK_MXFP4), first = size_t(id % cfg.n_expert) * n_blk;
-            std::memcpy(to, lw.host_up_exps + first, cfg.expert_up_bytes(3));
-            std::memcpy(to + up_bytes, lw.host_down_exps + first, cfg.expert_down_bytes(3));
+            copy_record(layers[id / cfg.n_expert], size_t(id % cfg.n_expert), to);
         }, [this](int id) noexcept { release_expert_pages(id); },
         [this, read = std::move(read)](const std::atomic<uint8_t>* claimed) noexcept {
             for (const int id : read)
@@ -869,7 +943,12 @@ struct ModelState {
         const auto send = [&](int id, int gpu, int slot) {
             moving[id] = 1;
             touched.push_back(id);
-            mover->add({id, gpu, slot, static_cast<uint8_t*>(exp_cache_gpu[gpu].ptr) + size_t(slot) * pair_bytes});
+            const auto& layer = layers[id / cfg.n_expert];
+            // PinnedExperts publishes complete, immutable records and outlives the mover.
+            // MXFP4 slots still need the split-plane transform before DMA.
+            const auto* direct = block_experts ? layer.pinned_exp(size_t(id % cfg.n_expert)) : nullptr;
+            mover->add({id, gpu, slot, static_cast<uint8_t*>(exp_cache_gpu[gpu].ptr) + size_t(slot) * pair_bytes,
+                        direct, block_experts ? layer.block.bytes() : pair_bytes});
         };
         const auto replace = [&] {
             for (const auto& m : moves) {
@@ -1205,35 +1284,42 @@ struct PlanEntry {
     size_t bytes;
     Target target;
     int N, K;
+    uint32_t type = 0;  // Of src.
+    size_t count = 0;   // Values.
     DenseKind kind = DenseKind::BF16;
-    bool src_q8_0 = false;
+    bool src_q8_0 = false; // Q8_0 blocks that become a Q8 matrix as they are.
     size_t data = 0, scale = 0, end = 0;
+
+    // Everything else goes to the GPU, or to its Q8 packer, as FP32 vectors and BF16 matrices.
+    bool vector() const { return std::holds_alternative<float**>(target); }
+    size_t source_bytes() const { return count * (vector() ? sizeof(float) : sizeof(uint16_t)); }
+    bool converts() const { return !src_q8_0 && type != (vector() ? 0u : 30u); }
+    std::vector<uint8_t> converted() const { return converted(vector()); }
+    std::vector<uint8_t> converted_bf16() const { return converted(false); }
+    std::vector<uint8_t> converted(bool fp32) const {
+        std::vector<uint8_t> to(count * (fp32 ? sizeof(float) : sizeof(uint16_t)));
+        const size_t k = K > 0 ? size_t(K) : count, rows = count / k, row = rdna4::kernels::row_size(type, int64_t(k));
+        std::atomic<size_t> next{0};
+        const auto work = [&] {
+            std::vector<float> v(k);
+            for (size_t r; (r = next.fetch_add(1, std::memory_order_relaxed)) < rows;) {
+                (void)rdna4::kernels::decode_row(type, src + r * row, v.data(), int64_t(k));
+                if (fp32) std::memcpy(to.data() + r * k * sizeof(float), v.data(), k * sizeof(float));
+                else
+                    for (size_t i = 0; i < k; ++i) reinterpret_cast<uint16_t*>(to.data())[r * k + i] = f32_to_bf16_rne(v[i]);
+            }
+        };
+        std::vector<std::jthread> threads;
+        if (count > (size_t(1) << 20))
+            for (unsigned i = 1; i < std::clamp(std::thread::hardware_concurrency(), 1u, 16u); ++i) threads.emplace_back(work);
+        work();
+        threads.clear();
+        return to;
+    }
 };
 
-static float fp16_bits_to_f32(uint16_t h) {
-    const uint32_t sign = uint32_t(h & 0x8000u) << 16;
-    const uint32_t exp = (h >> 10) & 0x1fu;
-    const uint32_t mant = h & 0x3ffu;
-    uint32_t bits = 0;
-    if (exp == 0) {
-        if (mant == 0) bits = sign;
-        else {
-            uint32_t m = mant;
-            int e = -14;
-            while ((m & 0x400u) == 0) { m <<= 1; --e; }
-            bits = sign | (uint32_t(e + 127) << 23) | ((m & 0x3ffu) << 13);
-        }
-    } else if (exp == 31) {
-        bits = sign | 0x7f800000u | (mant << 13);
-    } else {
-        bits = sign | ((exp + 112u) << 23) | (mant << 13);
-    }
-    float f = 0.0f;
-    std::memcpy(&f, &bits, sizeof(f));
-    return f;
-}
-
-static size_t layout_dense(std::vector<PlanEntry>& plan, DenseKind requested) {
+// blocks: matrices may stay in the blocks of the file, whatever is requested for the others.
+static size_t layout_dense(std::vector<PlanEntry>& plan, DenseKind requested, bool blocks) {
     size_t cursor = 0;
     auto reserve = [&](size_t bytes) {
         constexpr size_t limit = (std::numeric_limits<size_t>::max)();
@@ -1243,18 +1329,15 @@ static size_t layout_dense(std::vector<PlanEntry>& plan, DenseKind requested) {
         return offset;
     };
     for (auto& entry : plan) {
-        if (entry.src_q8_0) {
-            const bool direct_q8 = std::holds_alternative<DenseView*>(entry.target) &&
-                                   requested == DenseKind::Q8 && entry.K > 0 && entry.K % 32 == 0;
-            entry.kind = direct_q8 ? DenseKind::Q8 : DenseKind::BF16;
-            const size_t elems = size_t(entry.N) * size_t(entry.K);
-            entry.data = reserve(direct_q8 ? elems : elems * sizeof(uint16_t));
-            entry.scale = direct_q8 ? reserve((elems / 32) * sizeof(uint16_t)) : 0;
+        entry.kind = std::holds_alternative<DenseView*>(entry.target) && entry.K > 0 && entry.K % 32 == 0 ? requested : DenseKind::BF16;
+        entry.src_q8_0 = entry.kind == DenseKind::Q8 && entry.type == 8;
+        if (blocks && std::holds_alternative<DenseView*>(entry.target) && keeps_blocks(entry.name, entry.type, entry.K)) {
+            entry.kind = DenseKind::Blocks;
+            entry.data = reserve(entry.bytes);
             entry.end = cursor;
             continue;
         }
-        entry.kind = entry.K > 0 && entry.K % 32 == 0 ? requested : DenseKind::BF16;
-        const size_t src_bytes = entry.bytes;
+        const size_t src_bytes = entry.source_bytes();
         entry.data = reserve(entry.kind == DenseKind::Q8 ? src_bytes / 2 : src_bytes);
         entry.scale = entry.kind == DenseKind::Q8 ? reserve(src_bytes / 32) : 0;
         entry.end = cursor;
@@ -1377,7 +1460,7 @@ static bool upload_dense(ModelState& model, const std::vector<PlanEntry>& plan, 
     model.dense_arena.alloc(model.dev0, bytes);
     auto* base = static_cast<uint8_t*>(model.dense_arena.ptr);
     DenseUpload staging(model.dev0);
-    size_t max_row = 0, stripe = 0, end = 0, packed = 0, source_bytes = 0;
+    size_t max_row = 0, stripe = 0, end = 0, packed = 0, source_bytes = 0, kept = 0;
     for (const auto& entry : plan)
         if (entry.kind == DenseKind::Q8 && !entry.src_q8_0) max_row = std::max(max_row, size_t(entry.K) * sizeof(uint16_t));
     if (max_row) {
@@ -1392,44 +1475,33 @@ static bool upload_dense(ModelState& model, const std::vector<PlanEntry>& plan, 
         void* dst = base + entry.data;
         DenseView view{dst, entry.kind == DenseKind::Q8 ? base + entry.scale : nullptr,
                        entry.N, entry.K, entry.kind};
+        const bool as_is = entry.kind == DenseKind::Blocks;
+        if (as_is) view.format = dense_block_format(entry.type), ++kept;
+        const auto converted = !as_is && entry.converts() ? entry.converted() : std::vector<uint8_t>{};
         if (entry.src_q8_0) {
             const size_t n_blocks = (size_t(entry.N) * size_t(entry.K)) / 32;
-            if (entry.kind == DenseKind::Q8) {
-                std::vector<int8_t> q_buf(n_blocks * 32);
-                std::vector<uint16_t> s_buf(n_blocks);
-                for (size_t b = 0; b < n_blocks; ++b) {
-                    const uint8_t* blk = entry.src + b * 34;
-                    uint16_t d_bits = 0;
-                    std::memcpy(&d_bits, blk, sizeof(d_bits));
-                    s_buf[b] = d_bits;
-                    std::memcpy(q_buf.data() + b * 32, blk + 2, 32);
-                }
-                hip_require(hipMemcpy(dst, q_buf.data(), q_buf.size(), hipMemcpyHostToDevice),
-                            ("upload q8_0 data " + entry.name).c_str());
-                hip_require(hipMemcpy(base + entry.scale, s_buf.data(), s_buf.size() * sizeof(uint16_t), hipMemcpyHostToDevice),
-                            ("upload q8_0 scale " + entry.name).c_str());
-                ++packed;
-                source_bytes += entry.bytes;
-            } else {
-                std::vector<uint16_t> bf_buf(n_blocks * 32);
-                for (size_t b = 0; b < n_blocks; ++b) {
-                    const uint8_t* blk = entry.src + b * 34;
-                    uint16_t d_bits = 0;
-                    std::memcpy(&d_bits, blk, sizeof(d_bits));
-                    const float d = fp16_bits_to_f32(d_bits);
-                    const int8_t* qs = reinterpret_cast<const int8_t*>(blk + 2);
-                    for (int i = 0; i < 32; ++i)
-                        bf_buf[b * 32 + i] = f32_to_bf16_rne(d * static_cast<float>(qs[i]));
-                }
-                hip_require(hipMemcpy(dst, bf_buf.data(), bf_buf.size() * sizeof(uint16_t), hipMemcpyHostToDevice),
-                            ("upload q8_0->bf16 " + entry.name).c_str());
+            std::vector<int8_t> q_buf(n_blocks * 32);
+            std::vector<uint16_t> s_buf(n_blocks);
+            for (size_t b = 0; b < n_blocks; ++b) {
+                const uint8_t* blk = entry.src + b * 34;
+                uint16_t d_bits = 0;
+                std::memcpy(&d_bits, blk, sizeof(d_bits));
+                s_buf[b] = d_bits;
+                std::memcpy(q_buf.data() + b * 32, blk + 2, 32);
             }
+            hip_require(hipMemcpy(dst, q_buf.data(), q_buf.size(), hipMemcpyHostToDevice),
+                        ("upload q8_0 data " + entry.name).c_str());
+            hip_require(hipMemcpy(base + entry.scale, s_buf.data(), s_buf.size() * sizeof(uint16_t), hipMemcpyHostToDevice),
+                        ("upload q8_0 scale " + entry.name).c_str());
+            ++packed;
+            source_bytes += entry.bytes;
         } else if (entry.kind == DenseKind::Q8) {
-            staging.encode(entry.src, view, stripe);
+            staging.encode(converted.empty() ? entry.src : converted.data(), view, stripe);
             ++packed;
             source_bytes += entry.bytes;
         } else {
-            hip_require(hipMemcpy(dst, entry.src, entry.bytes, hipMemcpyHostToDevice), ("upload " + entry.name).c_str());
+            hip_require(hipMemcpy(dst, converted.empty() ? entry.src : converted.data(), as_is ? entry.bytes : entry.source_bytes(), hipMemcpyHostToDevice),
+                        ("upload " + entry.name).c_str());
         }
         std::visit([&](auto target) {
             using T = std::remove_reference_t<decltype(*target)>;
@@ -1443,8 +1515,8 @@ static bool upload_dense(ModelState& model, const std::vector<PlanEntry>& plan, 
         std::fprintf(stderr, "[mofu] nemochonk dense Q8 pack rejected weights (0x%x); retrying BF16\n", error);
         return false;
     }
-    std::fprintf(stderr, "[mofu] nemochonk dense=%s exact=%d tensors=%zu Q8=%zu source-Q8=%zu arena=%zu bytes\n",
-                 packed ? "q8" : "bf16", model.exact, plan.size(), packed, source_bytes, bytes);
+    std::fprintf(stderr, "[mofu] nemochonk dense=%s exact=%d tensors=%zu Q8=%zu as-in-file=%zu source-Q8=%zu arena=%zu bytes\n",
+                 packed ? "q8" : "bf16", model.exact, plan.size(), packed, kept, source_bytes, bytes);
     return true;
 }
 
@@ -1656,7 +1728,7 @@ private:
 
         const size_t routes = M * cfg.n_expert_used;
         if (ordered_buckets() && M > 1) {
-            gpu0_bucket_part_.alloc(dev0_, std::min<size_t>(routes, 1024u) * cfg.moe_latent_size * sizeof(float));
+            gpu0_bucket_part_.alloc(dev0_, (model_->block_experts ? routes : std::min<size_t>(routes, 1024u)) * cfg.moe_latent_size * sizeof(float));
             grouped_csr_.alloc(dev0_, M, routes);
             compact_routes_.resize(routes);
             route_to_compact_.resize(routes);
@@ -1666,21 +1738,15 @@ private:
         if (max_batch_ >= 64) {
             bool want_stream = true;
             if (const char* v = std::getenv("MOFU_NEMO_PREFILL_STREAM")) want_stream = (v[0] != '0');
-            if (const char* v = std::getenv("MOFU_NEMO_PREFILL_GPU_MIN")) {
-                int parsed = std::atoi(v);
-                if (parsed >= 1) prefill_gpu_min_ = parsed;
-            }
-            if (const char* v = std::getenv("MOFU_NEMO_PREFILL_GPU_SHARE")) {
-                char* end = nullptr;
-                const double share = std::strtod(v, &end);
-                if (end != v && *end == '\0' && share >= 0.0 && share <= 1.0) prefill_gpu_share_ = share;
-            }
+            const auto split = split_override(std::getenv("MOFU_NEMO_PREFILL_GPU_MIN"), std::getenv("MOFU_NEMO_PREFILL_GPU_SHARE"));
+            prefill_gpu_min_ = split.min_bucket;
+            prefill_gpu_share_ = split.share;
             if (want_stream && model_->pair_bytes > 0) {
                 const size_t capacity = std::min<size_t>(routes, 1024);
                 for (int pairs : {kStageBatch, 6, 3, 1}) {
                     try {
                         const size_t chunk_b = size_t(pairs) * model_->pair_bytes;
-                        gpu0_stage_split_.alloc(dev0_, chunk_b);
+                        if (!model_->block_experts) gpu0_stage_split_.alloc(dev0_, chunk_b);
                         for (int i = 0; i < 2; ++i) {
                             gpu0_stage_raw_[i].alloc(dev0_, chunk_b);
                             hip_require(nemo_host_malloc(reinterpret_cast<void**>(&h_stage_raw_[i]), chunk_b,
@@ -1714,6 +1780,35 @@ private:
                     std::fprintf(stderr, "[mofu] nemochonk: insufficient staging memory; using host-backed prefill\n");
 
             }
+        }
+        set_transfer(model_->transfer);
+
+        if (model_->block_experts) {
+            require(prefill_gpu_stream_, "these experts need prompt batches of at least 64 tokens (--max-batch) and memory to stage them");
+            const size_t record = model_->pair_bytes, L = size_t(cfg.moe_latent_size);
+            block_x16_.alloc(dev0_, M * L * sizeof(uint16_t));
+            block_x8_.alloc(dev0_, kVerifyMax * L / 32 * sizeof(g4::block_q8_1));
+            block_h8_.alloc(dev0_, kVerifyRoutesMax * size_t(4096) / 32 * sizeof(g4::block_q8_1));
+            block_places_.alloc(dev0_, kBlockPlaces * record);
+            hip_require(nemo_host_malloc(reinterpret_cast<void**>(&h_block_stage_), kBlockPlaces * record,
+                                         hipHostMallocMapped | hipHostMallocPortable), "expert staging");
+            hip_require(hipHostGetDevicePointer(reinterpret_cast<void**>(&d_block_stage_), h_block_stage_, 0), "map expert staging");
+            hip_require(nemo_host_malloc(reinterpret_cast<void**>(&h_block_steps_), size_t(cfg.n_layers) * sizeof(BlockStep),
+                                         hipHostMallocMapped | hipHostMallocCoherent | hipHostMallocPortable), "expert steps");
+            hip_require(hipHostGetDevicePointer(reinterpret_cast<void**>(&d_block_steps_), h_block_steps_, 0), "map expert steps");
+            const size_t experts = size_t(cfg.n_layers) * cfg.n_expert, routes = size_t(cfg.n_layers) * kVerifyRoutesMax;
+            hip_require(nemo_host_malloc(reinterpret_cast<void**>(&h_records_), experts * sizeof(uint64_t),
+                                         hipHostMallocMapped | hipHostMallocCoherent | hipHostMallocPortable), "expert table");
+            hip_require(hipHostGetDevicePointer(reinterpret_cast<void**>(&d_records_), h_records_, 0), "map expert table");
+            hip_require(nemo_host_malloc(reinterpret_cast<void**>(&h_all_ids_), routes * sizeof(int32_t),
+                                         hipHostMallocMapped | hipHostMallocCoherent | hipHostMallocPortable), "expert ids");
+            hip_require(hipHostGetDevicePointer(reinterpret_cast<void**>(&d_all_ids_), h_all_ids_, 0), "map expert ids");
+            records_.assign(experts, 0);
+            pinned_at_.assign(experts, {});
+            block_step_.alloc(dev0_, sizeof(BlockStep));
+            block_zero_.alloc(dev0_, kVerifyMax * L * sizeof(float));
+            hip_require(rdna4::runtime::clear_device(block_zero_.ptr, block_zero_.bytes), "zero expert sums");
+            route_flag_.alloc(dev0_, sizeof(int32_t));
         }
 
         const size_t head_rows = verify_head_rows(verify_capacity_, model_->exact, max_batch_);
@@ -1889,6 +1984,44 @@ private:
     }
 
 public:
+    // --autotune (transfer_tune.hpp): the experts of a prompt layer through the streamed path, with fixed routes [M][K] for each
+    // layer and the schedule `plan`, timed on the GPU stream from the first copy to the last sum, the CPU buckets and the host
+    // reduce included (run_experts returns after them). Replay effects: placement, the mover, the move budget and the route
+    // counts stay as they were. Microseconds per layer; nothing if prompts do not stream here.
+    struct TransferTrace {
+        int layer = 0;
+        std::vector<int32_t> ids;
+    };
+    std::vector<double> replay_transfer(const TransferPlan& plan, std::span<const TransferTrace> traces, int M, unsigned warmup, unsigned timed) {
+        std::lock_guard lock(model_->session_mutex);
+        const auto& cfg = model_->cfg;
+        const int K = cfg.n_expert_used, L = cfg.moe_latent_size;
+        if (!prefill_gpu_stream_ || traces.empty() || M < 64 || M > int(max_batch_)) return {};
+        hip_require(hipSetDevice(dev0_), "set dev0");
+        struct Restore {
+            NemoSession& s;
+            TransferPlan plan;
+            ~Restore() { s.set_transfer(plan); }
+        } restore{*this, transfer_};
+        set_transfer(plan);
+        if (!replay_inputs_) { // Defined latent rows of a usual size, on the GPU and for the CPU buckets.
+            hip_require(hipMemsetD32Async(latent_in_buf_.ptr, 0x3d800000, size_t(M) * L, s0_), "replay inputs");
+            std::fill_n(h_lat_in_, size_t(M) * L, 0.0625f);
+            replay_inputs_ = true;
+        }
+        std::vector<const void*> layers;
+        for (const auto& t : traces) layers.push_back(&t);
+        auto samples = rdna4::runtime::time_layers_hip(s0_, layers, warmup, timed, [&](const void* p) {
+            const auto& t = *static_cast<const TransferTrace*>(p);
+            std::copy(t.ids.begin(), t.ids.end(), h_ids_);
+            std::fill_n(h_wts_, size_t(M) * K, 1.0f / float(K));
+            (void)run_experts<false>(t.layer, model_->layers[t.layer], M, L, cfg.n_ff_exp[t.layer], ForwardKind::Replay, false);
+        });
+        if (copy_s0_) hip_require(hipStreamSynchronize(copy_s0_), "replay copies");
+        hip_require(hipStreamSynchronize(s0_), "replay");
+        return samples;
+    }
+
     ~NemoSession() override {
         if (profile_enabled_ && !profiler_.empty()) {
             profiler_.print(stderr, dev1_ >= 0 ? "dual" : "single");
@@ -1914,6 +2047,10 @@ private:
                     for (auto& sparse_pair : shape)
                         for (auto exec : sparse_pair)
                             if (exec) (void)hipGraphExecDestroy(exec);
+            for (auto& shape : whole_step_)
+                for (auto& sparse_pair : shape)
+                    for (auto exec : sparse_pair)
+                        if (exec) (void)hipGraphExecDestroy(exec);
             done0_.reset();
             (void)hipStreamDestroy(s0_);
         }
@@ -1947,6 +2084,10 @@ private:
         if (h_lat_in_) (void)nemo_host_free(h_lat_in_);
         if (h_lat_out_) (void)nemo_host_free(h_lat_out_);
         if (h_verify_groups_) (void)nemo_host_free(h_verify_groups_);
+        if (h_block_stage_) (void)nemo_host_free(h_block_stage_);
+        if (h_block_steps_) (void)nemo_host_free(h_block_steps_);
+        if (h_records_) (void)nemo_host_free(h_records_);
+        if (h_all_ids_) (void)nemo_host_free(h_all_ids_);
         if (cpu_x_q8_) (void)nemo_host_free(cpu_x_q8_);
         if (h_gpu1_out_) (void)nemo_host_free(h_gpu1_out_);
         if (h_best_id_) (void)nemo_host_free(h_best_id_);
@@ -1964,6 +2105,7 @@ public:
     bool needs_prefix_checkpoints() const override { return true; }
     bool accepts_images() const override { return true; }
     std::span<const rdna4::ImageInput> images() const override { return images_; }
+    rdna4::ExpertCacheStats expert_cache_stats() const override { return experts_; }
     void set_images(std::span<const rdna4::ImageInput> images) override {
         std::lock_guard lock(model_->session_mutex);
         rdna4::runtime::check_images(images, context_);
@@ -2218,10 +2360,10 @@ private:
         return model_->bucket == BucketMode::Bf16 || model_->bucket == BucketMode::Fp16;
     }
 
-    int bucket_tile_width() const { return wmma_buckets() ? 16 : 8; }
+    int bucket_tile_width() const { return model_->block_experts ? kBlockTile : wmma_buckets() ? 16 : 8; }
 
     int partition_tiles(ExpertBucketTile* tiles, int count) const {
-        if (!wmma_buckets()) return 0;
+        if (!wmma_buckets() || model_->block_experts) return 0;
         return static_cast<int>(std::partition(tiles, tiles + count, [](const ExpertBucketTile& tile) {
             return tile.count > 4;
         }) - tiles);
@@ -2257,7 +2399,9 @@ private:
     // rows: decode numerics (verify_policy.hpp decode_rows).
     void project_ffn_up(DenseView w, const float* x, float* y, int M, bool rows) {
         const float clamp = model_->cfg.relu_clamp;
-        if (rows && w.kind == DenseKind::Q8) {
+        if (w.kind == DenseKind::Blocks) {
+            launch_dense_blocks(s0_, w, x, y, M, false, clamp);
+        } else if (rows && w.kind == DenseKind::Q8) {
             launch_dense_q8_up_act(s0_, w, x, y, M, clamp);
         } else {
             project_dense(w, x, y, M);
@@ -2661,6 +2805,192 @@ private:
         else if (model_->opts.inference.placement != rdna4::Placement::Frozen) model_->frequency->observe(il, ids, K);
     }
 
+    // Brings the table of the experts up to date. Once each of them is in a slot or in pinned RAM the GPU finds them by itself, so
+    // that a step runs from the embeddings to the head without waiting for the host after every router. False: not yet.
+    bool sync_block_records() {
+        const auto& cfg = model_->cfg;
+        const auto base = reinterpret_cast<uint64_t>(model_->exp_cache_gpu[0].ptr);
+        for (int il = 0; il < cfg.n_layers; ++il) {
+            if (!cfg.is_moe(il)) continue;
+            const auto& lw = model_->layers[il];
+            for (int e = 0, id = il * cfg.n_expert; e < cfg.n_expert; ++e, ++id) {
+                uint64_t record;
+                if (const auto at = model_->exp_table[id]; at.gpu == 0) {
+                    record = base + uint64_t(at.slot) * model_->pair_bytes;
+                } else {
+                    const auto* host = lw.pinned_exp(size_t(e));
+                    if (!host) return false;
+                    auto& pinned = pinned_at_[size_t(id)];
+                    if (pinned.host != host) {
+                        void* device = nullptr;
+                        hip_require(hipHostGetDevicePointer(&device, const_cast<uint8_t*>(host), 0), "pinned expert");
+                        pinned = {host, reinterpret_cast<uint64_t>(device)};
+                    }
+                    record = pinned.device | 1;
+                }
+                if (records_[size_t(id)] != record) h_records_[id] = records_[size_t(id)] = record;
+            }
+        }
+        return true;
+    }
+    // The experts of a layer in such a step, then what launch_reduce_local_rmsnorm_* makes of them.
+    void queue_block_experts(int il, int M, int32_t seq, const DecodeStepArgs* graph_step, bool last) {
+        const auto& cfg = model_->cfg;
+        const auto& lw = model_->layers[il];
+        const int K = cfg.n_expert_used, n = M * K, L = cfg.moe_latent_size;
+        auto* x = static_cast<g4::block_q8_1*>(block_x8_.ptr);
+        auto* step = static_cast<BlockStep*>(block_step_.ptr);
+        auto* partials = static_cast<float*>(gpu0_exp_part_.ptr);
+        g4::launch_quantize_q8_1(s0_, static_cast<const float*>(latent_in_buf_.ptr), x, M, L);
+        const BlockTable table{d_records_ + size_t(il) * cfg.n_expert, static_cast<uint8_t*>(block_places_.ptr), model_->pair_bytes, kBlockPlaces,
+                               d_all_ids_ + size_t(il) * kVerifyRoutesMax, last ? d_ready_flag_ : nullptr, seq, graph_step};
+        launch_block_resolve(s0_, table, static_cast<const int32_t*>(router_ids_buf_.ptr), static_cast<const float*>(router_wts_buf_.ptr), n, K, step);
+        launch_block_copy(s0_, step->groups, n, lw.block.bytes());
+        launch_block_step(s0_, lw.block, step->groups, n, step->routes, x, static_cast<g4::block_q8_1*>(block_h8_.ptr), partials, L, cfg.n_ff_exp[il],
+                          cfg.relu_clamp);
+        const auto* zero = static_cast<const float*>(block_zero_.ptr);
+        auto* out = static_cast<float*>(latent_norm_buf_.ptr);
+        if (M == 1) {
+            launch_reduce_local_rmsnorm_f32(s0_, zero, partials, n, lw.ffn_routed_norm, out, L, cfg.rms_eps);
+        } else {
+            VerifyLocalMap all{};
+            for (int i = 0; i < n; ++i) all.index[i] = int8_t(i);
+            launch_reduce_local_rmsnorm_rows(s0_, zero, partials, all, M, K, lw.ffn_routed_norm, out, L, cfg.rms_eps);
+        }
+    }
+    // Routes of a decode forward, or the kept rows of a verification, and how many of them a GPU ran from VRAM. They steer
+    // the move budget and are counted for /api/status. The others ran on the CPU, or were copied in when experts are blocks.
+    void tally_routes(int routes, int on_gpu) {
+        const auto missed = std::uint64_t(routes - on_gpu);
+        experts_.hits += std::uint64_t(on_gpu);
+        experts_.misses += missed;
+        if (!model_->block_experts) experts_.cpu_fallbacks += missed;
+        if (model_->mover) model_->budget.count(routes, on_gpu);
+    }
+    // Waits for the last routes of such a step and tells the mover about all of them, as run_experts does after each router.
+    void take_block_routes(int M, int32_t seq, const ForwardEffects& effects) {
+        const auto& cfg = model_->cfg;
+        const int K = cfg.n_expert_used, n = M * K;
+        for (unsigned spins = 0; *h_ready_flag_ < seq; ++spins) {
+            _mm_pause();
+            if ((spins & 0xffffu) != 0xffffu) continue;
+            const auto status = hipStreamQuery(s0_);
+            if (status != hipErrorNotReady) hip_require(status, "nemochonk step");
+            if (status == hipSuccess) require(*h_ready_flag_ >= seq, "nemochonk step signal missing");
+        }
+        std::atomic_thread_fence(std::memory_order_acquire);
+        for (int il = 0; il < cfg.n_layers; ++il) {
+            if (!cfg.is_moe(il)) continue;
+            int32_t ids[kVerifyRoutesMax];
+            std::copy_n(h_all_ids_ + size_t(il) * kVerifyRoutesMax, n, ids);
+            if (effects.observe_now) observe_routes(il, {ids, size_t(n)}, K);
+            if (effects.observe_on_commit) {
+                std::copy_n(ids, n, verify_ids_.data() + size_t(il) * kVerifyRoutesMax);
+                verify_layer_seen_[il] = 1;
+            }
+            const auto* table = model_->exp_table.data() + il * cfg.n_expert;
+            int hits = 0;
+            for (int t = 0; t < M; ++t) {
+                const auto here = int(std::count_if(ids + t * K, ids + (t + 1) * K, [&](int e) { return table[e].gpu == 0; }));
+                if (effects.budget_on_commit) verify_on_gpu_[size_t(il) * kVerifyMax + t] = uint8_t(here);
+                hits += here;
+            }
+            if (effects.budget_now) tally_routes(n, hits);
+        }
+    }
+
+    // One token, or the rows of a verification, whose experts are blocks as in the file: all of them on GPU 0. Those without a
+    // slot are copied to a place in VRAM first, from pinned RAM or the staging buffer. Every route gets its own partial, whatever
+    // slots there are. Steps come here while some experts are not in pinned RAM, and to be profiled; see sync_block_records().
+    template<bool Profile>
+    int run_block_step(int il, const LayerWeights& lw, int M, int L, int ff, const ForwardEffects& effects) {
+        const auto& cfg = model_->cfg;
+        const auto* table = model_->exp_table.data() + il * cfg.n_expert;
+        const int K = cfg.n_expert_used, n = M * K, count = int(groups_.active_experts.size());
+        require(n <= kVerifyRoutesMax, "too many expert routes");
+        auto& step = h_block_steps_[il];
+        const auto* step_dev = d_block_steps_ + il;
+        uint8_t* on_gpu = effects.budget_on_commit ? verify_on_gpu_.data() + size_t(il) * kVerifyMax : nullptr;
+        if (on_gpu) std::fill_n(on_gpu, M, uint8_t(0));
+        int hot = 0, hits = 0, cold[kVerifyRoutesMax], n_cold = 0;
+        for (int b = 0; b < count; ++b) {
+            const auto at = table[groups_.active_experts[b]];
+            const int first = groups_.offsets[b], end = groups_.offsets[b + 1];
+            for (int j = first; j < end; ++j) {
+                step.routes[j] = {groups_.token_indices[j], groups_.weights[j], groups_.route_indices[j], 0};
+                verify_local_.index[j] = int8_t(j);
+                if (on_gpu && at.gpu == 0) ++on_gpu[groups_.token_indices[j]];
+            }
+            if (at.gpu == 0) {
+                const auto record = static_cast<const uint8_t*>(model_->exp_cache_gpu[0].ptr) + size_t(at.slot) * model_->pair_bytes;
+                step.groups[hot++] = {reinterpret_cast<uint64_t>(record), 0, first, end - first};
+                hits += end - first;
+            } else {
+                cold[n_cold++] = b;
+            }
+        }
+        if (effects.budget_now) tally_routes(n, hits);
+        std::fill_n(h_lat_out_, size_t(M) * L, 0.f);
+        auto* events = Profile ? profile_events_.get() : nullptr;
+        const auto start = Profile ? events->record(s0_) : nullptr;
+        auto* x = static_cast<g4::block_q8_1*>(block_x8_.ptr);
+        g4::launch_quantize_q8_1(s0_, static_cast<const float*>(latent_in_buf_.ptr), x, M, L);
+        const auto run = [&](int first, int groups) {
+            launch_block_step(s0_, lw.block, step_dev->groups + first, groups, step_dev->routes, x, static_cast<g4::block_q8_1*>(block_h8_.ptr),
+                              static_cast<float*>(gpu0_exp_part_.ptr), L, ff, cfg.relu_clamp);
+        };
+        if (hot) {
+            run(0, hot);
+            if (n_cold) done0_.submit(s0_); // It works on these while the others are collected.
+        }
+        for (int from = 0; from < n_cold; from += kBlockPlaces) {
+            const int places = std::min(kBlockPlaces, n_cold - from);
+            int unpinned[kBlockPlaces], n_unpinned = 0;
+            for (int p = 0; p < places; ++p) {
+                const int b = cold[from + p], first = groups_.offsets[b];
+                const auto* pinned = lw.pinned_exp(size_t(groups_.active_experts[b]));
+                void* source = d_block_stage_ + size_t(p) * model_->pair_bytes;
+                if (pinned) hip_require(hipHostGetDevicePointer(&source, const_cast<uint8_t*>(pinned), 0), "pinned expert");
+                else unpinned[n_unpinned++] = p;
+                step.groups[hot + from + p] = {reinterpret_cast<uint64_t>(block_places_.ptr) + size_t(p) * model_->pair_bytes,
+                                               reinterpret_cast<uint64_t>(source), first, groups_.offsets[b + 1] - first};
+            }
+            if (n_unpinned) {
+                if (from) hip_require(hipStreamSynchronize(s0_), "expert staging"); // The last copies read the same places.
+                const auto fill = [&](int i) {
+                    model_->copy_record(lw, size_t(groups_.active_experts[cold[from + unpinned[i]]]),
+                                        h_block_stage_ + size_t(unpinned[i]) * model_->pair_bytes);
+                };
+                if (n_unpinned == 1) fill(0);
+                else {
+                    std::atomic<int> next{0};
+                    model_->pool->run([&](uint32_t) {
+                        for (int i; (i = next.fetch_add(1, std::memory_order_relaxed)) < n_unpinned;) fill(i);
+                    });
+                }
+            }
+            const auto copying = Profile ? events->record(s0_) : nullptr;
+            launch_block_copy(s0_, step_dev->groups + hot + from, places, lw.block.bytes());
+            const auto copied = Profile ? events->record(s0_) : nullptr;
+            run(hot + from, places);
+            if constexpr (Profile) {
+                events->sum(copying, copied, events->stats.layers[il].stream_h2d_ms);
+                events->sum(copied, events->record(s0_), events->stats.layers[il].stream_gpu_ms);
+            }
+        }
+        if constexpr (Profile) {
+            auto& layer = events->stats.layers[il];
+            ++layer.calls;
+            layer.gpu0_hits += hits;
+            layer.cpu_misses += n - hits;
+            events->moe[il].local_done = events->record(s0_);
+            events->sum(start, events->moe[il].local_done, layer.gpu0_local_ms);
+            events->moe[il].host_join = Clock::now();
+        }
+        done0_.submit(s0_);
+        return n;
+    }
+
     // rows: decode numerics (verify_policy.hpp). The routes reach the mover as the kind says (forward_effects).
     template<bool Profile>
     int run_experts(int il, const LayerWeights& lw, int M, int L, int ff, ForwardKind kind, bool rows) {
@@ -2677,7 +3007,8 @@ private:
         }
 
         const bool host_backed = lw.host_up_exps != nullptr && lw.host_down_exps != nullptr;
-        const bool streamed_prefill = M >= 64 && prefill_gpu_stream_ && host_backed;
+        if (model_->block_experts && (M == 1 || rows)) return run_block_step<Profile>(il, lw, M, L, ff, effects);
+        const bool streamed_prefill = (M >= 64 || model_->block_experts) && prefill_gpu_stream_ && host_backed;
         // Decode numerics never use the Q8_32-parity peer (prefill only).
         const bool peer_q8 = effects.prefill_peer && !rows && peer_uses_q8(peer_precision_, M);
         // A dead W1 row can still set the Q8 hidden block scale. Use the original
@@ -2720,7 +3051,7 @@ private:
         }
         // The share of decode routes that a GPU runs steers the move budget. Prefill and replay are not counted, a
         // verification counts its committed rows only (commit_verify).
-        if (effects.budget_now && model_->mover) model_->budget.count(n, local + (offload ? peer : 0));
+        if (effects.budget_now) tally_routes(n, local + (offload ? peer : 0));
         auto* events = Profile ? profile_events_.get() : nullptr;
         auto* lp = Profile ? &events->stats.layers[il] : nullptr;
         auto* sample = Profile ? &events->moe[il] : nullptr;
@@ -2735,8 +3066,7 @@ private:
         // Overlap resident GPU work, streamed experts and CPU tail buckets during prefill.
         if (streamed_prefill) {
             const size_t n_blk = static_cast<size_t>(ff) * (L / QK_MXFP4);
-            const size_t raw_up = cfg.expert_up_bytes(3);
-            const size_t raw_dn = cfg.expert_down_bytes(3);
+            const size_t raw_up = lw.up_each, raw_dn = lw.down_each;
             const int max_chunk_routes = static_cast<int>(gpu0_exp_h_.bytes / (size_t(ff) * sizeof(float)));
             const auto* x_dev = static_cast<const float*>(latent_in_buf_.ptr);
             auto* h_dev = static_cast<float*>(gpu0_exp_h_.ptr);
@@ -2752,8 +3082,15 @@ private:
                 buckets.push_back({groups_.offsets[b + 1] - groups_.offsets[b],
                                    table[groups_.active_experts[b]].gpu});
             const bool cap_peer = prefill_peer_ != PrefillPeer::On || model_->exact;
-            const auto stream_policy = prefill_stream_policy(M, model_->exact, prefill_gpu_min_, prefill_gpu_share_);
-            const auto plan = plan_buckets(buckets, use_peer_bucket, cap_peer, stream_policy.min_bucket, stream_policy.share);
+            auto stream_policy = prefill_stream_policy(M, model_->exact, prefill_gpu_min_, prefill_gpu_share_);
+            if (transfer_split_) { // Resolved by set_transfer(): the default schedule leaves the policy as it is.
+                const auto split = apply_transfer({stream_policy.min_bucket, stream_policy.share}, transfer_);
+                stream_policy.min_bucket = split.min_bucket;
+                stream_policy.share = split.share;
+            }
+            const auto plan = model_->block_experts ? plan_buckets(buckets, false, false, 1, 1.0)
+                                                    : plan_buckets(buckets, use_peer_bucket, cap_peer, stream_policy.min_bucket, stream_policy.share);
+            if (model_->block_experts) g4::launch_fp32_to_f16(s0_, x_dev, static_cast<uint16_t*>(block_x16_.ptr), int64_t(M) * L);
             const auto& gpu0_bkts = plan.local;
             const auto& gpu1_bkts = plan.peer;
             const auto& stream_bkts = plan.streamed;
@@ -2823,12 +3160,16 @@ private:
                 int n_exp = 0, n_routes = 0, n_tiles = 0, n_wmma = 0;
             };
 
+            // A block model runs every route on GPU0. Keep partials in submission
+            // order, then sum once in router order, independent of changing residency.
+            const bool whole_layer = model_->block_experts;
+            int submitted = 0;
             // The source offset persists if a single bucket exceeds the hidden scratch.
             auto build_chunk = [&](const std::vector<int>& buckets, size_t& next, int& consumed,
                                    int mbuf, bool staged) {
                 Chunk chunk;
                 const int width = bucket_tile_width();
-                while (next < buckets.size() && (!staged || chunk.n_exp < stage_capacity_)) {
+                while (next < buckets.size() && (!staged || chunk.n_exp < stage_batch_)) {
                     const int b = buckets[next];
                     const int expert = groups_.active_experts[b];
                     const int first = groups_.offsets[b] + consumed;
@@ -2843,7 +3184,7 @@ private:
                     }
                     const int offset = chunk.n_routes;
                     for (int j = first; j < first + count; ++j) {
-                        if (ordered_buckets()) compact_routes_[chunk.n_routes] = groups_.route_indices[j];
+                        if (ordered_buckets()) compact_routes_[submitted + chunk.n_routes] = groups_.route_indices[j];
                         h_btoks_[mbuf][chunk.n_routes] = groups_.token_indices[j];
                         h_bwts_[mbuf][chunk.n_routes++] = groups_.weights[j];
                     }
@@ -2856,7 +3197,7 @@ private:
                     consumed = 0;
                     ++next;
                 }
-                if (ordered_buckets())
+                if (ordered_buckets() && !whole_layer)
                     stage_csr_[mbuf].build(M, K, {compact_routes_.data(), size_t(chunk.n_routes)}, route_to_compact_);
                 chunk.n_wmma = partition_tiles(h_tiles_[mbuf], chunk.n_tiles);
                 return chunk;
@@ -2872,6 +3213,9 @@ private:
                 }
             };
 
+            // Resident slots fit any layer. A staging batch belongs to just one
+            // layer: pack it at its own aligned stride, including the pinned DMA path.
+            const size_t stage_stride = model_->block_experts ? lw.block.bytes() : model_->pair_bytes;
             auto submit_chunk = [&](const Chunk& chunk, int buf, int mbuf, const uint8_t* resident_base) {
                 const bool staged = resident_base == nullptr;
                 if (staged && stage_unpack_live_[buf])
@@ -2880,7 +3224,7 @@ private:
                     hip_require(hipStreamWaitEvent(copy_s0_, stage_meta_ev_[mbuf], 0), "wait stage metadata");
                 const auto copy_start = Profile && staged ? events->record(copy_s0_) : nullptr;
                 if (staged) {
-                    const size_t record = model_->pair_bytes;
+                    const size_t record = stage_stride;
                     const auto source = [&](int k) {
                         const auto* p = lw.pinned_exp(chunk.experts[k]);
                         return p ? p : h_stage_raw_[buf] + size_t(k) * record;
@@ -2901,7 +3245,7 @@ private:
                 hip_require(hipMemcpyAsync(gpu0_wts_buf_[mbuf].ptr, h_bwts_[mbuf],
                                            size_t(chunk.n_routes) * sizeof(float),
                                            hipMemcpyHostToDevice, copy_s0_), "stage wts");
-                if (ordered_buckets()) stage_csr_[mbuf].upload(copy_s0_, M, chunk.n_routes);
+                if (ordered_buckets() && !whole_layer) stage_csr_[mbuf].upload(copy_s0_, M, chunk.n_routes);
                 if constexpr (Profile)
                     if (staged) events->sum(copy_start, events->record(copy_s0_), lp->stream_h2d_ms);
                 hip_require(hipEventRecord(stage_copy_ev_[buf], copy_s0_), "record stage copy");
@@ -2910,7 +3254,9 @@ private:
 
                 const auto gemm_start = Profile ? events->record(s0_) : nullptr;
                 const uint8_t* base = resident_base;
-                if (staged) {
+                if (staged && model_->block_experts) {
+                    base = static_cast<const uint8_t*>(gpu0_stage_raw_[buf].ptr);
+                } else if (staged) {
                     auto* split = static_cast<uint8_t*>(gpu0_stage_split_.ptr);
                     launch_unpack_mxfp4_split_plane(s0_, static_cast<const uint8_t*>(gpu0_stage_raw_[buf].ptr),
                                                     split, chunk.n_exp, model_->pair_bytes, model_->up_bytes, n_blk);
@@ -2920,12 +3266,24 @@ private:
                     base = split;
                 }
                 auto* partial = ordered_buckets() ? static_cast<float*>(gpu0_bucket_part_.ptr) : y_dev;
-                project_buckets(s0_, base, static_cast<const ExpertBucketTile*>(gpu0_tiles_buf_[mbuf].ptr),
-                                chunk.n_tiles, chunk.n_wmma, static_cast<const int32_t*>(gpu0_toks_buf_[mbuf].ptr),
-                                static_cast<const float*>(gpu0_wts_buf_[mbuf].ptr), x_dev, h_dev, partial, L, ff,
-                                staged ? nullptr : model_->device_slots(0));
+                const auto* tiles = static_cast<const ExpertBucketTile*>(gpu0_tiles_buf_[mbuf].ptr);
+                const auto* tokens = static_cast<const int32_t*>(gpu0_toks_buf_[mbuf].ptr);
+                const auto* weights = static_cast<const float*>(gpu0_wts_buf_[mbuf].ptr);
+                if (model_->block_experts) {
+                    partial += size_t(submitted) * L;
+                    submitted += chunk.n_routes;
+                    launch_block_tiles(s0_, lw.block, base, staged ? stage_stride : model_->pair_bytes, tiles, chunk.n_tiles, tokens, weights,
+                                       static_cast<const uint16_t*>(block_x16_.ptr), reinterpret_cast<uint16_t*>(h_dev), partial, L, ff, cfg.relu_clamp);
+                    if (staged) { // The kernels read the staged records themselves.
+                        hip_require(hipEventRecord(stage_comp_ev_[buf], s0_), "record staged experts");
+                        stage_unpack_live_[buf] = true;
+                    }
+                } else {
+                    project_buckets(s0_, base, tiles, chunk.n_tiles, chunk.n_wmma, tokens, weights, x_dev, h_dev, partial, L, ff,
+                                    staged ? nullptr : model_->device_slots(0));
+                }
                 const auto gemm_end = Profile ? events->record(s0_) : nullptr;
-                if (ordered_buckets()) stage_csr_[mbuf].reduce(s0_, partial, y_dev, M, L);
+                if (ordered_buckets() && !whole_layer) stage_csr_[mbuf].reduce(s0_, partial, y_dev, M, L);
                 hip_require(hipGetLastError(), "stage bucket reduce");
                 if constexpr (Profile) {
                     const auto done = ordered_buckets() ? events->record(s0_) : gemm_end;
@@ -2970,12 +3328,12 @@ private:
             auto copy_pane = [&](const Chunk& chunk, uint8_t* dst, unsigned pane) {
                 const unsigned k = chunk.unpinned[pane / 2];
                 const size_t e = chunk.experts[k];
-                auto* pair = dst + k * model_->pair_bytes;
+                auto* pair = dst + k * stage_stride;
                 auto side = [&](uint8_t* out, const uint8_t* in, size_t bytes) {
                     if (stage2) copy_mxfp4_avx512(out, in, bytes);
                     else std::memcpy(out, in, bytes);
                 };
-                if (pane & 1) side(pair + model_->up_bytes, host_dn + e * raw_dn, raw_dn);
+                if (pane & 1) side(pair + lw.pinned_down_at, host_dn + e * raw_dn, raw_dn);
                 else side(pair, host_up + e * raw_up, raw_up);
             };
             auto help_pack = [&] {
@@ -3064,6 +3422,12 @@ private:
                 if (n_cpu_bkts) lp->cpu_ms += profile_ms(sample->cpu_done - t_par0);
 
             for (int b = 0; b < 2; ++b) wait_host_slot(b, !stream_bkts.empty());
+            if (whole_layer) {
+                require(submitted == n, "missing block expert routes");
+                grouped_csr_.build(M, K, {compact_routes_.data(), size_t(n)}, route_to_compact_);
+                grouped_csr_.upload(s0_, M, n);
+                grouped_csr_.reduce(s0_, static_cast<const float*>(gpu0_bucket_part_.ptr), y_dev, M, L);
+            }
             if (have_peer) {
                 wait_peer_stream();
                 if constexpr (Profile) {
@@ -3331,11 +3695,7 @@ private:
         }
         for (const int32_t id : tokens) require(id >= 0 && id < cfg.n_vocab, "token id out of range");
         auto copy_rows = [&](size_t first, size_t last) {
-            for (size_t t = first; t < last; ++t) {
-                const uint16_t* src = model_->host_tok_embd + size_t(tokens[t]) * D;
-                float* dst = h_embd_ + t * D;
-                for (int32_t d = 0; d < D; ++d) dst[d] = bf16_to_f32(src[d]);
-            }
+            for (size_t t = first; t < last; ++t) model_->embedding(tokens[t], h_embd_ + t * D);
         };
         const uint32_t nt = model_->pool->size();
         if (tokens.size() >= 64 && nt > 1) {
@@ -3794,7 +4154,7 @@ private:
             hip_require(hipSetDevice(dev0_), "set dev0 draft");
             df2_flush_pending();
             // The last draft finished reading the row (its picks were read).
-            std::memcpy(h_df2_anchor_, model_->host_tok_embd + size_t(anchor) * cfg.n_embd, size_t(cfg.n_embd) * sizeof(uint16_t));
+            model_->embedding16(anchor, h_df2_anchor_);
             const df2::Df2StepArgs args{pos_, df2_swa_lo_, df2_full_lo_, anchor};
             df2::launch_df2_embed_block(s0_, d_df2_anchor_, model_->df2.at<float>(L.mask_row), df2_at<float>(L.x), L.block,
                                         df2_at<df2::Df2StepArgs>(L.step), args);
@@ -3884,11 +4244,11 @@ private:
                     if (!verify_layer_seen_[il]) continue;
                     if (effects.observe_on_commit)
                         observe_routes(il, {verify_ids_.data() + size_t(il) * kVerifyRoutesMax, size_t(keep) * K}, K);
-                    if (effects.budget_on_commit && model_->mover) {
+                    if (effects.budget_on_commit) {
                         const uint8_t* on_gpu = verify_on_gpu_.data() + size_t(il) * kVerifyMax;
                         int routes_on_gpu = 0;
                         for (int r = 0; r < keep; ++r) routes_on_gpu += on_gpu[r];
-                        model_->budget.count(keep * K, routes_on_gpu);
+                        tally_routes(keep * K, routes_on_gpu);
                     }
                 }
             }
@@ -4297,6 +4657,7 @@ private:
         const DecodeStepArgs step{pos_, ready_seq_};
         const bool sparse = pos_ + M > cfg.indexer_top_k;
         require(ready_seq_ <= (std::numeric_limits<int32_t>::max)() - int(dense_segments_.size()), "ready sequence exhausted");
+        const bool whole = !Profile && model_->block_experts && (M == 1 || rows) && sync_block_records(); // Without the host.
         const auto t_fwd0 = Profile ? Clock::now() : Clock::time_point{};
         stage_embeddings(tokens, pos_);
         if constexpr (Profile) cp->embed_host_ms += profile_ms(Clock::now() - t_fwd0);
@@ -4359,8 +4720,11 @@ private:
                     auto* latent = static_cast<float*>(latent_in_buf_.ptr);
                     if (M <= 2 || rows) {
                         launch_router_latent(s0_, lw.ffn_gate_inp, lw.ffn_latent_down, shortcut, router_logits, latent, M);
-                        const RouteToHost to{d_h_ids_, d_h_wts_, d_h_lat_in_, d_ready_flag_,
-                                             M >= 3 ? static_cast<unsigned*>(route_done_.ptr) : nullptr};
+                        auto* done = M >= 3 ? static_cast<unsigned*>(route_done_.ptr) : nullptr;
+                        RouteToHost to{d_h_ids_, d_h_wts_, d_h_lat_in_, d_ready_flag_, done};
+                        if (whole) // For queue_block_experts. It has the latent input, so this copy of it goes unused.
+                            to = {static_cast<int32_t*>(router_ids_buf_.ptr), static_cast<float*>(router_wts_buf_.ptr),
+                                  static_cast<float*>(latent_out_buf_.ptr), static_cast<int32_t*>(route_flag_.ptr), done};
                         launch_route_and_publish(s0_, router_logits, lw.ffn_exp_probs_b, latent, to, M, L,
                                                  cfg.expert_weights_scale, cfg.router_bias_on_logits, target_seq, graph_step);
                         return;
@@ -4381,7 +4745,7 @@ private:
                                                hipMemcpyDeviceToHost, s0_), "d2h latent");
                     launch_signal_flag(s0_, d_ready_flag_, target_seq);
                 });
-                if (!graph_step) done0_.submit(s0_);
+                if (!graph_step && !whole) done0_.submit(s0_);
             }
 
             // --- Phase B: IMMEDIATELY Enqueue GPU 0 SSM/Attn + Shared Expert (ZERO GPU 0 idle bubble!) ---
@@ -4556,7 +4920,23 @@ private:
 
         int first = 0;
         int pending_moe = -1;
-        for (auto& segment : dense_segments_) {
+        if (whole) {
+            const int target_seq = ++ready_seq_;
+            const int last_moe = [&] { int il = cfg.n_layers - 1; while (!cfg.is_moe(il)) --il; return il; }();
+            const auto queue_step = [&](const DecodeStepArgs* graph_step, int seq) {
+                for (int il = 0; il < cfg.n_layers; ++il) {
+                    queue_layer(il, seq, graph_step);
+                    if (!cfg.is_moe(il)) continue;
+                    if (stream_write.update) step_streams({});
+                    queue_block_experts(il, M, seq, graph_step, il == last_moe);
+                    queue_moe_output(il);
+                }
+                if (stream_write.update) step_streams({});
+            };
+            const bool replayed = device_step && graph_enabled_ &&
+                replay_dense_segment(whole_step_[M - 1][sparse][effects.snapshots && M >= 2], [&] { queue_step(device_step, target_seq - step.ready_base); });
+            if (!replayed) queue_step(nullptr, target_seq);
+        } else for (auto& segment : dense_segments_) {
             const int last = segment.end - 1;
             const bool routed = cfg.is_moe(last);
             const int target_seq = routed ? ++ready_seq_ : 0;
@@ -4697,6 +5077,7 @@ private:
             // The moves after this step are looked for while the head runs; discard on error so stale state never leaks.
             // A verification moves nothing before its committed rows are known (commit_verify).
             done0_.arm(s0_);
+            if (whole) take_block_routes(M, ready_seq_, effects);
             if (effects.moves_now) {
                 move_cleanup.m = model_.get();
                 model_->prepare_moves();
@@ -4710,6 +5091,10 @@ private:
                 best_id = h_best_id_[head_rows - 1];
             }
             if constexpr (Profile) t_head_done = Clock::now();
+        }
+        if (whole && !output) {
+            done0_.submit(s0_);
+            take_block_routes(M, ready_seq_, effects);
         }
         stop_persistent_peer(true);
         move_cleanup.m = nullptr;
@@ -4837,7 +5222,30 @@ private:
     hipEvent_t stage_comp_ev_[2]{};
     hipEvent_t stage_meta_ev_[4]{};
     static constexpr int kStageBatch = 12;
+    // Block experts: places in VRAM for those without a slot, and their activations.
+    static constexpr int kBlockPlaces = 16;
+    DevBuf block_places_, block_x16_, block_x8_, block_h8_;
+    uint8_t *h_block_stage_ = nullptr, *d_block_stage_ = nullptr; // [kBlockPlaces] records
+    BlockStep *h_block_steps_ = nullptr, *d_block_steps_ = nullptr; // [layers]
+    // Steps without the host (sync_block_records): where every expert is, as BlockTable::records, and what the GPU routed to.
+    uint64_t *h_records_ = nullptr, *d_records_ = nullptr;          // [layers][experts]
+    int32_t *h_all_ids_ = nullptr, *d_all_ids_ = nullptr;           // [layers][kVerifyRoutesMax]
+    std::vector<uint64_t> records_;                                 // Copy of h_records_, which is slow to read.
+    struct PinnedAt { const uint8_t* host = nullptr; uint64_t device = 0; };
+    std::vector<PinnedAt> pinned_at_;                               // [layers * experts]
+    DevBuf block_step_, block_zero_, route_flag_;                   // BlockStep, [kVerifyMax][latent] zeros, unused flag
+    hipGraphExec_t whole_step_[kVerifyMax][2][2]{};                 // As DenseSegment::exec.
     int stage_capacity_ = 0;
+    int stage_batch_ = 0;     // Experts a chunk takes, at most stage_capacity_: TransferPlan::stage_divisor.
+    TransferPlan transfer_;   // ModelState::transfer, or the plan a replay times.
+    bool transfer_split_ = false; // transfer_ changes the stream policy (not the default schedule).
+    // The schedule once, for every prompt after it: the streaming path reads the results, not the plan's options.
+    void set_transfer(const TransferPlan& plan) {
+        transfer_ = plan;
+        stage_batch_ = stage_batch(stage_capacity_, plan);
+        transfer_split_ = plan.stream_all || plan.share_scale != 1.0;
+    }
+    bool replay_inputs_ = false;
     uint64_t stage_seq_ = 0;
     bool stage_copy_live_[2]{}, stage_unpack_live_[2]{}, stage_meta_live_[4]{};
     RouteCsr grouped_csr_, stage_csr_[4], peer_csr_;
@@ -4926,6 +5334,7 @@ private:
     int32_t peer_seq_ = 0;
     int peer_route_order_[kVerifyRoutesMax]{};
     int32_t peer_blocks_ = 12;
+    rdna4::ExpertCacheStats experts_{.valid = true}; // See tally_routes().
     uint64_t peer_timeout_ticks_ = 50000000ull;
 
     float * h_embd_ = nullptr;
@@ -4967,6 +5376,7 @@ public:
     void load(const rdna4::WeightIndex & index, const rdna4::ExecutionPlan &) override {
         require(!state_, "model already loaded");
         require(!index.files.empty(), "no GGUF shards provided");
+        rdna4::LoadPhases phases("nemochonk");
 
         auto st = std::make_shared<ModelState>();
         st->opts = opts_;
@@ -4996,6 +5406,7 @@ public:
             const std::string_view value = dense;
             require(value == "bf16" || value == "q8", "MOFU_NEMO_DENSE expects bf16 or q8");
             st->dense_kind = value == "bf16" ? DenseKind::BF16 : DenseKind::Q8;
+            st->dense_blocks = false;
         }
         (void)configured_pin_limit();
         if (const char* bucket = std::getenv("MOFU_NEMO_BUCKET")) {
@@ -5012,8 +5423,15 @@ public:
             st->stage2 = value == "stage2";
         }
         st->kv_q8 = !st->exact && rdna4::kvq8::enabled("MOFU_NEMO_KV_Q8");
+        // The schedule MOFU_NEMO_MOE_TRANSFER names, checked before anything is read: an 8-bit one under --reproducible fails.
+        const auto* autotune = opts_.inference.autotune.get();
+        const char* transfer_env = std::getenv("MOFU_NEMO_MOE_TRANSFER");
+        const bool tune_moves = autotune || (transfer_env && *transfer_env);
+        const std::string transfer_id = tune_moves ? transfer_override(transfer_env) : std::string{};
+        if (tune_moves) reject_low_bit_transfer(transfer_id, autotune && autotune->reproducible);
         if (st->exact) {
             st->dense_kind = DenseKind::BF16;
+            st->dense_blocks = false;
             st->bucket = BucketMode::Legacy;
             st->stage2 = false;
         }
@@ -5055,6 +5473,7 @@ public:
         // Memory-map all shards (zero copy!) and build tensor lookup map from rdna4::WeightIndex
         st->shards.resize(index.files.size());
         for (size_t i = 0; i < index.files.size(); ++i) st->shards[i].open(index.files[i]);
+        phases.mark("map");
 
         std::unordered_map<std::string, const rdna4::Tensor *> tmap;
         tmap.reserve(index.tensors.size());
@@ -5074,27 +5493,30 @@ public:
         };
 
         // Keep token_embd on CPU mmap (saves 1.50 GiB VRAM!)
-        // Rows are read straight from the mapping (staged embeddings, the DFlash-2 anchor and mask rows): [n_embd, n_vocab] BF16,
+        // Rows are read straight from the mapping (staged embeddings, the DFlash-2 anchor and mask rows): [n_embd, n_vocab],
         // every byte inside its shard.
         const auto & t_embd = must_find("token_embd.weight");
-        require(t_embd.type == 30, "expected BF16 token_embd.weight");
-        require(t_embd.dimensions.size() == 2 && t_embd.dimensions[0] == Bytes(cfg.n_embd) &&
-                    t_embd.dimensions[1] == Bytes(cfg.n_vocab) &&
-                    t_embd.bytes == Bytes(cfg.n_embd) * Bytes(cfg.n_vocab) * sizeof(uint16_t),
-                "bad BF16 shape: token_embd.weight");
-        st->host_tok_embd = reinterpret_cast<const uint16_t *>(host_ptr(t_embd));
+        const auto matrix = [](const rdna4::Tensor& t, int N, int K) { // The bytes of a row, 0 for another shape or an unknown format.
+            const auto& d = t.dimensions;
+            const size_t row = rdna4::kernels::row_size(t.type, K);
+            const bool shaped = d.size() >= 2 && d[0] == Bytes(K) && d[1] == Bytes(N) && std::all_of(d.begin() + 2, d.end(), [](auto n) { return n == 1; });
+            return shaped && t.bytes == row * size_t(N) ? row : size_t(0);
+        };
+        st->embd_type = t_embd.type;
+        st->embd_row = matrix(t_embd, cfg.n_vocab, cfg.n_embd);
+        require(st->embd_row != 0, "bad shape or format: token_embd.weight");
+        st->host_tok_embd = host_ptr(t_embd);
 
         std::vector<PlanEntry> plan;
         const int D = cfg.n_embd;
         auto add = [&](const std::string& name, PlanEntry::Target target, int N = 0, int K = 0) {
             const auto& tensor = must_find(name);
             const auto* src = host_ptr(tensor);
-            if (N || K) {
-                require(N > 0 && K > 0 && tensor.type == 30 && tensor.dimensions.size() == 2 &&
-                        tensor.dimensions[0] == Bytes(K) && tensor.dimensions[1] == Bytes(N) &&
-                        tensor.bytes == Bytes(N) * K * sizeof(uint16_t), "bad BF16 shape: " + name);
-            }
-            plan.push_back({name, src, tensor.bytes, target, N, K});
+            size_t count = 1;
+            for (const auto d : tensor.dimensions) count *= size_t(d);
+            if (N || K) require(matrix(tensor, N, K) != 0, "bad shape or format: " + name);
+            else require(count && rdna4::kernels::row_size(tensor.type, int64_t(count)) == tensor.bytes, "bad size or format: " + name);
+            plan.push_back({name, src, tensor.bytes, target, N, K, tensor.type, count});
         };
         st->layers.resize(cfg.n_layers);
         add("output_norm.weight", &st->output_norm);
@@ -5114,8 +5536,8 @@ public:
             add(p + "attn_output.weight", &lw.wo, D, cfg.is_recr(il) ? 1536 : 4096);
             if (cfg.is_recr(il)) {
                 add(p + "attn_gate.weight", &lw.wg, 1536, D);
-                add(p + "ssm_alpha.weight", &lw.ssm_alpha);
-                add(p + "ssm_beta.weight", &lw.ssm_beta);
+                add(p + "ssm_alpha.weight", &lw.ssm_alpha, cfg.ssm_n_group, D);
+                add(p + "ssm_beta.weight", &lw.ssm_beta, cfg.ssm_householder * cfg.ssm_n_group, D);
                 add(p + "ssm_conv1d.weight", &lw.ssm_conv1d);
                 add(p + "ssm_a.weight", &lw.ssm_a);
                 add(p + "ssm_dt.bias", &lw.ssm_dt_b);
@@ -5125,8 +5547,8 @@ public:
                 add(p + "indexer.q_norm.bias", &lw.idx_q_norm_b);
                 add(p + "indexer.k_norm.weight", &lw.idx_k_norm);
                 add(p + "indexer.k_norm.bias", &lw.idx_k_norm_b);
-                add(p + "indexer.attn_q_b.weight", &lw.idx_attn_q_b);
-                add(p + "indexer.attn_k.weight", &lw.idx_attn_k);
+                add(p + "indexer.attn_q_b.weight", &lw.idx_attn_q_b, cfg.indexer_n_head * cfg.indexer_head_dim, D);
+                add(p + "indexer.attn_k.weight", &lw.idx_attn_k, cfg.indexer_head_dim, D);
                 add(p + "indexer.proj.weight", &lw.idx_proj);
             }
             if (cfg.has_ffn(il)) {
@@ -5147,12 +5569,34 @@ public:
                     add(p + "ffn_routed_norm.weight", &lw.ffn_routed_norm);
                     add(p + "ffn_up_shexp.weight", &lw.ffn_up_shexp, 4096, D);
                     add(p + "ffn_down_shexp.weight", &lw.ffn_down_shexp, D, 4096);
-                    lw.host_up_exps     = reinterpret_cast<const block_mxfp4 *>(host_ptr(must_find(p + "ffn_up_exps.weight")));
-                    lw.host_down_exps   = reinterpret_cast<const block_mxfp4 *>(host_ptr(must_find(p + "ffn_down_exps.weight")));
+                    const auto &up = must_find(p + "ffn_up_exps.weight"), &down = must_find(p + "ffn_down_exps.weight");
+                    const auto L = cfg.moe_latent_size, F = cfg.n_ff_exp[il], E = cfg.n_expert;
+                    lw.up_each = size_t(F) * rdna4::kernels::row_size(up.type, L);
+                    lw.down_each = size_t(L) * rdna4::kernels::row_size(down.type, F);
+                    require(lw.up_each && up.bytes == lw.up_each * size_t(E) && qx::expert_format(up.type, lw.block.up), "bad size or format: " + up.name);
+                    require(lw.down_each && down.bytes == lw.down_each * size_t(E) && qx::expert_format(down.type, lw.block.down),
+                            "bad size or format: " + down.name);
+                    lw.raw_up = host_ptr(up);
+                    lw.raw_down = host_ptr(down);
+                    lw.host_up_exps = reinterpret_cast<const block_mxfp4*>(lw.raw_up);
+                    lw.host_down_exps = reinterpret_cast<const block_mxfp4*>(lw.raw_down);
+                    lw.block.up_bytes = lw.up_each;
+                    lw.block.down_at = lw.pinned_down_at = align256(lw.up_each);
+                    lw.block.down_bytes = lw.down_each;
+                    st->pair_bytes = std::max(st->pair_bytes, lw.block.bytes());
+                    st->block_experts |= up.type != 39 || down.type != 39;
                 }
             }
         }
 
+
+        if (st->block_experts) {
+            require(!st->exact, "MOFU_NEMO_EXACT needs MXFP4 experts");
+            st->zero_prune = ExpertSlotKind::Dense;
+            if (st->bucket == BucketMode::Legacy) st->bucket = BucketMode::Bf16; // Its reduction in the order of the routes.
+            if (st->dev1 >= 0) std::fprintf(stderr, "[mofu] nemochonk-95b: these experts run on one GPU, the second one stays idle\n");
+            st->dev1 = -1;
+        }
 
         const size_t mtp_first = plan.size();
         std::vector<float> draft_bias;
@@ -5205,29 +5649,15 @@ public:
             };
             auto add_mtp = [&](const char* name, PlanEntry::Target target, int N = 0, int K = 0) {
                 const auto& tensor = find_mtp(name);
-                bool is_q8_0 = false;
-                if (K) {
-                    bool trailing_ones = tensor.n_dims >= 2 && tensor.n_dims <= 4;
-                    for (uint32_t d = 2; trailing_ones && d < tensor.n_dims; ++d)
-                        trailing_ones = (tensor.ne[d] == 1);
-                    require(trailing_ones && tensor.ne[0] == K && tensor.ne[1] == N,
+                size_t count = 1;
+                for (uint32_t d = 0; d < tensor.n_dims; ++d) count *= size_t(tensor.ne[d]);
+                const auto type = uint32_t(tensor.type);
+                if (K)
+                    require(tensor.n_dims >= 2 && tensor.ne[0] == K && tensor.ne[1] == N && count == size_t(N) * K,
                             "bad MTP 2D shape: " + tensor.name);
-                    if (tensor.type == g4::GGMLType::BF16) {
-                        require(tensor.nbytes == size_t(N) * K * sizeof(uint16_t),
-                                "bad MTP BF16 byte size: " + tensor.name);
-                    } else if (tensor.type == g4::GGMLType::Q8_0) {
-                        require((K % 32) == 0 && tensor.nbytes == (size_t(N) * K / 32) * 34,
-                                "bad MTP Q8_0 byte size: " + tensor.name);
-                        is_q8_0 = true;
-                    } else {
-                        require(false, "expected MTP BF16 or Q8_0 tensor: " + tensor.name);
-                    }
-                } else {
-                    require(tensor.type == g4::GGMLType::F32, "expected MTP F32 tensor: " + tensor.name);
-                }
-                PlanEntry entry{name, mtp_source(tensor, tensor.nbytes), tensor.nbytes, target, N, K};
-                entry.src_q8_0 = is_q8_0;
-                plan.push_back(std::move(entry));
+                require(count && size_t(K ? N : 1) * rdna4::kernels::row_size(type, K ? K : int64_t(count)) == tensor.nbytes,
+                        "bad MTP size or format: " + tensor.name);
+                plan.push_back({name, mtp_source(tensor, tensor.nbytes), tensor.nbytes, target, N, K, type, count});
             };
             const int L = cfg.moe_latent_size, F = cfg.n_ff_exp[3];
             add_mtp("blk.40.nextn.enorm.weight", &mtp.enorm);
@@ -5250,7 +5680,7 @@ public:
             add_mtp("blk.40.ffn_pre_exp_norm.weight", &mtp.ffn_pre_exp_norm);
             add_mtp("blk.40.ffn_gate_inp.weight", &mtp.ffn_gate_inp);
             add_mtp("blk.40.exp_probs_b.bias", &mtp.ffn_exp_probs_b);
-            require(plan.back().bytes == size_t(cfg.n_expert) * sizeof(float), "bad MTP router bias shape");
+            require(plan.back().type == 0 && plan.back().count == size_t(cfg.n_expert), "bad MTP router bias");
             draft_bias.resize(cfg.n_expert);
             std::memcpy(draft_bias.data(), plan.back().src, plan.back().bytes);
             mtp.residency.resize(cfg.n_expert);
@@ -5260,13 +5690,15 @@ public:
             add_mtp("blk.40.ffn_latent_up.weight", &mtp.ffn_latent_up, D, L);
             add_mtp("blk.40.ffn_up_shexp.weight", &mtp.ffn_up_shexp, F, D);
             add_mtp("blk.40.ffn_down_shexp.weight", &mtp.ffn_down_shexp, D, F);
+            for (const char* name : {"blk.40.ffn_up_exps.weight", "blk.40.ffn_down_exps.weight"})
+                require(uint32_t(find_mtp(name).type) == 39, std::string("the MTP draft needs MXFP4 experts: ") + name);
             mtp.host_up_exps = reinterpret_cast<const block_mxfp4*>(mtp_source(
                 find_mtp("blk.40.ffn_up_exps.weight"), size_t(cfg.n_expert) * cfg.expert_up_bytes(3)));
             mtp.host_down_exps = reinterpret_cast<const block_mxfp4*>(mtp_source(
                 find_mtp("blk.40.ffn_down_exps.weight"), size_t(cfg.n_expert) * cfg.expert_down_bytes(3)));
             mtp.loaded = true;
         }
-        size_t dense_bytes = layout_dense(plan, st->dense_kind);
+        size_t dense_bytes = layout_dense(plan, st->dense_kind, st->dense_blocks);
         // Pre-allocation VRAM budget check (never silently spill to WDDM shared memory!)
         const Bytes recurrent_b = Bytes(cfg.n_recr_layers()) *
             (3 * cfg.ssm_channels() + cfg.ssm_n_group * cfg.ssm_v_dim() * cfg.ssm_d_state) * sizeof(float);
@@ -5277,7 +5709,7 @@ public:
         const Bytes mtp_reserve = (st->mtp.loaded ? Bytes(mtp_session_bytes(kv_layer_b, mtp_batch, size_t(D))) : 0) +
                                   (drafts.dflash ? Bytes(st->df2.layout.total) : 0); // DFlash-2 weights, caches and scratch
         const Bytes ordered_scratch = st->bucket == BucketMode::Legacy || opts_.max_batch < 2 ? 0 :
-            std::min<Bytes>(1024, Bytes(opts_.max_batch) * cfg.n_expert_used) * cfg.moe_latent_size * sizeof(float) +
+            (st->block_experts ? Bytes(opts_.max_batch) * cfg.n_expert_used : std::min<Bytes>(1024, Bytes(opts_.max_batch) * cfg.n_expert_used)) * cfg.moe_latent_size * sizeof(float) +
             (Bytes(opts_.max_batch) * (1 + cfg.n_expert_used) + 1 +
              (opts_.max_batch >= 64 ? 4 * (Bytes(opts_.max_batch) + 1 + 1024) : 0)) * sizeof(int32_t);
         // Snapshots, extra head rows and MQA partials of the widest verification (the defaults reserve what they always did).
@@ -5309,7 +5741,8 @@ public:
         if (!upload_dense(*st, plan, dense_bytes, avail0)) {
             st->dense_arena.release();
             st->dense_kind = DenseKind::BF16;
-            dense_bytes = layout_dense(plan, st->dense_kind);
+            st->dense_blocks = false;
+            dense_bytes = layout_dense(plan, st->dense_kind, false);
             check_dense_budget(dense_bytes);
             require(upload_dense(*st, plan, dense_bytes, avail0), "BF16 dense fallback failed");
         }
@@ -5325,9 +5758,13 @@ public:
             const auto t0 = std::chrono::steady_clock::now();
             const df2::DflashWeights weights(drafts.dflash->weights);
             const unsigned threads = std::max(1u, std::thread::hardware_concurrency());
-            const auto* output_bf16 = reinterpret_cast<const uint16_t*>(host_ptr(must_find("output.weight")));
-            const auto bytes = df2::build_df2_weights(weights, d.config, d.layout, d.options.quant, output_bf16,
-                                                      st->host_tok_embd + size_t(d.config.mask_token_id) * D, threads);
+            const auto output = std::ranges::find(plan, "output.weight", &PlanEntry::name);
+            const bool plain = output->type == 30;
+            const auto decoded = plain || d.options.head != df2::DraftHead::Q4_0 ? std::vector<uint8_t>{} : output->converted_bf16();
+            std::vector<uint16_t> mask(static_cast<size_t>(D));
+            st->embedding16(d.config.mask_token_id, mask.data());
+            const auto bytes = df2::build_df2_weights(weights, d.config, d.layout, d.options.quant,
+                                                      reinterpret_cast<const uint16_t*>(plain ? output->src : decoded.data()), mask.data(), threads);
             d.arena.alloc(st->dev0, bytes.size());
             hip_require(hipSetDevice(st->dev0), "set dev0 DFlash-2");
             hip_require(hipMemcpy(d.arena.ptr, bytes.data(), bytes.size(), hipMemcpyHostToDevice), "upload DFlash-2 weights");
@@ -5364,10 +5801,11 @@ public:
             release_whole_pages(std::move(uploaded));
         }
 
+        phases.mark("dense");
         // Fill spare VRAM on GPU 0 (and optional GPU 1) with hot MXFP4 experts (round-robin across 28 MoE layers)
         st->up_bytes = align256(cfg.expert_up_bytes(3));
         st->down_bytes = align256(cfg.expert_down_bytes(3));
-        st->pair_bytes = st->up_bytes + st->down_bytes;
+        if (!st->block_experts) st->pair_bytes = st->up_bytes + st->down_bytes; // Else that of the largest record.
         st->exp_table.assign(static_cast<size_t>(cfg.n_layers) * cfg.n_expert, ExpertSlotLoc{-1, -1});
 
         st->frequency = std::make_unique<rdna4::runtime::FrequencyResidencyTracker>(cfg.n_layers, cfg.n_expert);
@@ -5423,13 +5861,14 @@ public:
                     const uint32_t nt = st->pool->size();
                     for (int k = static_cast<int>(tid); k < count; k += static_cast<int>(nt)) {
                         const int id = ids_batch[k];
-                        const int e = id % cfg.n_expert;
-                        const auto& lw = st->layers[id / cfg.n_expert];
-                        const auto* up = draft ? st->mtp.host_up_exps : lw.host_up_exps;
-                        const auto* down = draft ? st->mtp.host_down_exps : lw.host_down_exps;
                         uint8_t * bp = pin_buf + static_cast<size_t>(k) * st->pair_bytes;
-                        pack_mxfp4_split_plane(bp, up + static_cast<size_t>(e) * n_blk, n_blk);
-                        pack_mxfp4_split_plane(bp + st->up_bytes, down + static_cast<size_t>(e) * n_blk, n_blk);
+                        if (!draft) {
+                            st->pack_slot(id, bp);
+                            continue;
+                        }
+                        const size_t first = static_cast<size_t>(id % cfg.n_expert) * n_blk;
+                        pack_mxfp4_split_plane(bp, st->mtp.host_up_exps + first, n_blk);
+                        pack_mxfp4_split_plane(bp + st->up_bytes, st->mtp.host_down_exps + first, n_blk);
                     }
                 });
                 hip_require(hipMemcpy(dst_base + static_cast<size_t>(slot) * st->pair_bytes, pin_buf,
@@ -5461,7 +5900,7 @@ public:
                           ? (avail0 - dense_bytes - state_kv_b - scratch_b - mtp_reserve) : 0;
         const Bytes cache0 = opts_.expert_cache_primary ? std::min(opts_.expert_cache_primary, free0) : free0;
         auto draft_limit = [&](int gpu, Bytes budget) {
-            if (!st->mtp.loaded || st->exact) return 0;
+            if (!st->mtp.loaded || st->exact || st->block_experts) return 0; // Slots of block experts hold no MXFP4 planes.
             const size_t slot_bytes = st->pair_bytes + (st->zero_prune != ExpertSlotKind::Dense ? sizeof(ExpertSlotDesc) : 0);
             const int capacity = static_cast<int>(std::min<Bytes>(budget / slot_bytes, Bytes(cfg.n_moe_layers() + 1) * cfg.n_expert));
             const char* name = "MOFU_NEMO_MTP_EXPERTS";
@@ -5492,6 +5931,7 @@ public:
             cache1 = opts_.expert_cache_secondary ? std::min(opts_.expert_cache_secondary, free1) : free1;
             place_cache(1, st->dev1, cache1, draft_limit(1, cache1));
         }
+        phases.mark("experts");
         // The experts whose mapped pages were read here: those now on a GPU, or all of them after a zero scan.
         std::vector<int> read;
         for (int id = 0; id < int(st->exp_table.size()); ++id)
@@ -5506,6 +5946,8 @@ public:
             st->start_mover();
         if (!st->staging && !st->zero_scans.empty())
             std::vector<ExpertZeroScan>{}.swap(st->zero_scans);
+        // The slots are known now: how prompts move the others, before any session captures a graph.
+        if (tune_moves) tune_transfer(st, autotune, transfer_id, index);
 
         std::string pin_str;
         if (st->pool->pin_mode() > 0 && !st->pool->pinned_cpus().empty()) {
@@ -5534,6 +5976,8 @@ public:
         std::fprintf(stderr, "[mofu] nemochonk expert-cache unused budget GPU0=%llu B GPU1=%llu B\n",
                      static_cast<unsigned long long>(cache0 - st->exp_cache_gpu[0].bytes),
                      static_cast<unsigned long long>(cache1 - st->exp_cache_gpu[1].bytes));
+        phases.mark("init"); // Experts go on being pinned in the background.
+        phases.print();
 
         state_ = std::move(st);
     }
@@ -5544,6 +5988,99 @@ public:
     }
 
 private:
+    // --autotune, --reproducible or MOFU_NEMO_MOE_TRANSFER (transfer_tune.hpp): the schedule of prompt expert transfers, timed by
+    // a fixed replay through a temporary session that exists only while something is measured.
+    void tune_transfer(const std::shared_ptr<ModelState>& st, const rdna4::AutotuneConfig* config, const std::string& override_id,
+                       const rdna4::WeightIndex& index) {
+        using namespace rdna4;
+        const AutotuneConfig only_override; // MOFU_NEMO_MOE_TRANSFER alone: no measurement, no cache.
+        AutotuneSession tune(config ? *config : only_override);
+        const auto& cfg = st->cfg;
+        const uint32_t context = std::min(opts_.inference.context, std::max(8192u, opts_.max_batch));
+        const int M = int(std::min<uint32_t>(256, std::min(opts_.max_batch, context)));
+        const char* stream = std::getenv("MOFU_NEMO_PREFILL_STREAM");
+        const auto set = [](const char* name) { const char* v = std::getenv(name); return v && *v; };
+        TransferSetup setup;
+        setup.block_experts = st->block_experts;
+        setup.streaming = M >= 64 && !(stream && stream[0] == '0') && st->pair_bytes > 0;
+        setup.dynamic = st->mover != nullptr;
+        setup.exact = st->exact;
+        setup.reproducible = tune.reproducible();
+        setup.split_env = set("MOFU_NEMO_PREFILL_GPU_SHARE") || set("MOFU_NEMO_PREFILL_GPU_MIN");
+        // The split a session takes from them changes what the replay streams: the key names it.
+        const auto split = split_override(std::getenv("MOFU_NEMO_PREFILL_GPU_MIN"), std::getenv("MOFU_NEMO_PREFILL_GPU_SHARE"));
+        setup.overridden = !override_id.empty();
+        // A fixed replay: in each token 8 of 10 routes to experts resident on GPU 0 (the decode hit rate the mover keeps), 2 to the
+        // first 24 cold experts of the layer, two chunks of the default staging ring.
+        constexpr int kColdSet = 24, kColdEach = 2, kLayers = 4;
+        std::vector<NemoSession::TransferTrace> all;
+        setup.cold = false;
+        for (int il = 0; il < cfg.n_layers; ++il) {
+            if (!cfg.is_moe(il)) continue;
+            std::vector<int> hot, cold;
+            for (int e = 0; e < cfg.n_expert; ++e) {
+                const int gpu = st->exp_table[size_t(il) * cfg.n_expert + e].gpu;
+                if (gpu == 0) hot.push_back(e);
+                else if (gpu < 0) {
+                    setup.cold = true;
+                    if (int(cold.size()) < kColdSet) cold.push_back(e);
+                }
+            }
+            if (auto ids = transfer_routes(hot, cold, M, cfg.n_expert_used, kColdEach); !ids.empty()) all.push_back({il, std::move(ids)});
+        }
+        std::vector<const void*> spread;
+        for (const auto& t : all) spread.push_back(&t);
+        std::vector<NemoSession::TransferTrace> traces;
+        for (const void* p : runtime::spread_layers(spread, kLayers)) traces.push_back(*static_cast<const NemoSession::TransferTrace*>(p));
+
+        std::string sig;
+        for (const auto& t : index.tensors)
+            if (t.name.ends_with("_exps.weight")) {
+                const std::string type(rdna4::kernels::row_format(t.type).name);
+                if (sig.find(type) == std::string::npos) sig += (sig.empty() ? "" : "+") + type;
+            }
+        const auto candidates = transfer_candidates(setup);
+        const KernelShapeKey key{std::string(setup.dynamic ? "nemochonk" : "nemochonk-frozen") + split_key(split), OpKind::MoeTransfer,
+                                 sig.empty() ? "none" : sig, uint32_t(M),
+                                 uint32_t(st->exp_slots[0]), uint32_t(st->exp_slots[1]), st->block_experts ? "f16" : "f32", "f32"};
+        std::unique_ptr<NemoSession> session;
+        // From the first measurement to the end of the selection: the same pinned experts for every schedule and every round,
+        // and no copy of the background threads in flight while one is timed. A cached or single choice pauses nothing.
+        std::optional<PinnedExperts::PauseGuard> pause;
+        enum class Room { kNone, kReady, kFailed } room = Room::kNone;
+        const auto prepare = [&] {
+            if (room != Room::kNone) return room == Room::kReady;
+            try {
+                if (traces.empty()) throw std::runtime_error("no layer has the resident and cold experts of the replay");
+                pause.emplace(st->pinned.get(), true);
+                session = std::make_unique<NemoSession>(st, context);
+                const double record = double(st->pair_bytes) / double(MiB); // The largest record of a block file.
+                std::fprintf(stderr, "[autotune] nemochonk moe_transfer replay: %d tokens x %zu layers, %d%% of routes on GPU 0, "
+                                     "%d cold experts a layer (%.1f MiB a layer)\n",
+                             M, traces.size(), 100 * (cfg.n_expert_used - kColdEach) / cfg.n_expert_used, kColdSet, kColdSet * record);
+                room = Room::kReady;
+            } catch (const std::exception& e) {
+                session.reset();
+                pause.reset();
+                (void)hipGetLastError(); // A failed allocation is not an error of the next launch.
+                std::fprintf(stderr, "[autotune] nemochonk: cannot replay the expert transfers (%s); default kept\n", e.what());
+                room = Room::kFailed;
+            }
+            return room == Room::kReady;
+        };
+        const auto measure = [&](const KernelCandidate& c, unsigned warmup, unsigned timed) {
+            if (!prepare()) return std::vector<double>{}; // Not measured: the default stays.
+            return session->replay_transfer(*transfer_plan(c.id), traces, M, warmup, timed);
+        };
+        const auto d = tune.select(key, candidates, measure, override_id);
+        session.reset(); // Its memory is back before the first real session.
+        pause.reset();
+        if (d.ok()) st->transfer = *transfer_plan(d.selected_id);
+        if (!tune.measuring() && !override_id.empty())
+            std::fprintf(stderr, "%s\n", describe_decision(key, d).c_str());
+        tune.save();
+    }
+
     rdna4::NemoChonkOptions opts_;
     std::shared_ptr<ModelState> state_;
 };

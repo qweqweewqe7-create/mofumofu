@@ -12,6 +12,7 @@
 #include "schedule.hpp"
 
 #include <rdna4/hardware.hpp>
+#include <rdna4/load_phases.hpp>
 #include <rdna4/prefix_cache.hpp>
 #include <rdna4/runtime/launch_profile.hpp>
 #include <rdna4/runtime/stream_done.hpp>
@@ -138,19 +139,24 @@ public:
         validate_manifest(index, config_);
         const auto& plan = options_.plan;
         if (config_.vocab_size != plan.vocab) throw std::invalid_argument("the plan belongs to another model");
+        LoadPhases phases("inkling2");
         for (const auto& f : index.files) files_.push_back(std::make_unique<MappedFile>(f));
         for (const auto& t : index.tensors) tensors_[t.name] = &t;
         // Reading at most 16 threads: memory bandwidth ends there.
         workers = std::make_unique<Workers>(std::clamp(options_.cpu.threads ? options_.cpu.threads : options_.inference.threads, 1u, 16u), options_.cpu.cpu_set);
         for (int i = 0; i < 2; ++i) staging[i].allocate(stage_bytes());
-        for (const auto& r : plan.ranks) load(r);
+        phases.mark("map");
+        for (const auto& r : plan.ranks) load(r, phases);
         for (const auto& f : files_) f->release();
         for (const auto& r : ranks) touch(*r);
+        phases.mark("page-in");
         for (auto& e : embedding) e.allocate(std::size_t(std::max(chunk, ranks.front()->lent_rows)) * kHidden);
         embedding_rows_ = bytes_of("token_embd.weight");
         embedding_norm_ = floats_of("token_embd_norm.weight");
         // The index does not outlive load().
         tensors_.clear();
+        phases.mark("init");
+        phases.print();
     }
 
     const Inkling2Config& config() const { return config_; }
@@ -239,7 +245,7 @@ private:
         }
     }
 
-    void load(const Inkling2Plan::Rank& p) {
+    void load(const Inkling2Plan::Rank& p, LoadPhases& phases) {
         auto& r = *ranks.emplace_back(std::make_unique<Rank>());
         r.device = p.gpu;
         r.first = int(p.first_layer);
@@ -272,20 +278,24 @@ private:
             r.output_norm = put(r, "output_norm.weight");
             r.output_query = put(r, "output_res_query.weight");
         }
+        phases.mark("weights");
         for (const bool nvfp4 : {true, false})
             for (unsigned i = 0; i < (nvfp4 ? p.nvfp4_slots : p.q8_slots); ++i)
                 r.expert_slots[nvfp4 ? 0 : 1].push_back({r.experts.take(slot_bytes(nvfp4))});
         r.own_cache = r.cached && options_.plan.gpu_cache && allocate_cache(r);
+        phases.mark("pin");
         if (r.own_cache) fill_cache(r);
         else fill_slots(r);
         for (int i = r.first; i < r.last; ++i)
             check(hipMemcpyAsync(r.layers[i].refs, r.layers[i].host_refs.data(), sizeof(r.layers[i].host_refs), hipMemcpyHostToDevice, r.copies),
                   "upload the expert table");
         check(hipStreamSynchronize(r.copies), "upload the weights");
+        phases.mark("experts");
         for (auto& cache : r.cache) if (cache) cache.publish(r.stream);
 
         allocate_caches(r);
         allocate_work(r, p);
+        phases.mark("init");
     }
 
     void load_layer(Rank& r, int i, bool resident) {
@@ -633,6 +643,12 @@ public:
     }
     std::span<const std::int32_t> committed_tokens() const override { return ledger_.committed(); }
     bool needs_prefix_checkpoints() const override { return true; }
+    // Every route of a decoded token. Misses were fetched from pinned RAM by the GPU, or run on the CPU.
+    ExpertCacheStats expert_cache_stats() const override {
+        auto s = experts_;
+        s.hits = decode_routes_ - s.misses;
+        return s;
+    }
 
     void save_prefix_checkpoint() override {
         if (ledger_.poisoned() || !position_) return;
@@ -901,6 +917,7 @@ private:
 
     void decode_token(std::int32_t token, bool logits) {
         const int position = int(position_);
+        decode_routes_ += kSchedule.size() * kActive;
         publish_moves();
         model_->embed({&token, 1}, model_->embedding[0].get());
         for (std::size_t i = 0; i < model_->ranks.size(); ++i) {
@@ -928,7 +945,9 @@ private:
                 const int e = route_log_[i * kActive + std::size_t(k)];
                 if (e < 0 || e >= kExperts) throw std::runtime_error("Inkling-2-Mini: invalid route");
                 places.used(l.cache_layer * kExperts + e);
-                cold_ += places.slot(l.cache_layer * kExperts + e) < 0;
+                const bool missed = places.slot(l.cache_layer * kExperts + e) < 0;
+                cold_ += missed;
+                experts_.misses += missed;
             }
             routed_ += kActive;
         }
@@ -1047,6 +1066,8 @@ private:
         }
         routed_ += kActive;
         cold_ += n;
+        experts_.misses += std::uint64_t(n);
+        experts_.cpu_fallbacks += std::uint64_t(n);
         if (!n) return 0;
         const auto begin = Clock::now();
         const auto isa = best_expert_isa();
@@ -1611,6 +1632,9 @@ private:
 
     std::size_t prefilled_ = 0, decoded_ = 0, cold_ = 0, routed_ = 0, moved_ = 0, streamed_ = 0;
     double prefill_ms_ = 0, decode_ms_ = 0, cold_ms_ = 0;
+    // For /api/status, since the session began; report() clears the counters above.
+    std::uint64_t decode_routes_ = 0;
+    ExpertCacheStats experts_{.valid = true};
 };
 
 class InklingBackend final : public ModelBackend {

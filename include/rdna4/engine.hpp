@@ -77,6 +77,13 @@ struct ImageInput {
     bool same_cells(const ImageInput& o) const { return begin == o.begin && nx == o.nx && ny == o.ny && key == o.key; }
 };
 
+// Experts of the decode routes since the session began, for GET /api/status. Hits ran from VRAM, misses did not; of those,
+// cpu_fallbacks ran on the CPU. Host counters that the engine keeps anyway: reading them costs no GPU sync.
+struct ExpertCacheStats {
+    std::uint64_t hits{}, misses{}, cpu_fallbacks{};
+    bool valid{}; // False for backends without an expert cache.
+};
+
 // Backend owns the model weights. Each session owns its KV and sequence position.
 class Session {
 public:
@@ -98,6 +105,8 @@ public:
     virtual bool accepts_images() const { return false; }
     virtual void set_images(std::span<const ImageInput>);
     virtual std::span<const ImageInput> images() const { return {}; }
+    // Read on the thread that runs the session, between calls.
+    virtual ExpertCacheStats expert_cache_stats() const { return {}; }
     virtual void prefill(std::span<const std::int32_t>, std::span<float> last_logits) = 0;
     // Commits all but the last of `ids`, the token that comes next, without logits. False: not supported, nothing done.
     virtual bool prefill_context(std::span<const std::int32_t> ids) { (void)ids; return false; }
@@ -138,6 +147,9 @@ enum class ResetMode : std::uint8_t { Kv, Full };
 // DeepSeek expert placement. Frozen = fixed placement (byte-identical parity mode). Async = dynamic
 // promotions published when uploads complete. Epoch = promotions published at token boundaries.
 enum class Placement : std::uint8_t { Frozen, Async, Epoch };
+// --autotune: how much time a load may spend timing the kernels a matrix may use (autotuner.hpp).
+enum class AutotuneMode { Off, Fast, Full };
+struct AutotuneConfig;
 struct InferenceOptions {
     int primary=0,secondary=-1;   // secondary -1 = single GPU
     unsigned context=4096,batch=1,threads=12;
@@ -146,6 +158,8 @@ struct InferenceOptions {
     bool explicit_batch=false;
     bool images=false;            // Prepare sessions for image input.
     std::optional<double> dense_ratio_small;
+    // Null: every backend runs its default kernels and measures nothing (--autotune off without --reproducible).
+    std::shared_ptr<const AutotuneConfig> autotune;
 };
 std::unique_ptr<ModelBackend> native_backend(InferenceOptions);
 // Options carry the resolved session controls. The plan supplies backend tuning.

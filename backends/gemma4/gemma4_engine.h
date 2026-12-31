@@ -68,6 +68,7 @@ typedef struct g4_tune_params {
     int32_t      f16x;
     int32_t      use_graph;
     const char * fitq_path;     // G4_FITQ
+    const void * autotune;      // const rdna4::AutotuneConfig *: time the prefill kernels at load (NULL: defaults)
 } g4_tune_params_t;
 
 // All fields -1 / NULL, size = sizeof(g4_tune_params_t).

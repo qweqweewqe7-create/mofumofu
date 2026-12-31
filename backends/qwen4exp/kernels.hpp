@@ -50,7 +50,7 @@ struct Part8 {
 };
 
 // Token embeddings (IQ4_NL or IQ4_XS rows in host memory) copied to all streams of x [M][streams][E].
-void launch_embed(hipStream_t, const void* table, bool superblocks, const int* tokens, float* x, int streams, int M, int E);
+void launch_embed(hipStream_t, const void* table, std::uint32_t type, const int* tokens, float* x, int streams, int M, int E);
 
 // x += b * 2 sigmoid(inject / 4) unless b is null; n = rms(x) * gamma for each stream, as floats and Q8.
 void launch_mix_in(hipStream_t, float* x, const float* b, const float* low, int low_rank, const float* gamma, float* n,
@@ -194,8 +194,33 @@ struct Mix {
 };
 void launch_mix(hipStream_t, const Mix&, float* x, const float* b, const float* spread, float* low, float* n, Act* nq, float* mixed, Act* q,
                 Meeting*, int M, int E, float eps, const Router* router);
-enum class ExpertFormat { Q4_0, Q8_0, Q4_K, Q5_K, Q6_K, IQ4_XS, IQ4_NL, Q2_0, IQ2_S, IQ3_XXS, IQ3_S };
-bool expert_format(std::uint32_t ggml_type, ExpertFormat&);
+enum class ExpertFormat { Q4_0, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_XS, IQ4_NL, Q2_0, IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, MXFP4, Q4_1, Q5_0, Q5_1 };
+inline bool expert_format(std::uint32_t type, ExpertFormat& f) {
+    switch (type) {
+    case 2: f = ExpertFormat::Q4_0; return true;
+    case 3: f = ExpertFormat::Q4_1; return true;
+    case 6: f = ExpertFormat::Q5_0; return true;
+    case 7: f = ExpertFormat::Q5_1; return true;
+    case 8: f = ExpertFormat::Q8_0; return true;
+    case 10: f = ExpertFormat::Q2_K; return true;
+    case 11: f = ExpertFormat::Q3_K; return true;
+    case 12: f = ExpertFormat::Q4_K; return true;
+    case 13: f = ExpertFormat::Q5_K; return true;
+    case 14: f = ExpertFormat::Q6_K; return true;
+    case 16: f = ExpertFormat::IQ2_XXS; return true;
+    case 17: f = ExpertFormat::IQ2_XS; return true;
+    case 18: f = ExpertFormat::IQ3_XXS; return true;
+    case 19: f = ExpertFormat::IQ1_S; return true;
+    case 20: f = ExpertFormat::IQ4_NL; return true;
+    case 21: f = ExpertFormat::IQ3_S; return true;
+    case 22: f = ExpertFormat::IQ2_S; return true;
+    case 23: f = ExpertFormat::IQ4_XS; return true;
+    case 29: f = ExpertFormat::IQ1_M; return true;
+    case 39: f = ExpertFormat::MXFP4; return true;
+    case 42: f = ExpertFormat::Q2_0; return true;
+    default: return false;
+    }
+}
 // The routed experts and the shared one. A record is [gate | up | down], in VRAM or mapped host memory.
 struct Experts {
     std::size_t up_at, down_at, down_bytes; // Offsets inside a record.

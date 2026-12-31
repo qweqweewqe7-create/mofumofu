@@ -2,6 +2,7 @@
 #include "device.hpp"
 
 #include <algorithm>
+#include <type_traits>
 
 namespace q35::gpu {
 namespace {
@@ -30,7 +31,53 @@ __device__ __forceinline__ uint4 load16(const std::uint8_t* p) {
 }
 __device__ __forceinline__ void to_words(const uint4& v, std::uint32_t (&w)[4]) { w[0] = v.x, w[1] = v.y, w[2] = v.z, w[3] = v.w; }
 
-template<QType T> struct Weights;
+template<QType T> struct SliceOf;
+template<> struct SliceOf<QType::Q4_1> { using type = slices::Q4_1; };
+template<> struct SliceOf<QType::Q5_0> { using type = slices::Q5_0; };
+template<> struct SliceOf<QType::Q5_1> { using type = slices::Q5_1; };
+template<> struct SliceOf<QType::Q2_K> { using type = slices::Q2_K; };
+template<> struct SliceOf<QType::Q3_K> { using type = slices::Q3_K; };
+template<> struct SliceOf<QType::IQ2_XXS> { using type = slices::IQ2_XXS; };
+template<> struct SliceOf<QType::IQ2_XS> { using type = slices::IQ2_XS; };
+template<> struct SliceOf<QType::IQ3_XXS> { using type = slices::IQ3_XXS; };
+template<> struct SliceOf<QType::IQ1_S> { using type = slices::IQ1_S; };
+template<> struct SliceOf<QType::IQ4_NL> { using type = slices::IQ4_NL; };
+template<> struct SliceOf<QType::IQ3_S> { using type = slices::IQ3_S; };
+template<> struct SliceOf<QType::IQ2_S> { using type = slices::IQ2_S; };
+template<> struct SliceOf<QType::IQ1_M> { using type = slices::IQ1_M; };
+template<> struct SliceOf<QType::MXFP4> { using type = slices::MXFP4; };
+template<> struct SliceOf<QType::Q2_0> { using type = slices::Q2_0; };
+
+// Any format of slices.hpp. A slice lasts for two or four steps.
+template<QType T> struct Weights {
+    using F = typename SliceOf<T>::type;
+    static constexpr float kScale = kLift;
+    static constexpr int kCodes = [] { if constexpr (slices::Coded<F>) return F::kCodes; else return 0; }();
+    static constexpr bool kSpread = std::is_base_of_v<slices::Planes, F>; // Its parts are 16 weights of four neighbouring blocks.
+    slices::Slice<F::kParts> s;
+    int part, word;
+    const std::uint32_t* codes;
+    __device__ __forceinline__ void load(const std::uint8_t* w, int step, int side) {
+        part = kSpread ? step & 3 : F::kParts == 4 ? (step & 1) * 2 + side : step & 1;
+        word = F::kParts == 4 ? 0 : 4 * side;
+        if (step & (kSpread ? 3 : 1)) return;
+        const int slice = kSpread ? (step >> 2) * 2 + side : step >> 1;
+        if constexpr (kCodes > 0) F::read(w, slice, s, codes);
+        else F::read(w, slice, s);
+    }
+    __device__ __forceinline__ void expand(Half8& a, Half8& b) const {
+        std::uint32_t v[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) v[i] = s.q[part][word + i];
+        const Half8 scale = splat(static_cast<_Float16>(s.scale[part] * kScale));
+        a = widen_signed(v[0], v[1]) * scale;
+        b = widen_signed(v[2], v[3]) * scale;
+        if constexpr (F::kOffset) {
+            const Half8 offset = splat(static_cast<_Float16>(s.offset[part] * kScale));
+            a += offset, b += offset;
+        }
+    }
+};
 
 template<> struct Weights<QType::Q8_0> {
     static constexpr float kScale = kLift;
@@ -229,6 +276,9 @@ template<QType T, Mode kMode> __global__ __launch_bounds__(128) void k_gemm(cons
     __shared__ __align__(16) _Float16 xs[2][kTileRows][32];
     __shared__ __align__(16) _Float16 ws[2][2 * kTileRows][32];
     __shared__ std::int32_t routes[kExpert ? kTileRows : 1];
+    constexpr int kCodebook = [] { if constexpr (requires { Weights<T>::kCodes; }) return Weights<T>::kCodes ? Weights<T>::kCodes : 1; else return 1; }();
+    __shared__ std::uint32_t codes[kCodebook];
+    if constexpr (kCodebook > 1) reinterpret_cast<slices::Codes<typename Weights<T>::F>*>(codes)->load();
     const int t = threadIdx.x, lane = t & 31, wave = t >> 5, li = lane & 15, lh = lane >> 4, row = t >> 1, side = t & 1;
 
     int rows, from = 0, m_tile = 0, n0, outputs, stride = 0;
@@ -303,6 +353,8 @@ template<QType T, Mode kMode> __global__ __launch_bounds__(128) void k_gemm(cons
 
     uint4 x_next[2] = {};
     Weights<T> w_next[2] = {};
+    if constexpr (kCodebook > 1)
+        for (auto& next : w_next) next.codes = codes;
     const auto fetch = [&](int step) __attribute__((always_inline)) {
         if (x_row) {
             const auto* p = reinterpret_cast<const uint4*>(x_row + std::size_t(step) * x_step + 16 * side);
@@ -410,6 +462,21 @@ template<Mode kMode> void launch_products(hipStream_t s, QType type, const dim3&
     case QType::F16: k_gemm<QType::F16, kMode><<<grid, 128, 0, s>>>(a); break;
     case QType::BF16: k_gemm<QType::BF16, kMode><<<grid, 128, 0, s>>>(a); break;
     case QType::F32: k_gemm<QType::F32, kMode><<<grid, 128, 0, s>>>(a); break;
+    case QType::Q4_1: k_gemm<QType::Q4_1, kMode><<<grid, 128, 0, s>>>(a); break;
+    case QType::Q5_0: k_gemm<QType::Q5_0, kMode><<<grid, 128, 0, s>>>(a); break;
+    case QType::Q5_1: k_gemm<QType::Q5_1, kMode><<<grid, 128, 0, s>>>(a); break;
+    case QType::Q2_K: k_gemm<QType::Q2_K, kMode><<<grid, 128, 0, s>>>(a); break;
+    case QType::Q3_K: k_gemm<QType::Q3_K, kMode><<<grid, 128, 0, s>>>(a); break;
+    case QType::IQ2_XXS: k_gemm<QType::IQ2_XXS, kMode><<<grid, 128, 0, s>>>(a); break;
+    case QType::IQ2_XS: k_gemm<QType::IQ2_XS, kMode><<<grid, 128, 0, s>>>(a); break;
+    case QType::IQ3_XXS: k_gemm<QType::IQ3_XXS, kMode><<<grid, 128, 0, s>>>(a); break;
+    case QType::IQ1_S: k_gemm<QType::IQ1_S, kMode><<<grid, 128, 0, s>>>(a); break;
+    case QType::IQ4_NL: k_gemm<QType::IQ4_NL, kMode><<<grid, 128, 0, s>>>(a); break;
+    case QType::IQ3_S: k_gemm<QType::IQ3_S, kMode><<<grid, 128, 0, s>>>(a); break;
+    case QType::IQ2_S: k_gemm<QType::IQ2_S, kMode><<<grid, 128, 0, s>>>(a); break;
+    case QType::IQ1_M: k_gemm<QType::IQ1_M, kMode><<<grid, 128, 0, s>>>(a); break;
+    case QType::MXFP4: k_gemm<QType::MXFP4, kMode><<<grid, 128, 0, s>>>(a); break;
+    case QType::Q2_0: k_gemm<QType::Q2_0, kMode><<<grid, 128, 0, s>>>(a); break;
     default: throw std::invalid_argument("qwen35: weight format");
     }
     launched("matrix products");
@@ -1291,6 +1358,10 @@ GemmArgs expert_args(const ExpertBatch& b, const _Float16* x, _Float16* y, QType
 }
 } // namespace
 
+bool fp8_runs(const Fp8Room& room, QType type, int M, int cols) {
+    return fp8_format(type) && room.data && (reinterpret_cast<std::uintptr_t>(room.data) & 15u) == 0 && M > 16 && cols % 256 == 0 &&
+           fp8_bytes(M, cols) <= room.bytes;
+}
 void launch_add_norm(hipStream_t s, float* x, const float* y, const float* gamma, _Float16* n, float* n32, int M, int E, float eps,
                      bool n_tiled) {
     k_add_norm<<<M, 256, 0, s>>>(x, y, gamma, n, n32, E, eps, n_tiled && (E % 32 == 0));

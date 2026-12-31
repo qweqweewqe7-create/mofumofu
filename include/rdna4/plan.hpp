@@ -1,6 +1,7 @@
 #pragma once
 
 #include "engine.hpp"
+#include "autotuner.hpp"
 #include "calibration_v3.hpp"
 #include "runtime/decoder_desc.hpp"
 
@@ -37,6 +38,7 @@ struct UserRequest {
     std::string model_hash;
     std::span<const ModelSplitRecord> verified_splits;
     bool reproducible = false, fitq = false;
+    AutotuneMode autotune = AutotuneMode::Off; // --autotune: measure kernel candidates at load (opt-in).
     bool images = false; // An image encoder is loaded beside the model.
     int gemma_ff0_blocks{-1}, gemma_vocab0{-1}, gemma_swa_kv0{-1}, gemma_glb_kv0{-1};
 };
@@ -93,6 +95,7 @@ struct GemmaMoePlan {
     std::size_t resident_experts{}, total_experts{};
     Bytes vram_budget{}, expert_vram_bytes{}, expert_host_bytes{};
     Bytes draft_vram_bytes{};
+    Bytes record_bytes{}; // Of an expert's slot.
     bool hybrid{}; // Not all experts are in VRAM.
     bool cache{};  // Those outside are in pinned RAM and move in when used. Otherwise they run on the CPU.
 };
@@ -211,6 +214,9 @@ struct PlacementPlan : ExecutionPlan {
                  GenericDensePlan, Inkling2Plan, Qwen35Plan> backend;
     bool runnable{}; // The estimated allocation fits and has a supported runtime path.
     bool crowds_others{}; // It fits only without the VRAM that other programs use now.
+    AutotuneMode autotune{AutotuneMode::Off};
+    std::vector<TensorTypeCount> tensor_types; // What the file holds, which its name may not say.
+    std::string tensor_signature;
     std::vector<std::string> rationale;
 };
 

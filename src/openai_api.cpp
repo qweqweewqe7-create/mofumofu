@@ -461,9 +461,10 @@ void ServerTelemetry::begin() {
     busy_ = true;
 }
 
-void ServerTelemetry::finish(const ServerTurn& turn) {
+void ServerTelemetry::finish(const ServerTurn& turn, const ExpertCacheStats& experts) {
     std::lock_guard lock(mutex_);
     busy_ = false;
+    if (experts.valid) experts_ = experts;
     ++total_requests_;
     prompt_tokens_ += turn.prompt_tokens;
     generated_tokens_ += turn.generated_tokens;
@@ -527,6 +528,7 @@ ServerStatusSnapshot ServerTelemetry::snapshot(std::size_t pending_requests) con
     out.total_generated_tokens = generated_tokens_;
     out.uptime_seconds = std::chrono::duration<double>(Clock::now() - started_).count();
     out.history.assign(history_.begin(), history_.end());
+    out.expert_cache = experts_;
     if (!history_.empty()) {
         const auto& last = history_.back();
         out.last_pp_tok_s = last.pp_tok_s;
@@ -575,9 +577,15 @@ std::string status_json(const ServerStatusSnapshot& s) {
         {"last_tg_tok_s", real(s.last_tg_tok_s)}, {"last_ttft_ms", real(s.last_ttft_ms)},
         {"last_acceptance_rate", real(s.last_acceptance_rate)},
         {"last_tokens_per_verify", real(s.last_tokens_per_verify)}};
-    return json::serialize(Object{{"object", "mofu.status"}, {"version", m.version.empty() ? "unknown" : m.version},
+    Object status{{"object", "mofu.status"}, {"version", m.version.empty() ? "unknown" : m.version},
         {"model", std::move(model)}, {"hardware", std::move(hardware)}, {"metrics", std::move(metrics)},
-        {"history", std::move(history)}});
+        {"history", std::move(history)}};
+    if (const auto& e = s.expert_cache; e.valid) {
+        const auto routes = e.hits + e.misses;
+        status["expert_cache"] = Object{{"hits", integer(e.hits)}, {"misses", integer(e.misses)},
+            {"hit_rate", real(routes ? double(e.hits) / double(routes) : 0)}, {"cpu_fallbacks", integer(e.cpu_fallbacks)}};
+    }
+    return json::serialize(std::move(status));
 }
 
 // Another local server that ran on this address may have left a service worker in the browser. That

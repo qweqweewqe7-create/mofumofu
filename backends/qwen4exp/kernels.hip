@@ -60,6 +60,34 @@ __global__ void k_embed(const uint8_t* table, const int* tokens, float* x, int s
         for (int c = 0; c < streams; ++c) x[(size_t(blockIdx.x) * streams + c) * E + i] = d * float(kNl[nibble]);
     }
 }
+// The formats of the experts. E is a multiple of 256.
+template <typename Format>
+__global__ void k_embed_slices(const uint8_t* table, const int* tokens, float* x, int streams, int E) {
+    __shared__ Codes<Format> codes;
+    codes.load();
+    const auto* row = table + size_t(tokens[blockIdx.x]) * (E / 256 * kSuper<Format>);
+    auto* to = x + size_t(blockIdx.x) * streams * E;
+    for (int i = threadIdx.x; i < E / kSlice; i += blockDim.x) {
+        Slice<Format::kParts> s;
+        read_slice<Format>(row, i, s, codes);
+        for (int p = 0; p < Format::kParts; ++p) {
+            const int first = Format::block(i, p) * 32 + Format::word(i, p) * 4;
+            for (int k = 0; k < kSlice / Format::kParts; ++k) {
+                float v = s.scale[p] * float(int8_t(s.q[p][k / 4] >> k % 4 * 8));
+                if constexpr (Format::kOffset) v += s.offset[p];
+                for (int c = 0; c < streams; ++c) to[size_t(c) * E + first + k] = v;
+            }
+        }
+    }
+}
+template <bool Brain>
+__global__ void k_embed_half(const uint16_t* table, const int* tokens, float* x, int streams, int E) {
+    const auto* row = table + size_t(tokens[blockIdx.x]) * E;
+    for (int i = threadIdx.x; i < E; i += blockDim.x) {
+        const float v = Brain ? __builtin_bit_cast(float, uint32_t(row[i]) << 16) : __half2float(__builtin_bit_cast(__half, row[i]));
+        for (int c = 0; c < streams; ++c) x[(size_t(blockIdx.x) * streams + c) * E + i] = v;
+    }
+}
 
 // One workgroup a stream.
 template <bool Add, int Turns>
@@ -1259,26 +1287,7 @@ __global__ __launch_bounds__(256) void k_attn_join(const float* __restrict__ par
         else store_act(value, out[(size_t(m) * heads + h) * 8 + i]);
     }
 }
-template <typename Format>
-__device__ __forceinline__ float slice_dot(const Slice<Format::kParts>& s, int slice, const Act* x) {
-    float sum = 0;
-    for (int p = 0; p < Format::kParts; ++p) {
-        const auto& in = x[Format::block(slice, p)];
-        const auto* q = reinterpret_cast<const int*>(in.qs) + Format::word(slice, p);
-        int v = 0;
-        for (int i = 0; i < Slice<Format::kParts>::kWords; ++i) v = dot4(int(s.q[p][i]), q[i], v);
-        sum = fmaf(s.scale[p] * in.d, float(v), sum);
-        if constexpr (Format::kOffset) sum = fmaf(s.offset[p], in.s, sum);
-    }
-    return sum;
-}
 
-// Calls run<count>() for a count from 1 to Max, so its loops have a fixed length.
-template <int Max, int N = 1, class F>
-__device__ __forceinline__ void exactly(int count, F&& run) {
-    if (count == N) run.template operator()<N>();
-    else if constexpr (N < Max) exactly<Max, N + 1>(count, run);
-}
 
 constexpr int kDownParts = 16; // Workgroups that copy the down matrix of an expert.
 // Copies part of an expert to its slot, and what was there to host memory if somebody wants it.
@@ -1554,27 +1563,16 @@ void with_rows(int M, F&& run) {
 }
 } // namespace
 
-bool expert_format(std::uint32_t type, ExpertFormat& f) {
-    switch (type) {
-    case 2: f = ExpertFormat::Q4_0; return true;
-    case 8: f = ExpertFormat::Q8_0; return true;
-    case 12: f = ExpertFormat::Q4_K; return true;
-    case 13: f = ExpertFormat::Q5_K; return true;
-    case 14: f = ExpertFormat::Q6_K; return true;
-    case 18: f = ExpertFormat::IQ3_XXS; return true;
-    case 20: f = ExpertFormat::IQ4_NL; return true;
-    case 21: f = ExpertFormat::IQ3_S; return true;
-    case 22: f = ExpertFormat::IQ2_S; return true;
-    case 23: f = ExpertFormat::IQ4_XS; return true;
-    case 42: f = ExpertFormat::Q2_0; return true;
-    default: return false;
-    }
-}
-
-void launch_embed(hipStream_t s, const void* table, bool superblocks, const int* tokens, float* x, int streams, int M, int E) {
+void launch_embed(hipStream_t s, const void* table, std::uint32_t type, const int* tokens, float* x, int streams, int M, int E) {
     const auto* t = static_cast<const uint8_t*>(table);
-    if (superblocks) k_embed<true><<<dim3(M), dim3(256), 0, s>>>(t, tokens, x, streams, E);
-    else k_embed<false><<<dim3(M), dim3(256), 0, s>>>(t, tokens, x, streams, E);
+    const auto* half = static_cast<const uint16_t*>(table);
+    if (ExpertFormat f; type == 23) k_embed<true><<<dim3(M), dim3(256), 0, s>>>(t, tokens, x, streams, E);
+    else if (type == 20) k_embed<false><<<dim3(M), dim3(256), 0, s>>>(t, tokens, x, streams, E);
+    else if (type == 30) k_embed_half<true><<<dim3(M), dim3(256), 0, s>>>(half, tokens, x, streams, E);
+    else if (type == 1) k_embed_half<false><<<dim3(M), dim3(256), 0, s>>>(half, tokens, x, streams, E);
+    else if (E % 256 == 0 && expert_format(type, f))
+        with_format(f, [&]<class Format>(Format) { k_embed_slices<Format><<<dim3(M), dim3(64), 0, s>>>(t, tokens, x, streams, E); });
+    else no_kernel("embedding");
     ok("embed");
 }
 void launch_mix_in(hipStream_t s, float* x, const float* b, const float* low, int low_rank, const float* gamma, float* n, Act* q,

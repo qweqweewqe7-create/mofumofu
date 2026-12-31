@@ -147,7 +147,9 @@ std::shared_ptr<Context> load_gemma(const InferenceOptions& opt, const WeightInd
     cfg.model_path = s->path.c_str();
     std::fprintf(stderr, "[mofu] gemma: %s, ctx=%u, ubatch=%u\n", single ? "single GPU" : "TP2", s->limit, s->batch);
     char err[2048]{};
-    s->gem.reset(g4_load(&cfg, err, sizeof(err)));
+    auto tune = g4_default_tune_params();
+    tune.autotune = opt.autotune.get();
+    s->gem.reset(g4_load_ex(&cfg, &tune, err, sizeof(err)));
     if (!s->gem) throw std::runtime_error(err);
     s->vocab = g4_vocab_size(s->gem.get());
     s->positions.resize(s->batch);

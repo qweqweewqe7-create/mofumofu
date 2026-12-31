@@ -127,6 +127,12 @@ public:
 
     bool accepts_images() const override { return images_on_; }
     std::span<const rdna4::ImageInput> images() const override { return images_; }
+    // Either GPU holds a hit. The GPU reads the others from RAM; none runs on the CPU.
+    rdna4::ExpertCacheStats expert_cache_stats() const override {
+        const auto s = engine_.stats();
+        const auto hits = s.hits + s.away - before_.hits - before_.away;
+        return {.hits = hits, .misses = s.routes - before_.routes - hits, .valid = true};
+    }
     void set_images(std::span<const rdna4::ImageInput> images) override {
         if (!images_on_ && !images.empty()) throw std::invalid_argument("this session does not accept images");
         rdna4::runtime::check_images(images, context_);
@@ -310,6 +316,7 @@ public:
         o.peer_reserve = options_.second_reserve;
         o.expert_ram = options_.expert_ram;
         o.expert_loose = options_.expert_loose;
+        o.autotune = i.autotune;
         // MOFU_QWEN4_PROFILE=1: GPU time of each stage on stderr. The time stamps between the launches cost some speed.
         const auto* profile = std::getenv("MOFU_QWEN4_PROFILE");
         if (profile && std::string_view(profile) != "0") o.times = [stages = std::make_shared<Stages>()](const char* stage, double ms) { stages->add(stage, ms); };

@@ -1,7 +1,7 @@
 # Muse-Glimmer FITQ files
 
-Status: the CPU side is complete (reader, reference math, planner). The GPU engine cannot run these files yet and refuses
-them before touching a device. `--plan-only` and `mofu-inspect` accept them.
+Status: the GPU engine runs the codes `t2`, `t3`, `t3p5`, `t4`, `t5` and `t6`. Files with `t2p5` are refused before a device is
+touched. `--plan-only` and `mofu-inspect` read only the header.
 
 ```
 mofu D:\models\Muse-FITQ\t4 --draft D:\models\Muse-FITQ\drafters\5l-kor\drafter.fitq --ctx 65536 --plan-only

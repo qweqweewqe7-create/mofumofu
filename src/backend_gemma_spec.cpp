@@ -221,7 +221,7 @@ private:
 
 class GemmaBackend final : public ModelBackend {
 public:
-    explicit GemmaBackend(GemmaPlan p) : plan_(std::move(p)) {}
+    GemmaBackend(GemmaPlan p, std::shared_ptr<const AutotuneConfig> autotune) : plan_(std::move(p)), autotune_(std::move(autotune)) {}
     std::size_t vocab() const override { return g4_vocab_size(engine_.get()); }
     void describe_split(PlacementPlan& out) const override {
         out.backend = backend::describe_gemma_split(model_path_, plan_);
@@ -253,6 +253,7 @@ public:
         t.pp_overlap = plan_.pp_overlap;
         t.pp_chunks = plan_.pp_chunks;
         t.fp8x = plan_.fp8x;
+        t.autotune = autotune_.get();
         char error[2048]{};
         auto* engine = g4_load_ex(&p, &t, error, sizeof(error));
         if (!engine) throw std::runtime_error(error);
@@ -267,12 +268,13 @@ public:
 
 private:
     GemmaPlan plan_;
+    std::shared_ptr<const AutotuneConfig> autotune_;
     std::string model_path_, draft_path_;
     Engine engine_;
 };
 }
 
-std::unique_ptr<ModelBackend> gemma_planned_backend(GemmaPlan p) {
-    return std::make_unique<GemmaBackend>(std::move(p));
+std::unique_ptr<ModelBackend> gemma_planned_backend(GemmaPlan p, std::shared_ptr<const AutotuneConfig> autotune) {
+    return std::make_unique<GemmaBackend>(std::move(p), std::move(autotune));
 }
 } // namespace rdna4

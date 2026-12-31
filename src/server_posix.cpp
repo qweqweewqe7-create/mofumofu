@@ -555,10 +555,10 @@ private:
                     produced = true;
                     if (!cancel_) send_response(socket, response, job.origin);
                 }
-                telemetry_.finish(turn);
+                telemetry_.finish(turn, session_->expert_cache_stats());
             } catch (const std::exception& e) {
                 std::fprintf(stderr, "[mofu] request failed: %s\n", e.what());
-                if (produced) telemetry_.finish(turn);
+                if (produced) telemetry_.finish(turn, session_->expert_cache_stats());
                 else telemetry_.fail();
                 if (cancel_) continue;
                 const auto error = api_error(500, "generation failed");

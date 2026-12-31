@@ -204,7 +204,7 @@ void test_desc(const fs::path & dir) {
 
     // Rejections: unsupported weight type, head_dim, arch.
     auto bad = index_of(llama3_8b());
-    for (auto & t : bad.tensors) if (t.name == "blk.5.ffn_up.weight") t.type = 3; // Q4_1
+    for (auto & t : bad.tensors) if (t.name == "blk.5.ffn_up.weight") t.type = 40; // NVFP4
     bool threw = false;
     try { (void)dense_desc(bad); } catch (const std::invalid_argument &) { threw = true; }
     CHECK(threw);

@@ -1,5 +1,5 @@
 #pragma once
-// Shared RDNA 4 (gfx1200 / gfx1201) FITQ 1.0 linear algebra kernels (t2/t4/t5/t6 packed and plain8).
+// Shared RDNA 4 (gfx1200 / gfx1201) FITQ 1.0 linear algebra kernels (t2, t3, t3p5, t4, t5, t6 packed and plain8).
 //
 // Layout and decode constants follow Morrowmake/fitq FORMAT.md v1.0.5 (Copyright 2026 Morrowmake, Apache-2.0).
 // Every launch takes an explicit HIP stream and explicit caller-owned scratch memory (no hidden allocations).
@@ -9,6 +9,9 @@
 
 namespace rdna4::fitq::gpu {
 
+// MatrixDesc::bits for a code of `step` bits per four weights, 0: no kernel.
+constexpr int code_bits(unsigned step) { return step == 14 ? 35 : step % 4 || step < 8 || step > 24 ? 0 : int(step / 4); }
+
 struct MatrixDesc {
     const void* data{};                // Packed 16x16 tiles (u32 streams) or row-major u8 for plain8 (bits == 8).
     const std::uint16_t* scales{};     // [N] FP16 per-row scales (s_row / scale).
@@ -16,7 +19,7 @@ struct MatrixDesc {
     const std::uint8_t* out_signs{};   // [N/8] bit-packed output signs (unused when rot_out == 1).
     int rows{};                        // N (multiple of 16; multiple of 128 when rot_out == 128).
     int cols{};                        // K (multiple of 16; multiple of rot_in).
-    int bits{};                        // 2 (t2), 4 (t4), 5 (t5), 6 (t6), or 8 (plain8).
+    int bits{};                        // 2 (t2), 3 (t3), 4 (t4), 5 (t5), 6 (t6), 8 (plain8), or 35 for t3p5.
     int rot_in{1};                     // 1, 256, 512, 4096, or 8192.
     int rot_out{1};                    // 1 or 128.
     float unit{1.0f};                  // Code unit (1.0f for plain8).
@@ -66,11 +69,11 @@ struct OutputPart {
 };
 
 // Multiplies up to 4 matrices sharing (cols, bits, rot_in, in_signs) against one PreparedActivation.
-// Fuses matmuls into a single kernel launch for M <= 8 (packed t2/t4/t5/t6), and batches rot_out == 128 Hadamards.
+// Fuses matmuls into a single kernel launch for M <= 8 (packed codes), and batches rot_out == 128 Hadamards.
 void linear_prepared_multi(hipStream_t stream, const OutputPart* parts, int count, const PreparedActivation& act);
 
 // Fused SwiGLU: y[M, N] = SiLU(gate * x) * (up * x) in a single pass over prepared activations, supporting both
-// rot_out == 1 and rot_out == 128. Requires matching rows, cols, bits, rot_in, in_signs, rot_out (packed t2/t4/t5/t6).
+// rot_out == 1 and rot_out == 128. Requires matching rows, cols, bits, rot_in, in_signs, rot_out (packed codes).
 // When rot_out == 128, up_tmp must point to caller-owned [M, N] FP32 scratch; unused otherwise.
 void linear_swiglu_prepared(hipStream_t stream, const MatrixDesc& gate, const MatrixDesc& up,
                             const PreparedActivation& act, float* y, float* up_tmp = nullptr);

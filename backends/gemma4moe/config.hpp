@@ -33,6 +33,10 @@ inline constexpr std::uint32_t kGgmlQ4_0 = 2, kGgmlF32 = 0;
 inline constexpr int kMaxDecodeRows = 4;
 inline constexpr int kDecodeTopK = 8;
 inline constexpr int kMaxDecodeRoutes = kMaxDecodeRows * kDecodeTopK;
+inline constexpr int kPromptSlots = 48;
+constexpr bool cache_eligible(std::size_t resident, bool enabled, bool layer_policy) {
+    return enabled && layer_policy && resident >= 4 * kPromptSlots;
+}
 inline constexpr int kExpertFf = 704;
 
 struct ExpertGroup {
@@ -69,6 +73,7 @@ struct LayerCfg {
     int n_head_kv = 8;
     int head_dim = 256;
     float rope_base = 10000.0f;
+    std::size_t gate_up_bytes = 0, down_bytes = 0; // Of an expert, 0: Q4_0.
 };
 
 struct Config {
@@ -77,6 +82,9 @@ struct Config {
     int head_dim_swa = 256, head_dim_glb = 512;
     float eps = 1e-6f, softcap = 30.0f, rope_base_glb = 1e6f, rope_base_swa = 1e4f;
     std::vector<LayerCfg> layers;
+    // Only routed experts determine CPU eligibility and the layout of a cache slot.
+    bool q4_experts = true;
+    std::size_t record_bytes = 0, all_expert_bytes = 0; // Set by use_expert_bytes.
 
     // Parses and validates the GGUF metadata and tensor directory. Every tensor the backend reads must
     // exist with the expected type and shape; anything else is rejected with a message in err.
@@ -92,7 +100,24 @@ struct Config {
     }
     std::size_t gate_up_bytes() const { return std::size_t(2 * expert_ff) * q4_0_row_bytes(std::size_t(n_embd)); }
     std::size_t down_bytes() const { return std::size_t(n_embd) * q4_0_row_bytes(std::size_t(expert_ff)); }
-    std::size_t expert_bytes() const { return gate_up_bytes() + down_bytes(); }
+    std::size_t gate_up_bytes(int il) const { const auto n = layers[std::size_t(il)].gate_up_bytes; return n ? n : gate_up_bytes(); }
+    std::size_t down_bytes(int il) const { const auto n = layers[std::size_t(il)].down_bytes; return n ? n : down_bytes(); }
+    // Of a slot: any expert fits.
+    std::size_t expert_bytes() const { return record_bytes ? record_bytes : gate_up_bytes() + down_bytes(); }
+    std::size_t all_experts() const { return all_expert_bytes ? all_expert_bytes : std::size_t(n_layer) * std::size_t(n_expert) * expert_bytes(); }
+    // For files with other formats, once the layers have their sizes.
+    void use_expert_bytes() {
+        q4_experts = false;
+        record_bytes = all_expert_bytes = 0;
+        std::size_t most = 0, all = 0;
+        for (int il = 0; il < n_layer; ++il) {
+            const auto n = gate_up_bytes(il) + down_bytes(il);
+            most = n > most ? n : most;
+            all += n * std::size_t(n_expert);
+        }
+        record_bytes = (most + 255) / 256 * 256;
+        all_expert_bytes = all;
+    }
 };
 
 // The shape the backend accepts (gemma-4-26B-A4B: 30 layers, hidden 2816, 128 experts, top-8).

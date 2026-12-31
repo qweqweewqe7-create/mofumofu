@@ -58,6 +58,7 @@ public:
     }
     bool accepts_images() const override { return true; }
     std::span<const ImageInput> images() const override { return images_; }
+    ExpertCacheStats expert_cache_stats() const override { return engine_->expert_cache_stats(); }
     void set_images(std::span<const ImageInput> images) override {
         runtime::check_images(images, context_, engine_->batch());
         images_.assign(images.begin(), images.end());
@@ -285,11 +286,12 @@ public:
         o.context = opt_.context;
         o.batch = plan_ ? plan_->max_batch : opt_.batch;
         o.threads = opt_.threads;
+        o.autotune = opt_.autotune;
         if (plan_) {
             o.vram_budget = plan_->vram_budget;
             o.max_resident = plan_->resident_experts;
             o.expert_cache = plan_->cache || !plan_->hybrid;
-            if (plan_->cache) o.host_records = std::size_t(plan_->expert_host_bytes / g4moe::default_a4b_config().expert_bytes());
+            if (plan_->cache) o.host_records = std::size_t(plan_->expert_host_bytes / plan_->record_bytes);
         }
         if (o.draft_path.empty()) {
             if (const char* d = std::getenv("MOFU_G4MOE_DRAFT"); d && *d) o.draft_path = d;

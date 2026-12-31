@@ -1,12 +1,19 @@
 // Gemma 4 26B A4B single-GPU engine (RDNA4). See config.hpp for the layer math and backend.hpp for the modes.
+#include "block_experts.hpp"
 #include "backend.hpp"
 #include "kernels.hpp"
 
+#include "../gemma4/kernels_blocks.hpp"
 #include "../gemma4/gguf.hpp"
 #include "../gemma4/kernels_fast.hpp"
 #include "../gemma4/kernels_ref.hpp"
 
+#include <unordered_map>
+#include <unordered_set>
 #include <hip/hip_runtime.h>
+#include <rdna4/autotuner.hpp>
+#include <rdna4/load_phases.hpp>
+#include <rdna4/runtime/autotune_timer.hpp>
 #include <rdna4/runtime/device_clear.hpp>
 #include <rdna4/runtime/image_batch.hpp>
 #include <rdna4/runtime/stream_done.hpp>
@@ -20,6 +27,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -155,6 +163,7 @@ struct DevBuf {
 };
 
 struct Layer {
+    bool q4_qkv = false, q4_shared = false, q4_routed = false;
     void *wq = nullptr, *wk = nullptr, *wv = nullptr, *wo = nullptr;
     void *gate = nullptr, *up = nullptr, *down = nullptr;
     float *attn_norm = nullptr, *q_norm = nullptr, *k_norm = nullptr, *post_attn = nullptr, *ffn_norm = nullptr;
@@ -163,7 +172,7 @@ struct Layer {
     void *exp_gate_up = nullptr, *exp_down = nullptr; // [slots][...] resident experts
     int *table = nullptr;                             // [n_expert] -> slot or -1
     int slots = 0;                                    // resident experts (0 = CPU-only routed experts)
-    std::size_t gate_up_stride = 0, down_stride = 0;  // Q4_0 blocks between slots
+    std::size_t gate_up_stride = 0, down_stride = 0;  // Between slots, in blocks (Q4_0) or bytes (others)
     int8_t *k_qs = nullptr, *v_qs = nullptr;
     uint16_t *k_d = nullptr, *v_d = nullptr;
     int cap = 0;
@@ -212,6 +221,10 @@ public:
     unsigned context() const override { return opt_.context; }
     unsigned batch() const override { return opt_.batch; }
     const LoadReport& report() const override { return report_; }
+    // Misses came from RAM through the cache, or ran on the CPU without it.
+    rdna4::ExpertCacheStats expert_cache_stats() const override {
+        return {.hits = routes_ - misses_, .misses = misses_, .cpu_fallbacks = cpu_routes_, .valid = true};
+    }
     void reset() override;
     void rewind(int new_pos) override;
     unsigned swa_window() const override { return unsigned(cfg().n_swa); }
@@ -245,14 +258,19 @@ private:
     }
     void upload(void* dst, std::uint64_t offset, std::size_t bytes);
     float* upload_f32(const TensorRef& t);
-    void* upload_q4(const TensorRef& t) {
+    void* upload_matrix(const TensorRef& t) {
         void* p = alloc<void>(t.bytes);
         upload(p, t.offset, t.bytes);
+        types_[p] = GGMLType(t.type);
         return p;
     }
     void load_draft(const std::string& path);
     void release();
     void linear(hipStream_t st, const void* W, const block_q8_1* X, float* Y, int M, int N, int K);
+    // --autotune: the native Q8_1 WMMA kernels or the shared block tiles for the dense prefill products, by format and
+    // shape, timed over the layers. Fills shared_tiles_.
+    void tune_linear(const rdna4::AutotuneConfig&);
+    void gate_up(hipStream_t st, const void* gate, const void* up, const block_q8_1* X, block_q8_1* Y, int M, int N, int K);
     void shared_ffn(hipStream_t st, const Layer& layer, int M);
     bool run_chunk(const std::int32_t* tokens, int M, int pos, bool want_out, bool verify = false,
                    std::span<const rdna4::ImageInput> images = {});
@@ -294,7 +312,6 @@ private:
     void settle(); // After a step of up to kMaxDecodeRows tokens.
     void begin_prompt();
     void end_prompt();
-    static constexpr int kPromptSlots = 48;
     bool cached_ = false;
     rdna4::runtime::ExpertCache cache_;
     hipStream_t copies_ = nullptr;
@@ -307,7 +324,7 @@ private:
     volatile std::int32_t* h_log_ = nullptr;
     std::int32_t* d_log_ = nullptr;
     int step_rows_ = 0;
-    std::uint64_t routes_ = 0, misses_ = 0, cached_steps_ = 0;
+    std::uint64_t routes_ = 0, misses_ = 0, cached_steps_ = 0, cpu_routes_ = 0;
 
     Options opt_;
     ModelFile model_;
@@ -332,6 +349,8 @@ private:
     void* staging_[2] = {nullptr, nullptr};
     hipEvent_t staging_ev_[2] = {nullptr, nullptr};
 
+    std::unordered_map<const void*, GGMLType> types_; // Of the matrices.
+    std::unordered_set<const void*> shared_tiles_;    // Matrices whose prefill products run on the shared block tiles.
     void* tok_embd_ = nullptr;
     float* output_norm_ = nullptr;
     std::vector<Layer> layers_;
@@ -347,7 +366,7 @@ private:
     float *rlog_ = nullptr, *wts_ = nullptr, *h_ = nullptr, *e_ = nullptr, *logits_ = nullptr, *fd_ = nullptr;
     int *ids_ = nullptr, *perm_ = nullptr, *tiles_ = nullptr, *n_tiles_ = nullptr;
     unsigned* counter_ = nullptr;
-    void* moe_parts_ = nullptr;
+    void *moe_parts_ = nullptr, *block_routes_ = nullptr;
     DecodeGroups* groups_ = nullptr;
     void* argmax_scratch_ = nullptr;
     DeviceCompact* d_compact_ = nullptr;
@@ -443,6 +462,7 @@ void EngineImpl::release() {
 
 void EngineImpl::load() {
     const auto t0 = Clock::now();
+    rdna4::LoadPhases phases("gemma4-26b-a4b");
     if (const char* split = std::getenv("MOFU_G4MOE_SPLIT_LAST"))
         split_last_ = std::strcmp(split, "1") == 0;
     const char* profile = std::getenv("MOFU_G4MOE_PROFILE");
@@ -487,12 +507,17 @@ void EngineImpl::load() {
     const auto static_place = place_experts(c, mp.resident, ranking, policy);
     place_ = static_place;
     hybrid_ = !place_.all_resident();
-    if (hybrid_ && opt_.expert_cache && policy == PlacementPolicy::Layer && mp.resident >= std::size_t(4 * kPromptSlots)) {
+    phases.mark("open");
+    if (hybrid_ && cache_eligible(mp.resident, opt_.expert_cache, policy == PlacementPolicy::Layer)) {
         cached_ = cache_.allocate(c.n_layer, c.n_expert, int(mp.resident), c.expert_bytes(), int(std::min(opt_.host_records, mp.total)));
-        if (!cached_)
+        if (!cached_ && c.q4_experts)
             std::fprintf(stderr, "[mofu] gemma4-26b-a4b: Windows gives no pinned RAM for %zu experts, they run on the CPU\n", mp.total - mp.resident);
-        else hybrid_ = false, place_.first_cold_layer = c.n_layer;
+        if (cached_) hybrid_ = false, place_.first_cold_layer = c.n_layer;
     }
+    phases.mark("pin");
+    if (hybrid_ && !c.q4_experts)
+        throw std::runtime_error("Gemma 26B A4B: the CPU only has kernels for Q4_0 experts. Other formats require a layer cache with "
+                                 "enough slots and pinned RAM. Enable the cache, reduce --ctx or use Q4_0 experts");
     if (opt_.elastic_kv && hybrid_ && policy == PlacementPolicy::Layer) {
         if (auto plan = elastic_kv_plan(c, opt_.context, mp.resident); plan.enabled()) {
             elastic_experts_ = ElasticExperts(c, plan, ranking);
@@ -530,7 +555,7 @@ void EngineImpl::load() {
     if (!file_) throw std::runtime_error("cannot open " + opt_.model_path);
 
     // Weights.
-    tok_embd_ = upload_q4(model_.tok_embd);
+    tok_embd_ = upload_matrix(model_.tok_embd);
     output_norm_ = upload_f32(model_.output_norm);
     float* rope_freqs = upload_f32(model_.rope_freqs);
     layers_.assign(std::size_t(c.n_layer), {});
@@ -544,13 +569,16 @@ void EngineImpl::load() {
         const auto& t = model_.layers[std::size_t(il)];
         const auto& lc = c.layers[std::size_t(il)];
         auto& L = layers_[std::size_t(il)];
-        L.wq = upload_q4(t.wq);
-        L.wk = upload_q4(t.wk);
-        if (t.wv) L.wv = upload_q4(t.wv);
-        L.wo = upload_q4(t.wo);
-        L.gate = upload_q4(t.ffn_gate);
-        L.up = upload_q4(t.ffn_up);
-        L.down = upload_q4(t.ffn_down);
+        L.q4_routed = t.gate_up_exps.type == kGgmlQ4_0 && t.down_exps.type == kGgmlQ4_0;
+        L.q4_qkv = t.wq.type == kGgmlQ4_0 && t.wk.type == kGgmlQ4_0 && (!t.wv || t.wv.type == kGgmlQ4_0);
+        L.q4_shared = t.ffn_gate.type == kGgmlQ4_0 && t.ffn_up.type == kGgmlQ4_0 && t.ffn_down.type == kGgmlQ4_0;
+        L.wq = upload_matrix(t.wq);
+        L.wk = upload_matrix(t.wk);
+        if (t.wv) L.wv = upload_matrix(t.wv);
+        L.wo = upload_matrix(t.wo);
+        L.gate = upload_matrix(t.ffn_gate);
+        L.up = upload_matrix(t.ffn_up);
+        L.down = upload_matrix(t.ffn_down);
         L.attn_norm = upload_f32(t.attn_norm);
         L.q_norm = upload_f32(t.q_norm);
         L.k_norm = upload_f32(t.k_norm);
@@ -594,10 +622,10 @@ void EngineImpl::load() {
         const int slots = place_.resident[std::size_t(il)];
         L.slots = slots;
         const bool in_arena = elastic_ && elastic_experts_.contains(il);
-        const std::size_t gate_up_pitch = in_arena ? c.expert_bytes() : c.gate_up_bytes();
-        const std::size_t down_pitch = in_arena ? c.expert_bytes() : c.down_bytes();
-        L.gate_up_stride = gate_up_pitch / kQ4_0Bytes;
-        L.down_stride = down_pitch / kQ4_0Bytes;
+        const std::size_t gate_up_pitch = in_arena ? c.expert_bytes() : c.gate_up_bytes(il);
+        const std::size_t down_pitch = in_arena ? c.expert_bytes() : c.down_bytes(il);
+        L.gate_up_stride = L.q4_routed ? gate_up_pitch / kQ4_0Bytes : gate_up_pitch;
+        L.down_stride = L.q4_routed ? down_pitch / kQ4_0Bytes : down_pitch;
         if (in_arena) {
             auto* base = arena_ + elastic_experts_.layer_offset(c, elastic_->plan(), il);
             L.exp_gate_up = base;
@@ -625,8 +653,10 @@ void EngineImpl::load() {
         L.table = alloc<int>(table.size() * 4);
         HIP_OK(hipMemcpy(L.table, table.data(), table.size() * 4, hipMemcpyHostToDevice));
     }
+    phases.mark("weights");
     if (cached_) load_cached_experts();
     HIP_OK(hipStreamSynchronize(stream_));
+    phases.mark("experts");
     std::fclose(file_);
     file_ = nullptr;
     for (auto*& p : staging_) (void)hipHostFree(p), p = nullptr;
@@ -655,6 +685,8 @@ void EngineImpl::load() {
     argmax_scratch_ = alloc<void>(s.argmax);
     counter_ = alloc<unsigned>(256);
     moe_parts_ = alloc<void>(gpu::moe_step_bytes());
+    if (!c.q4_experts || (cached_ && std::any_of(layers_.begin(), layers_.end(), [](const Layer& l) { return !l.q4_shared; })))
+        block_routes_ = alloc<void>(gpu::block_routes_bytes());
     HIP_OK(rdna4::runtime::clear_device(moe_parts_, gpu::moe_step_bytes()));
     HIP_OK(rdna4::runtime::clear_device(argmax_scratch_, s.argmax));
     HIP_OK(rdna4::runtime::clear_device(counter_, 256));
@@ -702,12 +734,14 @@ void EngineImpl::load() {
                 borrowed_fallback_.resize(bytes);
             }
         }
+        phases.mark("init");
         cpu_.load(model_, static_place, opt_.threads, borrowed,
                   h_borrowed_ ? h_borrowed_ : borrowed_fallback_.data());
         if (elastic_) {
             cpu_.activate(place_);
             upload_borrowed(borrowed.size());
         }
+        phases.mark("cpu experts");
     }
     report_.host_expert_bytes = cached_ ? Bytes(cache_.residency.records()) * c.expert_bytes() : cpu_.bytes();
     report_.cpu_isa = hybrid_ ? cpu::isa_name(cpu_.isa()) : "unused";
@@ -728,7 +762,86 @@ void EngineImpl::load() {
                      elastic_->cap(), plan.max_cap(), plan.peak() - plan.spec().pinned, plan.spec().pinned,
                      h_borrowed_ ? "pinned" : "pageable");
     }
+    if (opt_.autotune) tune_linear(*opt_.autotune);
     report_.seconds = elapsed_ms(t0) / 1000.0;
+    phases.mark("init");
+    phases.print();
+}
+
+void EngineImpl::tune_linear(const rdna4::AutotuneConfig& config) {
+    using namespace rdna4;
+    // Both kernels round the activations to block_q8_1: --reproducible has nothing to choose from here.
+    if (config.reproducible) {
+        std::fprintf(stderr, "[autotune] gemma4moe: no bit-exact FP16 prefill kernel exists for this backend; keeping default q8_wmma\n");
+        return;
+    }
+    const auto& c = cfg();
+    const int M = std::min(int(opt_.batch), 256);
+    if (M <= kMaxDecodeRows) return;
+    // The prefill quantizes its activations to block_q8_1 for every product: both kernels read the same input.
+    struct Group {
+        GGMLType type;
+        int N, K;
+        const block_q8_1* x;
+        float* y;
+        std::vector<const void*> w;
+    };
+    std::vector<Group> groups;
+    const auto add = [&](const void* W, int N, int K, const block_q8_1* x, float* y) {
+        if (!W) return;
+        const auto type = types_.at(W);
+        for (auto& g : groups)
+            if (g.type == type && g.N == N && g.K == K && g.x == x) return g.w.push_back(W);
+        groups.push_back({type, N, K, x, y, {W}});
+    };
+    const int E = c.n_embd, F = c.ff;
+    for (int il = 0; il < c.n_layer; ++il) {
+        const auto& L = layers_[std::size_t(il)];
+        const int Q = c.q_dim(il), KV = c.kv_dim(il);
+        add(L.wq, Q, E, q8a_, q_);
+        add(L.wk, KV, E, q8a_, k_);
+        add(L.wv, KV, E, q8a_, v_);
+        add(L.wo, E, Q, q8a_, proj_);
+        add(L.gate, F, E, q8f_, g_);
+        add(L.up, F, E, q8f_, u_);
+        add(L.down, E, F, q8m_, mlp_);
+    }
+    const auto s = scratch_layout(c, opt_.batch);
+    HIP_OK(hipMemsetAsync(q8a_, 0, s.q8a, stream_));
+    HIP_OK(hipMemsetAsync(q8f_, 0, s.q8f, stream_));
+    HIP_OK(hipMemsetAsync(q8m_, 0, s.q8m, stream_));
+    AutotuneSession tune(config);
+    for (const auto& g : groups) {
+        KernelCandidate native, tiles;
+        native.id = "q8_wmma", native.label = "native block_q8_1 WMMA", native.precision = PrecisionClass::LowBit8, native.is_default = true;
+        native.eligible = g4::native_blocks(g.type);
+        if (!native.eligible) native.ineligible_reason = "no native kernel for this format: it runs the shared block tiles anyway";
+        tiles.id = "block_tiles_q8", tiles.label = "shared block tiles over block_q8_1", tiles.precision = PrecisionClass::LowBit8;
+        tiles.eligible = g4::reads_blocks(g.type, g.K);
+        if (!tiles.eligible) tiles.ineligible_reason = "the shared block kernels do not read this format";
+        // On Q4_0 (the QAT files) the tiles moved the logits of a whole model by 19-39% relative L2 against the native
+        // kernels, for 4-6% on three shapes. Kept out until KL divergence and perplexity show which is closer.
+        if (tiles.eligible && native.eligible && g.type == g4::GGMLType::Q4_0) {
+            tiles.eligible = false;
+            tiles.ineligible_reason = "restricted pending KL/PPL accuracy gate";
+        }
+        const KernelCandidate candidates[] = {native, tiles};
+        const KernelShapeKey key{"gemma4moe", OpKind::Prefill, g4::ggml_type_name(g.type), std::uint32_t(M), std::uint32_t(g.N),
+                                 std::uint32_t(g.K), "q8_1", "f32"};
+        const auto timed_layers = runtime::spread_layers(g.w, 8);
+        const auto measure = [&](const KernelCandidate& k, unsigned warmup, unsigned timed) {
+            bool ran = true;
+            auto samples = runtime::time_layers_hip(stream_, timed_layers, warmup, timed, [&](const void* W) {
+                if (k.id == "block_tiles_q8") g4::launch_block_tiles(stream_, g.type, W, g.x, g.y, M, g.N, g.K);
+                else ran &= g4::launch_gemm_wmma_q8_1_fast(stream_, g.type, W, g.x, g.y, M, g.N, g.K);
+            });
+            if (!ran) std::fill(samples.begin(), samples.end(), std::numeric_limits<double>::quiet_NaN());
+            return samples;
+        };
+        const auto d = tune.select(key, candidates, measure);
+        if (d.ok() && d.selected_id == "block_tiles_q8") shared_tiles_.insert(g.w.begin(), g.w.end());
+    }
+    HIP_OK(hipStreamSynchronize(stream_));
 }
 
 // ---- Expert cache ----
@@ -780,8 +893,8 @@ void EngineImpl::load_cached_experts() {
         }
     };
     for (int il = 0; il < c.n_layer; ++il) {
-        part(il, model_.layers[std::size_t(il)].gate_up_exps, c.gate_up_bytes(), 0);
-        part(il, model_.layers[std::size_t(il)].down_exps, c.down_bytes(), c.gate_up_bytes());
+        part(il, model_.layers[std::size_t(il)].gate_up_exps, c.gate_up_bytes(il), 0);
+        part(il, model_.layers[std::size_t(il)].down_exps, c.down_bytes(il), c.gate_up_bytes(il));
     }
     const std::size_t use_bytes = std::size_t(all) * sizeof(unsigned), log_bytes = std::size_t(c.n_layer) * kMaxDecodeRoutes * sizeof(std::int32_t);
     const std::size_t plan_bytes = prompt_tables_bytes() + std::size_t(all) * sizeof(gpu::ExpertFetch);
@@ -984,16 +1097,24 @@ void EngineImpl::refresh_report() {
 }
 
 void EngineImpl::linear(hipStream_t st, const void* W, const block_q8_1* X, float* Y, int M, int N, int K) {
-    const bool ok = M <= kMaxDecodeRows ? g4::launch_gemv_q8_1_fast(st, GGMLType::Q4_0, W, X, Y, M, N, K)
-                                          : g4::launch_gemm_wmma_q8_1_fast(st, GGMLType::Q4_0, W, X, Y, M, N, K);
-    if (!ok) throw std::runtime_error("Q4_0 linear kernel rejected the shape");
+    const auto type = types_.at(W);
+    if (M > kMaxDecodeRows && !shared_tiles_.empty() && shared_tiles_.count(W)) return g4::launch_block_tiles(st, type, W, X, Y, M, N, K);
+    if (M <= kMaxDecodeRows ? g4::launch_gemv_q8_1_fast(st, type, W, X, Y, M, N, K) : g4::launch_gemm_wmma_q8_1_fast(st, type, W, X, Y, M, N, K)) return;
+    // Not every fast kernel takes every width.
+    if (M > kMaxDecodeRows) return g4::launch_block_tiles(st, type, W, X, Y, M, N, K);
+    const g4::BlockMatrix w{type, W, N, Y};
+    g4::launch_block_rows(st, &w, 1, X, M, K);
+}
+
+void EngineImpl::gate_up(hipStream_t st, const void* gate, const void* up, const block_q8_1* X, block_q8_1* Y, int M, int N, int K) {
+    const auto a = types_.at(gate), b = types_.at(up);
+    if (a != b || !g4::launch_gemv_gate_up_geglu_q8_1_fast(st, a, gate, up, X, Y, M, N, K)) g4::launch_block_glu(st, a, gate, b, up, X, Y, M, N, K, false);
 }
 
 void EngineImpl::shared_ffn(hipStream_t st, const Layer& L, int M) {
     const int E = cfg().n_embd, F = cfg().ff;
     if (M <= kMaxDecodeRows) {
-        if (!g4::launch_gemv_gate_up_geglu_q8_1_fast(st, GGMLType::Q4_0, L.gate, L.up, q8f_, q8m_, M, F, E))
-            throw std::runtime_error("dense gate/up kernel rejected the shape");
+        gate_up(st, L.gate, L.up, q8f_, q8m_, M, F, E);
     } else {
         linear(st, L.gate, q8f_, g_, M, F, E);
         linear(st, L.up, q8f_, u_, M, F, E);
@@ -1016,7 +1137,7 @@ void EngineImpl::enqueue_layers(int M, bool capture, bool step_args, bool verify
     const bool decode = M <= kMaxDecodeRows;
     const bool overlap = capture && graph_overlap_;
     if (l0 == 0) {
-        g4::launch_embed_lookup(st, GGMLType::Q4_0, tok_embd_, 0, c.n_vocab, E, tok, M, std::sqrt(float(E)), x_);
+        g4::launch_embed_lookup(st, types_.at(tok_embd_), tok_embd_, 0, c.n_vocab, E, tok, M, std::sqrt(float(E)), x_);
         // Image embeddings enter as they are; only token embeddings are scaled.
         rdna4::runtime::for_images(chunk_images_, std::size_t(chunk_pos_), std::size_t(M), [&](const auto& image, std::size_t row) {
             HIP_OK(hipMemcpyAsync(x_ + row * std::size_t(E), image.rows, image.tokens() * std::size_t(E) * sizeof(float),
@@ -1029,7 +1150,11 @@ void EngineImpl::enqueue_layers(int M, bool capture, bool step_args, bool verify
         auto& L = layers_[std::size_t(il)];
         const int Q = c.q_dim(il), KV = c.kv_dim(il), hd = lc.head_dim;
         if (decode) {
-            gpu::launch_qkv(st, {L.wq, q_, Q}, {L.wk, k_, KV}, {L.wv, v_, L.wv ? KV : 0}, q8a_, M, E);
+            if (L.q4_qkv) gpu::launch_qkv(st, {L.wq, q_, Q}, {L.wk, k_, KV}, {L.wv, v_, L.wv ? KV : 0}, q8a_, M, E);
+            else {
+                const g4::BlockMatrix w[] = {{types_.at(L.wq), L.wq, Q, q_}, {types_.at(L.wk), L.wk, KV, k_}, {L.wv ? types_.at(L.wv) : GGMLType::Q4_0, L.wv, KV, v_}};
+                g4::launch_block_rows(st, w, L.wv ? 3 : 2, q8a_, M, E);
+            }
         } else {
             linear(st, L.wq, q8a_, q_, M, Q, E);
             linear(st, L.wk, q8a_, k_, M, KV, E);
@@ -1061,7 +1186,7 @@ void EngineImpl::enqueue_layers(int M, bool capture, bool step_args, bool verify
         const float* next = last ? output_norm_ : layers_[std::size_t(il) + 1].attn_norm;
         block_q8_1* q8_out = last ? nullptr : q8a_;
         float* f32_out = last ? (save_hidden ? d_h_nextn_ : proj_) : nullptr;
-        if (decode && (cached_ || (!cpu_layer && !overlap))) {
+        if (decode && L.q4_routed && L.q4_shared && (cached_ || (!cpu_layer && !overlap))) {
             const gpu::MoeStep step{x_, proj_, L.post_attn, L.ffn_norm, L.pre2, L.router_scale, L.router, L.down_scale,
                                       L.gate, L.up, L.down, L.exp_gate_up, L.exp_down, L.table, L.gate_up_stride, L.down_stride,
                                       L.post1, L.post2, L.post, L.out_scale, next, q8f_, q8p_, q8m_, dact_, rin_, rlog_, wts_,
@@ -1094,15 +1219,32 @@ void EngineImpl::enqueue_layers(int M, bool capture, bool step_args, bool verify
         // Routed experts resident in VRAM.
         const float* rows = moe_;
         int rows_per_token = 1;
-        if (cached_) {
+        const auto& file = model_.layers[std::size_t(il)];
+        // Tiles of either part of the experts, up: gate and up.
+        const auto tiles = [&](bool up, const block_q8_1* X, int x_div, float* Y, const std::uint64_t* where) {
+            const void* W = where ? nullptr : up ? L.exp_gate_up : L.exp_down;
+            const auto* scale = up ? nullptr : wts_;
+            const int n = up ? 2 * EF : E, k = up ? E : EF;
+            const std::size_t stride = up ? L.gate_up_stride : L.down_stride, at = up ? 0 : c.gate_up_bytes(il);
+            if (L.q4_routed) gpu::launch_moe_gemm(st, W, table, tiles_, n_tiles_, max_tiles_, perm_, X, x_div, Y, scale, n, k, stride, where, at);
+            else gpu::launch_block_moe_gemm(st, up ? file.gate_up_exps.type : file.down_exps.type, W, table, tiles_, n_tiles_, max_tiles_, perm_, X, x_div,
+                                            Y, scale, n, k, stride, where, at);
+        };
+        if (decode && (!L.q4_routed || cached_)) {
+            gpu::BlockExperts e{file.gate_up_exps.type, file.down_exps.type, static_cast<const std::uint8_t*>(L.exp_gate_up),
+                                static_cast<const std::uint8_t*>(L.exp_down), L.gate_up_stride, L.down_stride, L.table, cached_, {}, c.gate_up_bytes(il), d_log_, il};
+            if (cached_) e.cache = cache_.view();
+            gpu::launch_block_experts(st, e, ids_, wts_, q8p_, block_routes_, dact_, moe_, M);
+        } else if (cached_) {
             gpu::launch_route_build(st, ids_, table, M, X, K, perm_, tiles_, n_tiles_, max_tiles_, prompt_use_ + il * X);
             const auto* fetches = reinterpret_cast<const gpu::ExpertFetch*>(prompt_plan_ + prompt_tables_bytes());
             for (const auto& round : rounds_[std::size_t(il)]) {
                 const auto* where = reinterpret_cast<const std::uint64_t*>(prompt_plan_) + round.table;
-                gpu::launch_fetch(st, fetches + round.first, round.fetches, n_tiles_, c.expert_bytes());
-                gpu::launch_moe_gemm(st, nullptr, table, tiles_, n_tiles_, max_tiles_, perm_, q8p_, K, h_, nullptr, 2 * EF, E, 0, where, 0);
+                // Cache slots fit the largest layer; transfer only this layer's payload.
+                gpu::launch_fetch(st, fetches + round.first, round.fetches, n_tiles_, c.gate_up_bytes(il) + c.down_bytes(il));
+                tiles(true, q8p_, K, h_, where);
                 gpu::launch_moe_geglu(st, h_, ids_, table, a_, M * K, EF, where);
-                gpu::launch_moe_gemm(st, nullptr, table, tiles_, n_tiles_, max_tiles_, perm_, a_, 1, e_, wts_, E, EF, 0, where, c.gate_up_bytes());
+                tiles(false, a_, 1, e_, where);
             }
             rows = e_;
             rows_per_token = K;
@@ -1120,11 +1262,9 @@ void EngineImpl::enqueue_layers(int M, bool capture, bool step_args, bool verify
                                        moe_, M, E, L.gate_up_stride, L.down_stride);
         } else {
             gpu::launch_route_build(st, ids_, L.table, M, X, K, perm_, tiles_, n_tiles_, max_tiles_);
-            gpu::launch_moe_gemm(st, L.exp_gate_up, L.table, tiles_, n_tiles_, max_tiles_, perm_, q8p_, K, h_, nullptr,
-                                 2 * EF, E, L.gate_up_stride);
+            tiles(true, q8p_, K, h_, nullptr);
             gpu::launch_moe_geglu(st, h_, ids_, L.table, a_, M * K, EF);
-            gpu::launch_moe_gemm(st, L.exp_down, L.table, tiles_, n_tiles_, max_tiles_, perm_, a_, 1, e_, wts_, E, EF,
-                                 L.down_stride);
+            tiles(false, a_, 1, e_, nullptr);
             rows = e_;
             rows_per_token = K;
         }
@@ -1143,6 +1283,7 @@ void EngineImpl::enqueue_layers(int M, bool capture, bool step_args, bool verify
                 HIP_OK(rdna4::runtime::copy_pinned(d_extra_, host_out, std::size_t(M) * E * 4, hipMemcpyHostToDevice, st));
                 extra = d_extra_;
             }
+            if (decode) misses_ += cpu_.last_routes(), cpu_routes_ += cpu_.last_routes();
         }
         if (overlap) HIP_OK(hipStreamWaitEvent(st, ff_done_, 0));
         gpu::launch_combine(st, x_, mlp_, rows, rows_per_token, ids_, table, extra, L.post1, L.post2, L.post,
@@ -1179,23 +1320,25 @@ void EngineImpl::load_draft(const std::string& path) {
     if (!tok_t || int(tok_t->ne[1]) != c.n_vocab)
         throw std::invalid_argument("Gemma 26B A4B MTP vocabulary mismatch");
     const Bytes before_bytes = device_bytes_;
-    auto upload_t = [&](const std::string& name, bool required, GGMLType expect_type) -> void* {
+    constexpr std::uint32_t kMatrix = ~0u; // Any format that the kernels read.
+    auto upload_t = [&](const std::string& name, bool required, std::uint32_t expect_type) -> void* {
         const auto* t = df.find_tensor(name);
         if (!t) {
             if (required) throw std::invalid_argument("Gemma 26B A4B MTP missing tensor " + name);
             return nullptr;
         }
-        if (t->type != expect_type)
+        if (expect_type == kMatrix ? !g4::reads_blocks(t->type, std::int32_t(t->ne[0])) : t->type != GGMLType(expect_type))
             throw std::invalid_argument("Gemma 26B A4B MTP unsupported type on " + name);
         std::vector<std::uint8_t> buf(t->nbytes);
         if (!df.read_tensor(*t, buf.data()))
             throw std::runtime_error("Gemma 26B A4B MTP read failed on " + name);
         void* dev = alloc<void>(t->nbytes);
         HIP_OK(hipMemcpy(dev, buf.data(), t->nbytes, hipMemcpyHostToDevice));
+        types_[dev] = t->type;
         return dev;
     };
     auto upload_f = [&](const std::string& name, bool required) -> float* {
-        return static_cast<float*>(upload_t(name, required, GGMLType::F32));
+        return static_cast<float*>(upload_t(name, required, kGgmlF32));
     };
     auto& d = draft_;
     d.n_layer = df.get_i32(p + "nextn_predict_layers", df.get_i32(p + "block_count", 4));
@@ -1214,9 +1357,9 @@ void EngineImpl::load_draft(const std::string& path) {
     const int def_head = df.get_i32(p + "attention.head_count", 16);
     const int def_ff = df.get_i32(p + "feed_forward_length", 8192);
 
-    d.pre_proj = upload_t("nextn.pre_projection.weight", true, GGMLType::Q4_0);
-    d.post_proj = upload_t("nextn.post_projection.weight", true, GGMLType::Q4_0);
-    d.output = upload_t("token_embd.weight", true, GGMLType::Q4_0);
+    d.pre_proj = upload_t("nextn.pre_projection.weight", true, kMatrix);
+    d.post_proj = upload_t("nextn.post_projection.weight", true, kMatrix);
+    d.output = upload_t("token_embd.weight", true, kMatrix);
     d.output_norm = upload_f("output_norm.weight", true);
     float* global_rf = upload_f("rope_freqs.weight", false);
 
@@ -1247,11 +1390,11 @@ void EngineImpl::load_draft(const std::string& path) {
             dl.rope_freqs = upload_f(pfx + "rope_freqs.weight", false);
             if (!dl.rope_freqs) dl.rope_freqs = global_rf;
         }
-        dl.wq = upload_t(pfx + "attn_q.weight", true, GGMLType::Q4_0);
-        dl.wo = upload_t(pfx + "attn_output.weight", true, GGMLType::Q4_0);
-        dl.ffn_gate = upload_t(pfx + "ffn_gate.weight", true, GGMLType::Q4_0);
-        dl.ffn_up = upload_t(pfx + "ffn_up.weight", true, GGMLType::Q4_0);
-        dl.ffn_down = upload_t(pfx + "ffn_down.weight", true, GGMLType::Q4_0);
+        dl.wq = upload_t(pfx + "attn_q.weight", true, kMatrix);
+        dl.wo = upload_t(pfx + "attn_output.weight", true, kMatrix);
+        dl.ffn_gate = upload_t(pfx + "ffn_gate.weight", true, kMatrix);
+        dl.ffn_up = upload_t(pfx + "ffn_up.weight", true, kMatrix);
+        dl.ffn_down = upload_t(pfx + "ffn_down.weight", true, kMatrix);
     }
     const int max_q8_k = std::max({2 * d.n_embd_backbone, max_q_dim, max_ff, d.n_embd});
     d.d_emb = alloc<float>(std::size_t(d.n_embd_backbone) * 4);
@@ -1284,7 +1427,7 @@ std::int32_t EngineImpl::draft_step(std::int32_t token, int pos, int step_idx, s
     const int32_t* draft_pos = d_tokens_ + 1;
 
     // 1. Target embedding + concat [emb, h_in] -> pre_proj -> d_x
-    g4::launch_embed_lookup(st, GGMLType::Q4_0, tok_embd_, 0, c.n_vocab, d.n_embd_backbone,
+    g4::launch_embed_lookup(st, types_.at(tok_embd_), tok_embd_, 0, c.n_vocab, d.n_embd_backbone,
                             d_tokens_, 1, std::sqrt(float(d.n_embd_backbone)), d.d_emb);
     const float* h_src = (step_idx == 0)
         ? (d_h_nextn_ + std::size_t(h_nextn_row_) * std::size_t(d.n_embd_backbone))
@@ -1313,10 +1456,7 @@ std::int32_t EngineImpl::draft_step(std::int32_t token, int pos, int step_idx, s
         g4::launch_post_norm_add_pre_norm_q8_1(st, d.d_x, d.d_proj, dl.attn_post_norm, nullptr,
                                                dl.ffn_norm, d.d_q8, nullptr, 1, d.n_embd, d.eps);
         block_q8_1* ff_q8 = reinterpret_cast<block_q8_1*>(d.d_ff_gate);
-        if (!g4::launch_gemv_gate_up_geglu_q8_1_fast(st, GGMLType::Q4_0, dl.ffn_gate, dl.ffn_up,
-                                                     d.d_q8, ff_q8, 1, dl.d_ff, d.n_embd)) {
-            throw std::runtime_error("Gemma 26B A4B MTP draft gate/up kernel rejected shape");
-        }
+        gate_up(st, dl.ffn_gate, dl.ffn_up, d.d_q8, ff_q8, 1, dl.d_ff, d.n_embd);
         linear(st, dl.ffn_down, ff_q8, d.d_proj, 1, d.n_embd, dl.d_ff);
         const bool has_next = (il + 1 < d.n_layer);
         g4::launch_post_norm_add_pre_norm_q8_1(st, d.d_x, d.d_proj, dl.ffn_post_norm, dl.out_scale,
@@ -1466,6 +1606,8 @@ bool EngineImpl::run_chunk(const std::int32_t* tokens, int M, int pos, bool want
             settle();
         }
         step_rows_ = M <= kMaxDecodeRows ? M : 0;
+    } else if (M <= kMaxDecodeRows) {
+        routes_ += std::uint64_t(M) * std::uint64_t(c.n_used) * std::uint64_t(c.n_layer); // settle() counts them with the cache.
     }
     batch_max_pos_ = std::max(kv_max_pos_, pos + M - 1);
     want_logits_ = want_out;

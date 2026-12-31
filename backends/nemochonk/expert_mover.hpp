@@ -22,6 +22,9 @@ public:
     struct Copy {
         int expert, gpu, slot;
         void* to;
+        // An immutable page-locked record can be sent without a staging copy.
+        const std::uint8_t* pinned;
+        std::size_t payload;
     };
     // pack(expert, staging) runs on the thread. staging: `places` pieces of `bytes` in pinned memory.
     ExpertMover(std::array<int, 2> devices, std::uint8_t* staging, std::size_t bytes, int places, std::function<void(int, std::uint8_t*)> pack)
@@ -51,6 +54,7 @@ public:
     int room() const { return int(free_.size()); }
     // Nobody may read the slot any more.
     void add(const Copy& copy) {
+        if (!copy.payload || copy.payload > bytes_) throw std::logic_error("expert payload exceeds slot");
         const int place = free_.back();
         free_.pop_back();
         flying_.push_back({copy, place});
@@ -108,8 +112,12 @@ private:
                 queue_.pop_front();
             }
             try {
-                auto* from = staging_ + std::size_t(item.place) * bytes_;
-                pack_(item.copy.expert, from);
+                const auto* from = item.copy.pinned;
+                if (!from) {
+                    auto* scratch = staging_ + std::size_t(item.place) * bytes_;
+                    pack_(item.copy.expert, scratch);
+                    from = scratch;
+                }
                 const int g = item.copy.gpu;
                 check(hipSetDevice(devices_[g]));
                 if (!stream_[g]) check(hipStreamCreateWithFlags(&stream_[g], hipStreamNonBlocking));
@@ -117,7 +125,7 @@ private:
                 auto& done = done_[std::size_t(item.place)];
                 if (done) check(hipEventDestroy(done)), done = nullptr;
                 check(hipEventCreateWithFlags(&done, hipEventDisableTiming));
-                check(hipMemcpyAsync(item.copy.to, from, bytes_, hipMemcpyHostToDevice, stream_[g]));
+                check(hipMemcpyAsync(item.copy.to, from, item.copy.payload, hipMemcpyHostToDevice, stream_[g]));
                 check(hipEventRecord(done, stream_[g]));
                 std::lock_guard lock(mutex_);
                 ++sent_;

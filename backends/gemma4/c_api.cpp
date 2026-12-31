@@ -48,6 +48,7 @@ G4_API g4_tune_params_t g4_default_tune_params(void) {
     t.f16x         = -1;
     t.use_graph    = -1;
     t.fitq_path    = nullptr;
+    t.autotune     = nullptr;
     return t;
 }
 
@@ -60,10 +61,11 @@ G4_API g4_engine_t * g4_load_ex(const g4_load_params_t * params, const g4_tune_p
     if (!params) return fail("params is NULL");
     auto t = g4_default_tune_params();
     if (tune) {
-        // Valid sizes end on a field boundary: whole int32 fields, or the full struct (fitq_path included).
+        // Valid sizes end on a field boundary: whole int32 fields, the struct up to fitq_path, or the full struct.
         const size_t sz = (size_t)tune->size;
+        const size_t with_fitq = offsetof(g4_tune_params_t, fitq_path) + sizeof(const char *);
         if (tune->size < (int32_t)sizeof(int32_t) || sz > sizeof(g4_tune_params_t) || sz % sizeof(int32_t) ||
-            (sz > offsetof(g4_tune_params_t, fitq_path) && sz < sizeof(g4_tune_params_t)))
+            (sz > offsetof(g4_tune_params_t, fitq_path) && sz != with_fitq && sz != sizeof(g4_tune_params_t)))
             return fail("g4_tune_params_t.size must be sizeof(g4_tune_params_t) of a released header");
         // Copy the caller's prefix over the defaults so a smaller (older) struct reads as defaults.
         std::memcpy(&t, tune, sz);

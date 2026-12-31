@@ -7,6 +7,7 @@
 #include "prefill_policy.hpp"
 #include "zero_prune.hpp"
 #include "topk_select.hpp"
+#include "transfer_tune.hpp"
 #include "verify_policy.hpp"
 #include "dflash_policy.hpp"
 #include "dflash_safetensors.hpp"
@@ -1492,6 +1493,131 @@ void test_bucket_partition() {
     CHECK(exact.cpu == std::vector<int>({5}));
 }
 
+void set_env(const char* name, const char* value) {
+#ifdef _WIN32
+    _putenv_s(name, value ? value : "");
+#else
+    if (value) setenv(name, value, 1);
+    else unsetenv(name);
+#endif
+}
+
+// MOFU_NEMO_MOE_TRANSFER against --reproducible, the file's formats and the placement (transfer_tune.hpp): an explicit schedule
+// wins over measurements and the cache where it can run, an 8-bit one under --reproducible is an error, and one that the
+// setup refuses leaves the default.
+void test_transfer_overrides() {
+    using rdna4::AutotuneConfig;
+    using rdna4::AutotuneMode;
+    using rdna4::AutotuneSession;
+    const rdna4::KernelShapeKey key{"nemochonk-frozen", rdna4::OpKind::MoeTransfer, "MXFP4", 256, 9000, 0, "f32", "f32"};
+    unsigned calls = 0;
+    const rdna4::MeasureFn never = [&](const rdna4::KernelCandidate&, unsigned, unsigned) {
+        ++calls;
+        return std::vector<double>{1.0};
+    };
+    const auto pick = [&](const nc::TransferSetup& setup, bool reproducible, AutotuneMode mode = AutotuneMode::Fast) {
+        AutotuneConfig config; // No directory: no cache file.
+        config.mode = mode;
+        config.reproducible = reproducible;
+        AutotuneSession tune(config);
+        const auto id = nc::transfer_override(std::getenv("MOFU_NEMO_MOE_TRANSFER"));
+        nc::reject_low_bit_transfer(id, reproducible);
+        auto with = setup;
+        with.reproducible = reproducible;
+        with.overridden = !id.empty();
+        return tune.select(key, nc::transfer_candidates(with), never, id);
+    };
+    nc::TransferSetup mxfp4, block;
+    block.block_experts = true;
+
+    set_env("MOFU_NEMO_MOE_TRANSFER", "stage_half");
+    CHECK(pick(mxfp4, false).selected_id == "stage_half");
+    CHECK(pick(block, true).selected_id == "stage_half");                  // Bit-exact for block formats.
+    CHECK(pick(block, false, AutotuneMode::Off).selected_id == "stage_half"); // Also with --autotune off.
+    auto moving = mxfp4;
+    moving.dynamic = true;
+    CHECK(pick(moving, false).selected_id == "stage_half"); // An explicit choice may run with the mover.
+    const auto kept = pick(mxfp4, true);                    // MXFP4 under --reproducible keeps its schedule.
+    CHECK(!kept.ok() && kept.rationale.find("--reproducible keeps the default MXFP4 schedule") != std::string::npos);
+
+    set_env("MOFU_NEMO_MOE_TRANSFER", "gpu_stream_all");
+    const auto gpu_only = pick(block, false);
+    CHECK(!gpu_only.ok() && gpu_only.rationale.find("GPU only") != std::string::npos);
+    auto split = mxfp4;
+    split.split_env = true; // MOFU_NEMO_PREFILL_GPU_SHARE wins over the schedule.
+    CHECK(!pick(split, false).ok());
+    CHECK(pick(mxfp4, true).ok() == false && pick(mxfp4, false).selected_id == "gpu_stream_all");
+
+    set_env("MOFU_NEMO_MOE_TRANSFER", "cpu_split_wide");
+    CHECK(pick(mxfp4, false).selected_id == "cpu_split_wide");
+    bool refused = false;
+    try {
+        (void)pick(mxfp4, true);
+    } catch (const std::invalid_argument& e) {
+        refused = std::string_view(e.what()).find("--reproducible conflicts with explicit LowBit8 override 'cpu_split_wide'") != std::string_view::npos;
+    }
+    CHECK(refused);
+
+    set_env("MOFU_NEMO_MOE_TRANSFER", "no_such_schedule");
+    bool unknown = false;
+    try {
+        (void)pick(mxfp4, false);
+    } catch (const std::invalid_argument&) {
+        unknown = true;
+    }
+    CHECK(unknown);
+
+    // Unset: --reproducible alone, with --autotune off, measures nothing and keeps the default; IQ2 never times a CPU split.
+    set_env("MOFU_NEMO_MOE_TRANSFER", nullptr);
+    CHECK(pick(mxfp4, true, AutotuneMode::Off).selected_id == "stage_full" && pick(block, true, AutotuneMode::Off).selected_id == "stage_full");
+    CHECK(calls == 0);
+    const auto list = nc::transfer_candidates(block);
+    CHECK(std::none_of(list.begin(), list.end(), [](const auto& c) {
+        return c.eligible && (c.id == std::string_view("gpu_stream_all") || c.id == std::string_view("cpu_split_wide"));
+    }));
+}
+
+// MOFU_NEMO_PREFILL_GPU_SHARE / _GPU_MIN name the split in the cache key: a choice timed with one split is never reused for another.
+void test_transfer_split_key() {
+    using nc::split_key;
+    using nc::split_override;
+    CHECK(split_override(nullptr, nullptr) == nc::SplitOverride{});
+    CHECK(split_key(split_override(nullptr, nullptr)).empty()); // The default load keeps the key it had.
+    CHECK(split_key(split_override("", "")).empty());
+    CHECK(split_key(split_override("0", "1.5")).empty());       // As a session reads them: values it ignores change nothing.
+    CHECK(split_key(split_override("x", "0.5x")).empty());
+    const auto zero = split_key(split_override(nullptr, "0"));
+    const auto usual = split_key(split_override(nullptr, "0.78"));
+    CHECK(zero == "-share0" && usual == "-share0.78" && zero != usual);
+    CHECK(split_key(split_override("3", nullptr)) == "-min3");
+    CHECK(split_key(split_override("3", "0.5")) == "-min3-share0.5");
+    CHECK(split_override("3", "0.5").min_bucket == 3 && split_override("3", "0.5").share == 0.5);
+
+    // The same shape with and without the split: the cache keeps them apart.
+    using namespace rdna4;
+    const auto key = [](const std::string& split) {
+        return KernelShapeKey{"nemochonk-frozen" + split, OpKind::MoeTransfer, "MXFP4", 256, 2914, 0, "f32", "f32"};
+    };
+    AutotuneCache cache;
+    cache.put({key(""), "stage_half", 10.0, 12.0});
+    CHECK(cache.find(key("")) != nullptr);
+    CHECK(cache.find(key(zero)) == nullptr);
+    TuneContext ctx = TuneContext::for_mode(AutotuneMode::Fast);
+    int calls = 0;
+    const MeasureFn timed = [&](const KernelCandidate& c, unsigned, unsigned n) {
+        ++calls;
+        return std::vector<double>(n, c.id == "stage_full" ? 100.0 : 101.0);
+    };
+    nc::TransferSetup setup;
+    setup.block_experts = true;
+    setup.split_env = true;
+    const auto candidates = nc::transfer_candidates(setup);
+    const auto hit = select_kernel(key(""), candidates, ctx, timed, &cache);
+    CHECK(hit.from_cache && hit.selected_id == "stage_half" && calls == 0);
+    const auto measured = select_kernel(key(zero), candidates, ctx, timed, &cache);
+    CHECK(!measured.from_cache && calls > 0 && measured.selected_id == "stage_full");
+}
+
 void test_adaptive_prefill_stream() {
     const std::array<nc::PrefillBucket, 6> cold{{{1, -1}, {2, -1}, {2, -1}, {3, -1}, {4, -1}, {5, -1}}};
     auto plan = [&](int M, bool exact, int min_bucket = 0, double share = -1.0) {
@@ -2513,6 +2639,8 @@ int main() {
     test_move_scan();
     test_bucket_partition();
     test_adaptive_prefill_stream();
+    test_transfer_overrides();
+    test_transfer_split_key();
     test_draft_expert_ranking();
     test_ordered_bucket_csr();
     test_ordered_host_sum();

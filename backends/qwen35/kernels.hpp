@@ -173,6 +173,9 @@ struct Fp8Room {
     std::uint8_t* data{};
     std::size_t bytes{};
 };
+// Whether launch_gemm and launch_swiglu_batch run a product over weights of this type with M rows of `cols` in FP8 with
+// this room. Otherwise they take the FP16 inputs.
+bool fp8_runs(const Fp8Room& room, QType type, int M, int cols);
 // Y[M][rows] = scale * X[M][cols] * W^T. cols is a multiple of 32.
 void launch_gemm(hipStream_t s, const GemmPart* parts, int count, const _Float16* x, int M, int cols, float scale = 1,
                  bool x_tiled = false, bool swizzle = true, Fp8Room fp8 = {});

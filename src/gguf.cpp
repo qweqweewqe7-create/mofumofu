@@ -157,6 +157,7 @@ WeightIndex inspect(const Path& first) {
             U dims=r.get<U>();
             check(dims>=1 && dims<=4,"bad rank");
             while(dims--) t.dimensions.push_back(r.get<Bytes>());
+            while(t.dimensions.size()>1 && t.dimensions.back()==1) t.dimensions.pop_back(); // llama-quantize always writes four.
             t.type=r.get<U>();
             t.offset=r.get<Bytes>();
             t.bytes=payload(t);

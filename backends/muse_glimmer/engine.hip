@@ -6,13 +6,16 @@
 #include "profile.hpp"
 #include "../gemma4/gguf.hpp"
 #include "../gemma4/hip_common.hpp"
+#include "../gemma4/kernels_blocks.hpp"
 #include "../gemma4/kernels_fast.hpp"
 #include "../../src/runtime/tp2_hip_graph.hpp"
 #include <rdna4/runtime/device_clear.hpp>
 #include <rdna4/runtime/stream_done.hpp>
 
+#include <rdna4/autotuner.hpp>
 #include <rdna4/hardware.hpp>
 #include <rdna4/prefix_cache.hpp>
+#include <rdna4/runtime/autotune_timer.hpp>
 #include <rdna4/runtime/image_batch.hpp>
 #include <rdna4/speculative.hpp>
 #include <rdna4/runtime/tp2_graph.hpp>
@@ -32,6 +35,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -87,6 +91,8 @@ struct DevBuf {
 };
 
 struct LayerWeights {
+    // Set once after sharding. Only a homogeneous group may use a fused Q4_K launch.
+    bool q4_qkvg = false, q4_glu = false, q4_wo = false, q4_down = false;
     void * attn_norm = nullptr;      // F32 [dim]
     void * attn_post_norm = nullptr; // F32 [dim]
     void * attn_q_norm = nullptr;    // F32 [128]
@@ -114,6 +120,23 @@ struct RankWeights {
     void * output_norm = nullptr; // F32 [dim]
     void * output = nullptr;      // Q4_K [dim, vocab_count]
     std::vector<LayerWeights> layers;
+    bool q4_output = false;
+    std::unordered_map<const void *, g4::GGMLType> types; // Of the matrices.
+
+    // The products below serve files with any other matrices than Q4_K (ModelState::blocks). x: M activation rows. Every row
+    // gets the same bits whatever M is.
+    void rows(hipStream_t s, std::initializer_list<std::pair<const void *, std::pair<float *, int32_t>>> to, const g4::block_q8_1 * x, int32_t M, int32_t K) const {
+        for (int32_t m0 = 0; m0 < M; m0 += g4::kBlockRows) {
+            g4::BlockMatrix w[4];
+            int n = 0;
+            for (const auto & [matrix, out] : to)
+                w[n++] = {types.at(matrix), matrix, out.second, out.first + static_cast<size_t>(m0) * out.second};
+            g4::launch_block_rows(s, w, n, x + static_cast<size_t>(m0) * (K / 32), std::min(g4::kBlockRows, M - m0), K);
+        }
+    }
+    void glu(hipStream_t s, const LayerWeights & l, const g4::block_q8_1 * x, g4::block_q8_1 * out, int32_t M, int32_t N, int32_t K) const {
+        g4::launch_block_glu(s, types.at(l.ffn_gate), l.ffn_gate, types.at(l.ffn_up), l.ffn_up, x, out, M, N, K, true);
+    }
 };
 
 // DFlash-2 drafter weights (MOFU_MUSE_DRAFT=<dflash GGUF>): resident on the drafter rank (TP2: rank 1 = the large
@@ -123,11 +146,11 @@ struct DflLayer {
     const float * attn_conv_base = nullptr;   // F32 [2 sides][2 taps][dim]
     const uint16_t * attn_conv_proj = nullptr; // BF16 [conv_proj_rows][dim]
     const float * attn_norm = nullptr, * q_norm = nullptr, * k_norm = nullptr;
-    const void * wq = nullptr, * wk = nullptr, * wv = nullptr, * wo = nullptr; // Q4_K
+    const void * wq = nullptr, * wk = nullptr, * wv = nullptr, * wo = nullptr; // Q4_K, or DflModel::types
     const float * ffn_conv_base = nullptr;
     const uint16_t * ffn_conv_proj = nullptr;
     const float * ffn_norm = nullptr;
-    const void * gate = nullptr, * up = nullptr, * down = nullptr;           // Q4_K
+    const void * gate = nullptr, * up = nullptr, * down = nullptr;           // Q4_K, or DflModel::types
 };
 
 struct DflModel {
@@ -137,14 +160,41 @@ struct DflModel {
     int device = -1;
     DevBuf arena;
     size_t gpu_bytes = 0;    // arena bytes
-    const void * fc = nullptr;            // Q4_K [dim][n_taps * dim]
+    const void * fc = nullptr;            // Q4_K, or DflModel::types [dim][n_taps * dim]
     const float * enc_norm = nullptr;     // F32 [dim] (hidden_norm after fc)
     const float * out_norm = nullptr;     // F32 [dim] (the drafter's final norm)
     const uint16_t * sel_hidden = nullptr; // BF16 [rank][dim]
     std::vector<DflLayer> layers;
     std::vector<uint16_t> sel_pred, sel_succ; // host BF16 [vocab][rank]
     std::vector<int> tap_slot;                // per Muse layer: tap index its output feeds, -1 none
+    std::unordered_map<const void *, g4::GGMLType> types; // Of the matrices.
+    bool blocks = false; // Some matrices are not Q4_K (Q6_K in a Q4_K_M file, for one): the shared block kernels run them.
+    g4::GGMLType type(const void * w) const { return types.at(w); }
 };
+
+// The drafter's products over activation blocks or FP16 rows, for matrices of any format the shared block kernels read.
+// Y [M][N] = X [M][K] * W^T. Q4_K keeps the drafter's own kernels.
+static bool dfl_gemv(hipStream_t s, const DflModel & dm, const void * W, const g4::block_q8_1 * X, float * Y, int32_t M, int32_t N, int32_t K) {
+    const auto type = dm.type(W);
+    if (type == g4::GGMLType::Q4_K) return launch_dfl_gemv_q4k(s, W, X, Y, M, N, K);
+    for (int32_t m0 = 0; m0 < M; m0 += g4::kBlockRows) {
+        const g4::BlockMatrix w{type, W, N, Y + static_cast<size_t>(m0) * N};
+        g4::launch_block_rows(s, &w, 1, X + static_cast<size_t>(m0) * (K / 32), std::min(g4::kBlockRows, M - m0), K);
+    }
+    return true;
+}
+static bool dfl_gemm(hipStream_t s, const DflModel & dm, const void * W, const uint16_t * X, float * Y, int32_t M, int32_t N, int32_t K) {
+    return g4::launch_gemm_wmma_f16x_fast(s, dm.type(W), W, X, Y, M, N, K);
+}
+// out [M][N / 32] = SiLU(gate) * up as activation blocks.
+static void dfl_gate_up(hipStream_t s, const DflModel & dm, const void * gate, const void * up, const g4::block_q8_1 * X,
+                        g4::block_q8_1 * out, int32_t N, int32_t K, int32_t M) {
+    const auto a = dm.type(gate), b = dm.type(up);
+    if (a == g4::GGMLType::Q4_K && b == g4::GGMLType::Q4_K) return launch_gemv_gate_up_swiglu_q8_1_q4k(s, gate, up, X, out, N, K, M);
+    for (int32_t m0 = 0; m0 < M; m0 += g4::kBlockRows)
+        g4::launch_block_glu(s, a, gate, b, up, X + static_cast<size_t>(m0) * (K / 32), out + static_cast<size_t>(m0) * (N / 32),
+                             std::min(g4::kBlockRows, M - m0), N, K, true);
+}
 
 struct ModelState {
     rdna4::MuseGlimmerOptions opts;
@@ -152,8 +202,16 @@ struct ModelState {
     MuseTPPlan tp;
     int devs[2] = {-1, -1};
     bool kv_q8 = true; // MOFU_MUSE_KV_Q8: Q8_0 KV cache on every layer (0 = FP16)
-    std::vector<uint8_t> host_tok_embd; // CPU-resident Q4_K [n_vocab, dim] (saves 722 MiB VRAM/GPU!)
+    std::vector<uint8_t> host_tok_embd; // CPU-resident [n_vocab, dim] (saves 722 MiB VRAM/GPU!)
     size_t embd_row_bytes = 0;
+    g4::GGMLType embd_type = g4::GGMLType::Q4_K;
+    bool blocks = false; // Not all matrices are Q4_K: the shared block kernels do the products.
+    // Q4_K files: prefill chunks above 16 rows in FP8 E4M3. MOFU_MUSE_FP8=0, --reproducible or the autotuner keep FP16.
+    bool prefill_fp8 = true;
+    // Files of other formats (blocks): bit t set, the prefill chunks above 16 rows multiply the matrices of GGML type t on the
+    // FP8 tiles (g4::launch_block_tiles_fp8) instead of FP16. None unless --autotune promotes a format or MOFU_MUSE_FP8=1 asks.
+    uint64_t blocks_fp8 = 0;
+    bool block_fp8(g4::GGMLType t) const { return unsigned(t) < 64 && (blocks_fp8 >> unsigned(t) & 1u); }
     RankWeights ranks[2];
     std::unique_ptr<DflModel> dfl; // MOFU_MUSE_DRAFT; null = plain Muse (no drafter work anywhere)
     std::mutex session_mutex;
@@ -161,13 +219,12 @@ struct ModelState {
 
 static size_t align256(size_t x) { return (x + 255u) & ~size_t(255u); }
 
-// Read a row-sliced Q4_K tensor (rows [row_start, row_start + row_count), each row has ne0 elements)
-static void upload_rows_q4k(
+// Read a row-sliced tensor (rows [row_start, row_start + row_count), each row has ne0 elements)
+static void upload_rows(
     const g4::GGUFFile & gguf, const g4::GGUFTensorInfo & info,
     int64_t row_start, int64_t row_count,
     void * dst_dev, std::vector<uint8_t> & staging, int dev) {
-    require(info.type == g4::GGMLType::Q4_K, "expected Q4_K tensor: " + info.name);
-    const size_t row_bytes = g4::ggml_row_bytes(g4::GGMLType::Q4_K, info.ne[0]);
+    const size_t row_bytes = g4::ggml_row_bytes(info.type, info.ne[0]);
     const size_t slice_bytes = static_cast<size_t>(row_count) * row_bytes;
     staging.resize(slice_bytes);
     require(gguf.read_tensor_slice(info, static_cast<size_t>(row_start) * row_bytes, staging.data(), slice_bytes),
@@ -176,17 +233,16 @@ static void upload_rows_q4k(
     hip_require(hipMemcpy(dst_dev, staging.data(), slice_bytes, hipMemcpyHostToDevice), "upload tensor slice");
 }
 
-// Read a column-sliced Q4_K tensor (for each of ne1 rows, read K columns [col_start, col_start + col_count))
-// col_start and col_count must be multiples of 256 (Q4_K superblock).
-static void upload_cols_q4k(
+// Read a column-sliced tensor (for each of ne1 rows, read K columns [col_start, col_start + col_count))
+// col_start and col_count must be multiples of 256 (a superblock).
+static void upload_cols(
     const g4::GGUFFile & gguf, const g4::GGUFTensorInfo & info,
     int64_t col_start, int64_t col_count,
     void * dst_dev, std::vector<uint8_t> & full_buf, std::vector<uint8_t> & pack_buf, int dev) {
-    require(info.type == g4::GGMLType::Q4_K, "expected Q4_K tensor: " + info.name);
-    require((col_start % 256) == 0 && (col_count % 256) == 0, "Q4_K column shard must be multiple of 256");
-    const size_t full_row = g4::ggml_row_bytes(g4::GGMLType::Q4_K, info.ne[0]);
-    const size_t col_off = g4::ggml_row_bytes(g4::GGMLType::Q4_K, col_start);
-    const size_t col_len = g4::ggml_row_bytes(g4::GGMLType::Q4_K, col_count);
+    require((col_start % 256) == 0 && (col_count % 256) == 0, "column shard must be multiple of 256");
+    const size_t full_row = g4::ggml_row_bytes(info.type, info.ne[0]);
+    const size_t col_off = g4::ggml_row_bytes(info.type, col_start);
+    const size_t col_len = g4::ggml_row_bytes(info.type, col_count);
     const size_t nrows = static_cast<size_t>(info.ne[1]);
     full_buf.resize(info.nbytes);
     require(gguf.read_tensor(info, full_buf.data()), "failed reading tensor: " + info.name);
@@ -207,29 +263,32 @@ static void upload_full(
     hip_require(hipMemcpy(dst_dev, staging.data(), info.nbytes, hipMemcpyHostToDevice), "upload tensor");
 }
 
-static size_t rank_weight_bytes(const MuseConfig & cfg, const MuseRankShard & sh) {
-    auto q4 = [](int64_t cols, int64_t rows) {
-        return align256(static_cast<size_t>(rows) * g4::ggml_row_bytes(g4::GGMLType::Q4_K, cols));
+static size_t rank_weight_bytes(const g4::GGUFFile & gguf, const MuseConfig & cfg, const MuseRankShard & sh) {
+    auto matrix = [&gguf](const std::string & name, int64_t cols, int64_t rows) {
+        const auto * t = gguf.find_tensor(name);
+        require(t != nullptr, "missing tensor " + name);
+        return align256(static_cast<size_t>(rows) * g4::ggml_row_bytes(t->type, cols));
     };
     auto f32 = [](int64_t n) { return align256(static_cast<size_t>(n) * sizeof(float)); };
 
     size_t total = 0;
     total += f32(cfg.n_embd);                // output_norm
-    total += q4(cfg.n_embd, sh.vocab_count); // output (sharded)
+    total += matrix("output.weight", cfg.n_embd, sh.vocab_count); // sharded
 
     const int64_t q_dim = static_cast<int64_t>(sh.q_head_count) * cfg.head_dim;
     const int64_t kv_dim = static_cast<int64_t>(cfg.n_head_kv) * cfg.head_dim;
     for (int32_t il = 0; il < cfg.n_layers; ++il) {
         total += f32(cfg.n_embd) * 4;     // attn_norm, attn_post_norm, ffn_norm, ffn_post_norm
         total += f32(cfg.head_dim) * 2;   // attn_q_norm, attn_k_norm
-        total += q4(cfg.n_embd, q_dim);   // wq
-        total += q4(cfg.n_embd, kv_dim);  // wk
-        total += q4(cfg.n_embd, kv_dim);  // wv
-        total += q4(cfg.n_embd, q_dim);   // wgate
-        total += q4(q_dim, cfg.n_embd);   // wo
-        total += q4(cfg.n_embd, sh.ff_count); // ffn_gate
-        total += q4(cfg.n_embd, sh.ff_count); // ffn_up
-        total += q4(sh.ff_count, cfg.n_embd); // ffn_down
+        const std::string p = "blk." + std::to_string(il) + ".";
+        total += matrix(p + "attn_q.weight", cfg.n_embd, q_dim);
+        total += matrix(p + "attn_k.weight", cfg.n_embd, kv_dim);
+        total += matrix(p + "attn_v.weight", cfg.n_embd, kv_dim);
+        total += matrix(p + "attn_gate.weight", cfg.n_embd, q_dim);
+        total += matrix(p + "attn_output.weight", q_dim, cfg.n_embd);
+        total += matrix(p + "ffn_gate.weight", cfg.n_embd, sh.ff_count);
+        total += matrix(p + "ffn_up.weight", cfg.n_embd, sh.ff_count);
+        total += matrix(p + "ffn_down.weight", sh.ff_count, cfg.n_embd);
     }
     return total;
 }
@@ -280,6 +339,20 @@ static int32_t env_int(const char * name, int32_t def) {
 }
 
 static uint32_t single_gpu_batch_cap() { return muse_fused_ffn() ? 512u : 256u; }
+
+static constexpr int32_t kMuseFp8MinRows = 16; // Prefill chunks of up to this many rows keep the FP16 WMMA path.
+static constexpr int32_t kMuseGluRows = 128;   // Rows of gate and up at a time without the fused kernels.
+// The FP8 prefill kernels take this file and split: Q4_K matrices only, even q-head shards, whole superblocks.
+static bool fp8_shapes(const ModelState & st) {
+    if (st.blocks) return false;
+    const auto & cfg = st.cfg;
+    for (int r = 0; r < st.tp.n_ranks; ++r) {
+        const auto & sh = st.tp.rank[r];
+        if ((sh.q_head_start % 2) || (sh.q_head_count % 2) || (cfg.n_head / cfg.n_head_kv) % 2 || (sh.ff_count % 256) || (cfg.n_embd % 256))
+            return false;
+    }
+    return true;
+}
 static Bytes scratch_per_batch_token() { return muse_fused_ffn() ? Bytes(160) * 1024u : Bytes(320) * 1024u; }
 
 // ---- DFlash-2 drafter loading ----
@@ -378,8 +451,10 @@ static std::unique_ptr<DflModel> dfl_open(const std::string & path, const MuseCo
     for (const auto & sp : dfl_tensor_specs(m->cfg, cfg.n_vocab)) {
         const auto * t = gguf.find_tensor(sp.name);
         require(t != nullptr, "DFlash-2 drafter: missing tensor " + sp.name);
-        require(t->type == sp.type, "DFlash-2 drafter: tensor " + sp.name + " is " + g4::ggml_type_name(t->type) +
-                                        ", expected " + g4::ggml_type_name(sp.type));
+        // Quantized matrices may come in any format the shared block kernels read (Q4_K_M files carry Q6_K ones).
+        const bool other = sp.type == g4::GGMLType::Q4_K && t->type != sp.type && g4::reads_blocks(t->type, static_cast<int32_t>(t->ne[0]));
+        require(t->type == sp.type || other, "DFlash-2 drafter: tensor " + sp.name + " is " + g4::ggml_type_name(t->type) +
+                                                 ", expected " + g4::ggml_type_name(sp.type) + " or another format with a kernel");
         require(t->ne[0] == sp.ne0 && t->ne[1] == sp.ne1 && t->ne[2] == sp.ne2,
                 "DFlash-2 drafter: tensor " + sp.name + " has shape (" + std::to_string(t->ne[0]) + ", " +
                     std::to_string(t->ne[1]) + ", " + std::to_string(t->ne[2]) + "), expected (" + std::to_string(sp.ne0) +
@@ -444,9 +519,10 @@ struct RankSession {
     DevBuf x8_buf;       // Fp8Tile256 [max_batch, dim] (attention / FFN inputs, absolute chunk rows)
     DevBuf o8_buf;       // Fp8Tile256 [max_batch, q_dim] (gated attention output, rows of the current part)
     DevBuf h8_buf;       // Fp8Tile64 [max_batch, ff_count] (SiLU(gate) * up, rows of the current part)
+    DevBuf blocks8_buf;  // FP8 copy of a product's FP16 rows (ModelState::blocks_fp8 only), block_tiles_fp8_bytes(max_batch, widest K)
     DevBuf logits_buf;   // FP32 [kMaxDecodeRows, vocab_count]
     DevBuf partial_buf;  // FP32 [kMaxDecodeRows][max_splits, q_head_count, 130]
-    DevBuf tok_dev;      // int32 [max_batch] (constant 0..max_batch-1)
+    DevBuf tok_dev;      // int32 [max(max_batch, dfl::kMaxBlock)] (constant 0, 1, 2, ...)
     DevBuf tok_rows_dev; // Q4_K [max_batch, embd_row_bytes] staged from CPU host_tok_embd (prefill)
     DevBuf pos_dev;      // int32 [max_batch] (prefill)
     DevBuf step_dev;     // decode step blob (StepArgs + token row)
@@ -582,12 +658,7 @@ public:
         // MOFU_MUSE_FP8 (default on): prefill chunks of more than kFp8MinRows rows run every GEMM on 2x-rate FP8 E4M3
         // WMMA (block-scaled activations and re-encoded Q4_K weights). Not bitwise identical to the FP16 path
         // (prefill logits cos ~0.9999); =0 keeps the FP16 WMMA prefill. Needs the fused FFN and even q-head shards.
-        fp8_ = fused_ffn_ && env_flag("MOFU_MUSE_FP8", true);
-        for (int r = 0; r < n_ranks && fp8_; ++r) {
-            const auto & sh = model_->tp.rank[r];
-            fp8_ = (sh.q_head_start % 2) == 0 && (sh.q_head_count % 2) == 0 && (cfg.n_head / cfg.n_head_kv) % 2 == 0 &&
-                   (sh.ff_count % 256) == 0 && (cfg.n_embd % 256) == 0;
-        }
+        fp8_ = fused_ffn_ && model_->prefill_fp8 && fp8_shapes(*model_);
         graph_env_ = env_flag("MOFU_MUSE_GRAPH", true);
         // Transport / path switches (all default ON; =0 restores the previous g4 path for A/B):
         //   MOFU_MUSE_AR_FUSED   decode / verify / small-chunk BF16 AllReduce fused with the post-norm
@@ -670,12 +741,15 @@ public:
             const size_t R = rows_cap_;
             rs.o_q8_buf.alloc(rs.dev, R * (q_dim / 32) * sizeof(g4::block_q8_1));
             rs.o_f16_buf.alloc(rs.dev, M16 * q_dim * sizeof(uint16_t));
-            if (!fused_ffn_) {
-                rs.ffn_g_buf.alloc(rs.dev, M * ff_dim * sizeof(float));
-                rs.ffn_u_buf.alloc(rs.dev, M * ff_dim * sizeof(float));
+            if (!fused_ffn_ || model_->blocks) {
+                const size_t rows = fused_ffn_ ? std::min<size_t>(M, kGluRows) : M;
+                rs.ffn_g_buf.alloc(rs.dev, rows * ff_dim * sizeof(float));
+                rs.ffn_u_buf.alloc(rs.dev, rows * ff_dim * sizeof(float));
             }
             rs.ffn_q8_buf.alloc(rs.dev, R * (ff_dim / 32) * sizeof(g4::block_q8_1));
             rs.ffn_f16_buf.alloc(rs.dev, M16 * ff_dim * sizeof(uint16_t));
+            if (model_->blocks && model_->blocks_fp8 && max_batch_ > kFp8MinRows)
+                rs.blocks8_buf.alloc(rs.dev, g4::block_tiles_fp8_bytes(static_cast<int32_t>(M), static_cast<int32_t>(std::max({dim, q_dim, ff_dim}))));
             if (fp8_ && max_batch_ > kFp8MinRows) {
                 rs.x8_buf.alloc(rs.dev, fp8_tiles256_bytes(M, dim));
                 rs.o8_buf.alloc(rs.dev, fp8_tiles256_bytes(M, q_dim));
@@ -683,11 +757,13 @@ public:
             }
             rs.logits_buf.alloc(rs.dev, R * static_cast<size_t>(sh.vocab_count) * sizeof(float));
             rs.partial_buf.alloc(rs.dev, R * partial_row_floats(r) * sizeof(float));
-            rs.tok_dev.alloc(rs.dev, M * sizeof(int32_t));
+            // The drafter embeds its block rows through the same indices: a block can be longer than a small --batch.
+            const size_t ids = std::max<size_t>(M, static_cast<size_t>(dfl::kMaxBlock));
+            rs.tok_dev.alloc(rs.dev, ids * sizeof(int32_t));
             rs.tok_rows_dev.alloc(rs.dev, M * row_b);
-            std::vector<int32_t> iota(M);
-            for (size_t i = 0; i < M; ++i) iota[i] = static_cast<int32_t>(i);
-            hip_require(hipMemcpy(rs.tok_dev.ptr, iota.data(), M * sizeof(int32_t), hipMemcpyHostToDevice), "init iota");
+            std::vector<int32_t> iota(ids);
+            for (size_t i = 0; i < ids; ++i) iota[i] = static_cast<int32_t>(i);
+            hip_require(hipMemcpy(rs.tok_dev.ptr, iota.data(), ids * sizeof(int32_t), hipMemcpyHostToDevice), "init iota");
             rs.pos_dev.alloc(rs.dev, M * sizeof(int32_t));
             rs.step_dev.alloc(rs.dev, kStepHdr + row_b);
             hip_require(rdna4::runtime::clear_device(rs.step_dev.ptr, kStepHdr + row_b), "zero step args");
@@ -987,6 +1063,15 @@ private:
     }
 
     static constexpr int32_t kMaxSplits = 64;
+    static constexpr int32_t kGluRows = kMuseGluRows;
+
+    // launch_embd_rms_norm_q4k for rows of any format.
+    void embed(hipStream_t s, const void * rows, const int32_t * tokens, const float * norm, float * x, g4::block_q8_1 * q8, uint16_t * f16,
+               int32_t M, Fp8Tile256 * x8 = nullptr) {
+        const int32_t dim = model_->cfg.n_embd;
+        if (model_->blocks) g4::launch_block_embed(s, model_->embd_type, rows, 0, M, dim, tokens, M, 1.0f, x), rows = nullptr, tokens = nullptr;
+        launch_embd_rms_norm_q4k(s, rows, tokens, norm, x, q8, f16, M, dim, model_->cfg.rms_eps, x8, 0);
+    }
 
     size_t partial_row_floats(int r) const {
         return static_cast<size_t>(kMaxSplits) * model_->tp.rank[r].q_head_count * 130;
@@ -1177,12 +1262,8 @@ private:
         auto mark = [tl, s](prof::Stage st) { if (tl) tl->mark(s, st); };
         float * taps = dfl_taps(r);
 
-        launch_embd_rms_norm_q4k(
-            s, rs.step_tok_row_dev(), static_cast<const int32_t *>(rs.tok_dev.ptr),
-            static_cast<const float *>(rw.layers[0].attn_norm),
-            static_cast<float *>(rs.x_buf.ptr),
-            static_cast<g4::block_q8_1 *>(rs.x_q8_buf.ptr),
-            nullptr, 1, dim, cfg.rms_eps);
+        embed(s, rs.step_tok_row_dev(), static_cast<const int32_t *>(rs.tok_dev.ptr), static_cast<const float *>(rw.layers[0].attn_norm),
+              static_cast<float *>(rs.x_buf.ptr), static_cast<g4::block_q8_1 *>(rs.x_q8_buf.ptr), nullptr, 1);
         mark(prof::kEmbed);
 
         // TP2 AllReduce #ar_idx of the step (token = *ar_base_ptr + ar_idx) followed by the post-norm / residual /
@@ -1215,7 +1296,9 @@ private:
             const bool is_swa = cfg.is_swa_layer(il);
             const int32_t cap = cfg.kv_cap(il, static_cast<int32_t>(context_), static_cast<int32_t>(max_batch_));
 
-            if (lw.qkvg_contig) {
+            if (!lw.q4_qkvg) {
+                rw.rows(s, {{lw.wq, {dq, q_dim}}, {lw.wk, {dk, kv_dim}}, {lw.wv, {dv, kv_dim}}, {lw.wgate, {dg, q_dim}}}, xq8, 1, dim);
+            } else if (lw.qkvg_contig) {
                 // wq | wk | wv | wgate are adjacent rows of one Q4_K matrix: ONE sdot4 GEMV for all four
                 // (one activation read + one launch instead of two; per-row math identical).
                 g4::launch_gemv_q8_1_fast(s, g4::GGMLType::Q4_K, lw.wq, xq8, dq, 1, 2 * q_dim + 2 * kv_dim, dim);
@@ -1242,7 +1325,8 @@ private:
                 cap, is_swa ? cfg.swa_window : 0, is_swa ? swa_splits : global_splits);
             mark(is_swa ? prof::kSwaAttn : prof::kGlobalAttn);
 
-            g4::launch_gemv_q8_1_fast(
+            if (!lw.q4_wo) rw.rows(s, {{lw.wo, {static_cast<float *>(rs.proj_buf.ptr), dim}}}, static_cast<const g4::block_q8_1 *>(rs.o_q8_buf.ptr), 1, q_dim);
+            else g4::launch_gemv_q8_1_fast(
                 s, g4::GGMLType::Q4_K, lw.wo,
                 static_cast<const g4::block_q8_1 *>(rs.o_q8_buf.ptr),
                 static_cast<float *>(rs.proj_buf.ptr), 1, dim, q_dim);
@@ -1252,12 +1336,14 @@ private:
                              static_cast<const float *>(lw.ffn_norm), prof::kAttnAllReduce);
 
             // ffn_gate + ffn_up + SiLU*up + Q8_1 already run as ONE fused 2-way GEMV launch.
-            launch_gemv_gate_up_swiglu_q8_1_q4k(
+            if (!lw.q4_glu) rw.glu(s, lw, xq8, static_cast<g4::block_q8_1 *>(rs.ffn_q8_buf.ptr), 1, ff_dim, dim);
+            else launch_gemv_gate_up_swiglu_q8_1_q4k(
                 s, lw.ffn_gate, lw.ffn_up, xq8,
                 static_cast<g4::block_q8_1 *>(rs.ffn_q8_buf.ptr), ff_dim, dim);
             mark(prof::kFfnNormGateUp);
 
-            g4::launch_gemv_q8_1_fast(
+            if (!lw.q4_down) rw.rows(s, {{lw.ffn_down, {static_cast<float *>(rs.proj_buf.ptr), dim}}}, static_cast<const g4::block_q8_1 *>(rs.ffn_q8_buf.ptr), 1, ff_dim);
+            else g4::launch_gemv_q8_1_fast(
                 s, g4::GGMLType::Q4_K, lw.ffn_down,
                 static_cast<const g4::block_q8_1 *>(rs.ffn_q8_buf.ptr),
                 static_cast<float *>(rs.proj_buf.ptr), 1, dim, ff_dim);
@@ -1273,7 +1359,8 @@ private:
             if (!fused) mark(il + 1 < cfg.n_layers ? prof::kAttnNormQkv : prof::kLmHead);
         }
 
-        g4::launch_gemv_q8_1_fast(
+        if (!rw.q4_output) rw.rows(s, {{rw.output, {static_cast<float *>(rs.logits_buf.ptr), sh.vocab_count}}}, xq8, 1, dim);
+        else g4::launch_gemv_q8_1_fast(
             s, g4::GGMLType::Q4_K, rw.output, xq8,
             static_cast<float *>(rs.logits_buf.ptr), 1, sh.vocab_count, dim);
 
@@ -1424,8 +1511,16 @@ private:
         std::vector<int> ar_tok(total_ar), ar_slot(total_ar);
         for (int i = 0; i < total_ar; ++i) ar_tok[i] = ar_ring_.next_token_and_slot(ar_slot[i]);
 
-        auto run_gemm = [&](hipStream_t s, const void * W, const uint16_t * X_f16, float * Y, int32_t m, int32_t N, int32_t K) {
-            if (!g4::launch_gemm_wmma_f16x_fast(s, g4::GGMLType::Q4_K, W, X_f16, Y, m, N, K)) {
+        const bool blocks = model_->blocks;
+        // Block files: the formats the autotuner or MOFU_MUSE_FP8=1 moved to the FP8 tiles, for chunks above kFp8MinRows rows.
+        const bool eight_blocks = blocks && model_->blocks_fp8 && M > kFp8MinRows;
+        const bool eight_q4 = eight_blocks && model_->block_fp8(g4::GGMLType::Q4_K); // Also leaves the fused Q4_K launches.
+        auto run_gemm = [&](const RankWeights & rw, hipStream_t s, const void * W, const uint16_t * X_f16, float * Y, int32_t m, int32_t N, int32_t K) {
+            const auto type = blocks ? rw.types.at(W) : g4::GGMLType::Q4_K;
+            if (eight_blocks && m > kFp8MinRows && model_->block_fp8(type))
+                g4::launch_block_tiles_fp8(s, type, W, X_f16, Y, m, N, K, rs_[&rw - model_->ranks].blocks8_buf.ptr);
+            else if (blocks && type != g4::GGMLType::Q4_K) g4::launch_block_tiles(s, type, W, X_f16, Y, m, N, K);
+            else if (!g4::launch_gemm_wmma_f16x_fast(s, g4::GGMLType::Q4_K, W, X_f16, Y, m, N, K)) {
                 throw std::runtime_error("Muse-Glimmer: WMMA Q4_K GEMM unavailable for shape");
             }
         };
@@ -1462,10 +1557,8 @@ private:
             hip_require(hipMemcpyAsync(rs.tok_rows_dev.ptr, rs.h_tok_rows, static_cast<size_t>(M) * row_b, hipMemcpyHostToDevice, s), "copy tok rows");
             hip_require(hipMemcpyAsync(rs.pos_dev.ptr, rs.h_pos, M * sizeof(int32_t), hipMemcpyHostToDevice, s), "copy pos");
 
-            launch_embd_rms_norm_q4k(
-                s, rs.tok_rows_dev.ptr, static_cast<const int32_t *>(rs.tok_dev.ptr),
-                static_cast<const float *>(rw.layers[0].attn_norm),
-                static_cast<float *>(rs.x_buf.ptr), nullptr, x16_out, M, dim, cfg.rms_eps, x8, 0);
+            embed(s, rs.tok_rows_dev.ptr, static_cast<const int32_t *>(rs.tok_dev.ptr), static_cast<const float *>(rw.layers[0].attn_norm),
+                  static_cast<float *>(rs.x_buf.ptr), nullptr, x16_out, M, x8);
             rdna4::runtime::for_image_cells(images_, pos_, M, dim, [&](size_t first, const float * rows, size_t count) {
                 float * to = static_cast<float *>(rs.x_buf.ptr) + first * dim;
                 hip_require(hipMemcpyAsync(to, rows, count * dim * sizeof(float), hipMemcpyHostToDevice, s), "copy image rows");
@@ -1521,8 +1614,8 @@ private:
                 };
                 if (use8) {
                     require(launch_gemm_fp8_q4k_multi(s, segs, 4, xt8, count, dim), "FP8 QKVG GEMM rejected");
-                } else if (!launch_gemm_wmma_q4k_f16x_multi(s, segs, 4, x16, count, dim)) {
-                    for (const auto & sg : segs) run_gemm(s, sg.W, x16, sg.Y, count, sg.N, dim);
+                } else if (eight_q4 || !lw.q4_qkvg || !launch_gemm_wmma_q4k_f16x_multi(s, segs, 4, x16, count, dim)) {
+                    for (const auto & sg : segs) run_gemm(rw, s, sg.W, x16, sg.Y, count, sg.N, dim);
                 }
                 mark(prof::kAttnNormQkv);
 
@@ -1550,7 +1643,7 @@ private:
                     const Q4KGemmSeg wo_seg{lw.wo, proj_rows, dim};
                     require(launch_gemm_fp8_q4k_multi(s, &wo_seg, 1, o8, count, q_dim), "FP8 wo GEMM rejected");
                 } else {
-                    run_gemm(s, lw.wo, static_cast<const uint16_t *>(rs.o_f16_buf.ptr), proj_rows, count, dim, q_dim);
+                    run_gemm(rw, s, lw.wo, static_cast<const uint16_t *>(rs.o_f16_buf.ptr), proj_rows, count, dim, q_dim);
                 }
                 mark(prof::kWo);
             };
@@ -1568,16 +1661,21 @@ private:
                     mark(prof::kFfnDown);
                     return;
                 }
-                if (!fused_ffn_ || !launch_gemm_wmma_q4k_gate_up_swiglu_f16(s, lw.ffn_gate, lw.ffn_up, x16, ffn_h, count, ff_dim, dim)) {
+                if (!fused_ffn_ || !lw.q4_glu || eight_q4 ||
+                    !launch_gemm_wmma_q4k_gate_up_swiglu_f16(s, lw.ffn_gate, lw.ffn_up, x16, ffn_h, count, ff_dim, dim)) {
                     require(rs.ffn_g_buf.ptr && rs.ffn_u_buf.ptr, "unfused FFN scratch not allocated");
-                    run_gemm(s, lw.ffn_gate, x16, static_cast<float *>(rs.ffn_g_buf.ptr), count, ff_dim, dim);
-                    run_gemm(s, lw.ffn_up, x16, static_cast<float *>(rs.ffn_u_buf.ptr), count, ff_dim, dim);
-                    launch_swiglu_f16(s, static_cast<const float *>(rs.ffn_g_buf.ptr),
-                                      static_cast<const float *>(rs.ffn_u_buf.ptr),
-                                      ffn_h, static_cast<int64_t>(count) * ff_dim);
+                    const int32_t each = fused_ffn_ ? kGluRows : count;
+                    auto * gate = static_cast<float *>(rs.ffn_g_buf.ptr), * up = static_cast<float *>(rs.ffn_u_buf.ptr);
+                    for (int32_t at = 0; at < count; at += each) {
+                        const int32_t rows = std::min(each, count - at);
+                        const auto * x = x16 + static_cast<size_t>(at) * dim;
+                        run_gemm(rw, s, lw.ffn_gate, x, gate, rows, ff_dim, dim);
+                        run_gemm(rw, s, lw.ffn_up, x, up, rows, ff_dim, dim);
+                        launch_swiglu_f16(s, gate, up, ffn_h + static_cast<size_t>(at) * ff_dim, static_cast<int64_t>(rows) * ff_dim);
+                    }
                 }
                 mark(prof::kFfnNormGateUp);
-                run_gemm(s, lw.ffn_down, ffn_h, static_cast<float *>(rs.proj_buf.ptr) + static_cast<size_t>(first) * dim, count, dim, ff_dim);
+                run_gemm(rw, s, lw.ffn_down, ffn_h, static_cast<float *>(rs.proj_buf.ptr) + static_cast<size_t>(first) * dim, count, dim, ff_dim);
                 mark(prof::kFfnDown);
             };
 
@@ -1650,7 +1748,8 @@ private:
                 // Only compute logits for the last row (M - 1) of this final chunk!
                 const g4::block_q8_1 * last_q8 = static_cast<const g4::block_q8_1 *>(rs.x_q8_buf.ptr)
                                                + static_cast<size_t>(M - 1) * (dim / 32);
-                g4::launch_gemv_q8_1_fast(
+                if (!rw.q4_output) rw.rows(s, {{rw.output, {static_cast<float *>(rs.logits_buf.ptr), sh.vocab_count}}}, last_q8, 1, dim);
+                else g4::launch_gemv_q8_1_fast(
                     s, g4::GGMLType::Q4_K, rw.output, last_q8,
                     static_cast<float *>(rs.logits_buf.ptr), 1, sh.vocab_count, dim);
                 launch_scale_softcap_argmax(
@@ -1693,7 +1792,8 @@ private:
                     if (tl) tl->mark(s, prof::kRunStart);
                     const g4::block_q8_1 * row_q8 = static_cast<const g4::block_q8_1 *>(rs.x_q8_buf.ptr)
                                                   + static_cast<size_t>(m) * (dim / 32);
-                    g4::launch_gemv_q8_1_fast(
+                    if (!rw.q4_output) rw.rows(s, {{rw.output, {static_cast<float *>(rs.logits_buf.ptr), sh.vocab_count}}}, row_q8, 1, dim);
+                    else g4::launch_gemv_q8_1_fast(
                         s, g4::GGMLType::Q4_K, rw.output, row_q8,
                         static_cast<float *>(rs.logits_buf.ptr), 1, sh.vocab_count, dim);
                     launch_scale_softcap_argmax(
@@ -1772,8 +1872,9 @@ private:
             float * taps = tap_m0 >= 0 ? dfl_taps(r) : nullptr;
             // DFlash GEMV specializes 1..8 rows with bitwise identical rounding and reduction order to g4::launch_gemv_q8_1_fast.
             // Avoid rereading Q4_K weight matrices in 4-row chunks for both greedy and sampled verifies.
-            const bool wide = verify_wide_ && M > 4 && M <= 8;
+            const bool blocks = model_->blocks, wide = verify_wide_ && M > 4 && M <= 8;
             auto gemv = [&](const void * W, const g4::block_q8_1 * X, float * Y, int32_t N, int32_t K) {
+                if (blocks && rw.types.at(W) != g4::GGMLType::Q4_K) return rw.rows(s, {{W, {Y, N}}}, X, M, K), true;
                 if (wide) return launch_verify_gemv_q4k(s, W, X, Y, M, N, K);
                 for (int32_t m0 = 0; m0 < M; m0 += 4) {
                     const int32_t mc = std::min<int32_t>(4, M - m0);
@@ -1783,6 +1884,7 @@ private:
                 return true;
             };
             auto gemv_qkvg = [&](const LayerWeights & lw, int32_t q_dim, int32_t kv_dim, int32_t dim) {
+                if (!lw.q4_qkvg) return rw.rows(s, {{lw.wq, {q, q_dim}}, {lw.wk, {k, kv_dim}}, {lw.wv, {v, kv_dim}}, {lw.wgate, {g, q_dim}}}, xq8, M, dim), true;
                 if (verify_wide_ && M >= 2 && M <= 8) {
                     const Q4KGemvSeg segs[4] = {
                         {lw.wq, q, q_dim},
@@ -1820,9 +1922,7 @@ private:
             hip_require(rdna4::runtime::copy_pinned(rs.pos_dev.ptr, rs.h_pos, static_cast<size_t>(M) * sizeof(int32_t),
                                        hipMemcpyHostToDevice, s), "copy verify pos");
 
-            launch_embd_rms_norm_q4k(
-                s, rs.tok_rows_dev.ptr, static_cast<const int32_t *>(rs.tok_dev.ptr),
-                static_cast<const float *>(rw.layers[0].attn_norm), x, q8_mut, nullptr, M, dim, cfg.rms_eps);
+            embed(s, rs.tok_rows_dev.ptr, static_cast<const int32_t *>(rs.tok_dev.ptr), static_cast<const float *>(rw.layers[0].attn_norm), x, q8_mut, nullptr, M);
             mark(prof::kEmbed);
 
             int ar_idx = 0;
@@ -1873,7 +1973,8 @@ private:
                 reduce_post_norm(static_cast<const float *>(lw.attn_post_norm),
                                  static_cast<const float *>(lw.ffn_norm), prof::kAttnAllReduce);
 
-                launch_gemv_gate_up_swiglu_q8_1_q4k(s, lw.ffn_gate, lw.ffn_up, xq8, ffn_q8, ff_dim, dim, M);
+                if (!lw.q4_glu) rw.glu(s, lw, xq8, ffn_q8, M, ff_dim, dim);
+                else launch_gemv_gate_up_swiglu_q8_1_q4k(s, lw.ffn_gate, lw.ffn_up, xq8, ffn_q8, ff_dim, dim, M);
                 mark(prof::kFfnNormGateUp);
 
                 require(gemv(lw.ffn_down, ffn_q8, proj, dim, ff_dim), "verify ffn_down GEMV unavailable");
@@ -2052,14 +2153,14 @@ private:
             const int32_t p = static_cast<int32_t>(pos0) + done;
             if (mc <= 16) {
                 launch_dfl_quant_q8_1(s, tp, taps_q8, mc, fc_in);
-                require(launch_dfl_gemv_q4k(s, dm.fc, taps_q8, cx, mc, H, fc_in), "DFlash-2 fc GEMV rejected");
+                require(dfl_gemv(s, dm, dm.fc, taps_q8, cx, mc, H, fc_in), "DFlash-2 fc GEMV rejected");
                 launch_dfl_rms_norm(s, cx, dm.enc_norm, nullptr, cx_q8, nullptr, mc, H, c.eps);
                 for (int l = 0; l < c.n_layers; ++l) {
                     const auto & L = dm.layers[static_cast<size_t>(l)];
                     const Q4KGemvSeg kv_segs[2] = {{L.wk, ck, kvd}, {L.wv, cv, kvd}};
-                    require(launch_dfl_gemv_q4k_multi(s, kv_segs, 2, cx_q8, mc, H) ||
-                                (launch_dfl_gemv_q4k(s, L.wk, cx_q8, ck, mc, kvd, H) &&
-                                 launch_dfl_gemv_q4k(s, L.wv, cx_q8, cv, mc, kvd, H)),
+                    require((!dm.blocks && launch_dfl_gemv_q4k_multi(s, kv_segs, 2, cx_q8, mc, H)) ||
+                                (dfl_gemv(s, dm, L.wk, cx_q8, ck, mc, kvd, H) &&
+                                 dfl_gemv(s, dm, L.wv, cx_q8, cv, mc, kvd, H)),
                             "DFlash-2 context K/V GEMV rejected");
                     launch_dfl_ctx_kv_ring(s, ck, cv, L.k_norm, d.ring_k(l, c), d.ring_v(l, c), mc, c.n_head_kv, dfl::kRingSlots, p,
                                            c.rope_base, c.eps);
@@ -2068,14 +2169,13 @@ private:
                 auto * tf = static_cast<uint16_t *>(d.taps_f16.ptr);
                 auto * cf = static_cast<uint16_t *>(d.cx_f16.ptr);
                 launch_dfl_to_f16(s, tp, tf, static_cast<int64_t>(mc) * fc_in);
-                require(g4::launch_gemm_wmma_f16x_fast(s, g4::GGMLType::Q4_K, dm.fc, tf, cx, mc, H, fc_in), "DFlash-2 fc GEMM rejected");
+                require(dfl_gemm(s, dm, dm.fc, tf, cx, mc, H, fc_in), "DFlash-2 fc GEMM rejected");
                 launch_dfl_rms_norm(s, cx, dm.enc_norm, nullptr, nullptr, cf, mc, H, c.eps);
                 for (int l = 0; l < c.n_layers; ++l) {
                     const auto & L = dm.layers[static_cast<size_t>(l)];
                     const Q4KGemmSeg segs[2] = {{L.wk, ck, kvd}, {L.wv, cv, kvd}};
-                    if (!launch_gemm_wmma_q4k_f16x_multi(s, segs, 2, cf, mc, H))
-                        require(g4::launch_gemm_wmma_f16x_fast(s, g4::GGMLType::Q4_K, L.wk, cf, ck, mc, kvd, H) &&
-                                    g4::launch_gemm_wmma_f16x_fast(s, g4::GGMLType::Q4_K, L.wv, cf, cv, mc, kvd, H),
+                    if (dm.blocks || !launch_gemm_wmma_q4k_f16x_multi(s, segs, 2, cf, mc, H))
+                        require(dfl_gemm(s, dm, L.wk, cf, ck, mc, kvd, H) && dfl_gemm(s, dm, L.wv, cf, cv, mc, kvd, H),
                                 "DFlash-2 context K/V GEMM rejected");
                     launch_dfl_ctx_kv_ring(s, ck, cv, L.k_norm, d.ring_k(l, c), d.ring_v(l, c), mc, c.n_head_kv, dfl::kRingSlots, p,
                                            c.rope_base, c.eps);
@@ -2112,7 +2212,9 @@ private:
         auto * kn = static_cast<float *>(d.kn.ptr);
         auto * v = static_cast<float *>(d.v.ptr);
         auto * fn_q8 = static_cast<g4::block_q8_1 *>(d.fn_q8.ptr);
-        launch_dfl_dequant_q4k_rows(s, d.emb_rows.ptr, h, B, H);
+        if (model_->blocks)
+            g4::launch_block_embed(s, model_->embd_type, d.emb_rows.ptr, 0, B, H, static_cast<const int32_t *>(rs_[d.rank].tok_dev.ptr), B, 1.0f, h);
+        else launch_dfl_dequant_q4k_rows(s, d.emb_rows.ptr, h, B, H);
         for (int l = 0; l < c.n_layers; ++l) {
             const auto & L = dm.layers[static_cast<size_t>(l)];
             // attention half: norm -> conv (side 0) -> q / k / v -> q/k norm + rope -> attention -> wo -> conv (side 1) + residual
@@ -2120,23 +2222,23 @@ private:
             require(launch_dfl_gemv_bf16(s, L.attn_conv_proj, xn, dyn, B, cpr, H), "DFlash-2 conv_proj GEMV rejected");
             launch_dfl_conv(s, xn, dyn, cpr, L.attn_conv_base, 0, nullptr, nullptr, xc_q8, B, H, c.conv_group);
             const Q4KGemvSeg qkv_segs[3] = {{L.wq, q, qd}, {L.wk, k, kvd}, {L.wv, v, kvd}};
-            require(launch_dfl_gemv_q4k_multi(s, qkv_segs, 3, xc_q8, B, H) ||
-                        (launch_dfl_gemv_q4k(s, L.wq, xc_q8, q, B, qd, H) &&
-                         launch_dfl_gemv_q4k(s, L.wk, xc_q8, k, B, kvd, H) &&
-                         launch_dfl_gemv_q4k(s, L.wv, xc_q8, v, B, kvd, H)),
+            require((!dm.blocks && launch_dfl_gemv_q4k_multi(s, qkv_segs, 3, xc_q8, B, H)) ||
+                        (dfl_gemv(s, dm, L.wq, xc_q8, q, B, qd, H) &&
+                         dfl_gemv(s, dm, L.wk, xc_q8, k, B, kvd, H) &&
+                         dfl_gemv(s, dm, L.wv, xc_q8, v, B, kvd, H)),
                     "DFlash-2 q/k/v GEMV rejected");
             launch_dfl_head_norm_rope(s, q, L.q_norm, qn, B, c.n_head, 0, c.rope_base, c.eps, args);
             launch_dfl_head_norm_rope(s, k, L.k_norm, kn, B, c.n_head_kv, 0, c.rope_base, c.eps, args);
             launch_dfl_attention(s, qn, d.ring_k(l, c), d.ring_v(l, c), kn, v, ao_q8, B, c.n_head, c.n_head_kv, dfl::kRingSlots,
                                  c.window, 0, 0, 0, args);
-            require(launch_dfl_gemv_q4k(s, L.wo, ao_q8, o, B, H, qd), "DFlash-2 wo GEMV rejected");
+            require(dfl_gemv(s, dm, L.wo, ao_q8, o, B, H, qd), "DFlash-2 wo GEMV rejected");
             launch_dfl_conv(s, o, dyn, cpr, L.attn_conv_base, 1, h, h, nullptr, B, H, c.conv_group);
             // FFN half: norm -> conv (side 0) -> gate / up / SiLU (ONE weight pass for all B rows) -> down -> conv (side 1) + residual
             launch_dfl_rms_norm(s, h, L.ffn_norm, xn, nullptr, nullptr, B, H, c.eps);
             require(launch_dfl_gemv_bf16(s, L.ffn_conv_proj, xn, dyn, B, cpr, H), "DFlash-2 conv_proj GEMV rejected");
             launch_dfl_conv(s, xn, dyn, cpr, L.ffn_conv_base, 0, nullptr, nullptr, xc_q8, B, H, c.conv_group);
-            launch_gemv_gate_up_swiglu_q8_1_q4k(s, L.gate, L.up, xc_q8, ff_q8, ff, H, B);
-            require(launch_dfl_gemv_q4k(s, L.down, ff_q8, o, B, H, ff), "DFlash-2 down GEMV rejected");
+            dfl_gate_up(s, dm, L.gate, L.up, xc_q8, ff_q8, ff, H, B);
+            require(dfl_gemv(s, dm, L.down, ff_q8, o, B, H, ff), "DFlash-2 down GEMV rejected");
             launch_dfl_conv(s, o, dyn, cpr, L.ffn_conv_base, 1, h, h, nullptr, B, H, c.conv_group);
         }
         launch_dfl_rms_norm(s, h, dm.out_norm, fn, fn_q8, nullptr, B, H, c.eps);
@@ -2173,7 +2275,9 @@ private:
         const size_t fq_bytes = static_cast<size_t>(nd) * nbH * q8;
         auto head = [&](int r, hipStream_t st, const g4::block_q8_1 * x, float * logits, float * tv, int32_t * ti) {
             const auto & sh = model_->tp.rank[r];
-            require(launch_dfl_gemv_q4k(st, model_->ranks[r].output, x, logits, nd, sh.vocab_count, H), "DFlash-2 head GEMV rejected");
+            const auto & rw = model_->ranks[r];
+            if (!rw.q4_output) rw.rows(st, {{rw.output, {logits, sh.vocab_count}}}, x, nd, H);
+            else require(launch_dfl_gemv_q4k(st, rw.output, x, logits, nd, sh.vocab_count, H), "DFlash-2 head GEMV rejected");
             launch_dfl_topk_partial(st, logits, nd, sh.vocab_count, sh.vocab_start, tv, ti);
             hip_require(rdna4::runtime::copy_pinned(d.h_val[r], tv, static_cast<size_t>(nd) * top * sizeof(float), hipMemcpyDeviceToHost, st),
                         "copy DFlash-2 candidates");
@@ -2320,7 +2424,7 @@ private:
     std::vector<rdna4::ImageInput> images_;
     bool fused_ffn_ = true;
     bool fp8_ = false;                            // MOFU_MUSE_FP8 prefill (see the constructor)
-    static constexpr int32_t kFp8MinRows = 16;    // chunks of up to this many rows keep the FP16 WMMA path
+    static constexpr int32_t kFp8MinRows = kMuseFp8MinRows;
     bool use_graph_ = true;
     bool graph_env_ = true;
     bool ar_fused_ = false;
@@ -2438,7 +2542,7 @@ public:
         const Bytes scratch_b = 32 * MiB + Bytes(sess_batch) * scratch_per_batch_token();
         constexpr double GiB = 1024.0 * 1024.0 * 1024.0;
         for (int r = 0; r < st->tp.n_ranks; ++r) {
-            Bytes need = rank_weight_bytes(cfg, st->tp.rank[r]) + kv_b + scratch_b;
+            Bytes need = rank_weight_bytes(gguf, cfg, st->tp.rank[r]) + kv_b + scratch_b;
             Bytes dfl_need = 0;
             if (st->dfl) {
                 if (r == st->dfl->rank)
@@ -2454,8 +2558,8 @@ public:
                 if (dfl_need && r == st->dfl->rank)
                     std::snprintf(msg, sizeof(msg),
                                   "GPU %d needs %.2f GiB (weights+KV+scratch %.2f GiB + DFlash-2 drafter %.2f GiB resident + %.2f GiB "
-                                  "session), available %.2f GiB (short by %.2f GiB). The 1.75 GiB drafter does not fit next to "
-                                  "Muse on one 16 GB card: run Dual TP2 (--secondary) or drop --draft / MOFU_MUSE_DRAFT",
+                                  "session), available %.2f GiB (short by %.2f GiB). Beside a Q4_K target the drafter does not fit "
+                                  "one 16 GB card: use a smaller target (Q3_K), Dual TP2 (--secondary) or drop --draft",
                                   st->devs[r], double(need) / GiB, double(need - dfl_need) / GiB, double(dfl_bytes) / GiB,
                                   double(dfl_need - Bytes(dfl_bytes)) / GiB, double(avail) / GiB, double(need - avail) / GiB);
                 else
@@ -2477,8 +2581,13 @@ public:
 
         // Keep token_embd.weight (722 MiB Q4_K) in host RAM so single-16GB RX 9070 XT fits with ~700 MiB headroom!
         const auto & t_embd = must_find("token_embd.weight");
-        require(t_embd.type == g4::GGMLType::Q4_K, "expected Q4_K token_embd.weight");
-        st->embd_row_bytes = g4::ggml_row_bytes(g4::GGMLType::Q4_K, cfg.n_embd);
+        for (const auto & t : gguf.tensors()) {
+            if (t.ne[1] <= 1 || t.type == g4::GGMLType::F32) continue;
+            require(g4::reads_blocks(t.type, static_cast<int32_t>(t.ne[0])), std::string("no kernel for ") + g4::ggml_type_name(t.type) + " " + t.name);
+            st->blocks |= t.type != g4::GGMLType::Q4_K;
+        }
+        st->embd_type = t_embd.type;
+        st->embd_row_bytes = g4::ggml_row_bytes(t_embd.type, cfg.n_embd);
         st->host_tok_embd.resize(t_embd.nbytes);
         require(gguf.read_tensor(t_embd, st->host_tok_embd.data()), "failed reading token_embd.weight");
 
@@ -2487,7 +2596,7 @@ public:
             rw.device = st->devs[r];
             rw.shard = st->tp.rank[r];
             rw.layers.resize(cfg.n_layers);
-            const size_t arena_bytes = rank_weight_bytes(cfg, rw.shard);
+            const size_t arena_bytes = rank_weight_bytes(gguf, cfg, rw.shard);
             rw.arena.alloc(rw.device, arena_bytes);
             uint8_t * cur = static_cast<uint8_t *>(rw.arena.ptr);
             auto carve = [&](size_t n) -> void * {
@@ -2500,17 +2609,20 @@ public:
             rw.output_norm = carve(t_onorm.nbytes);
             upload_full(gguf, t_onorm, rw.output_norm, buf0, rw.device);
 
+            // `rows` rows of `cols` weights of a matrix in this rank's arena.
+            auto place = [&](const g4::GGUFTensorInfo & t, int64_t rows, int64_t cols) {
+                void * p = carve(static_cast<size_t>(rows) * g4::ggml_row_bytes(t.type, cols));
+                rw.types[p] = t.type;
+                return p;
+            };
             const auto & t_out = must_find("output.weight");
-            const size_t out_bytes = static_cast<size_t>(rw.shard.vocab_count) * g4::ggml_row_bytes(g4::GGMLType::Q4_K, cfg.n_embd);
-            rw.output = carve(out_bytes);
-            upload_rows_q4k(gguf, t_out, rw.shard.vocab_start, rw.shard.vocab_count, rw.output, buf0, rw.device);
+            rw.output = place(t_out, rw.shard.vocab_count, cfg.n_embd);
+            rw.q4_output = t_out.type == g4::GGMLType::Q4_K;
+            upload_rows(gguf, t_out, rw.shard.vocab_start, rw.shard.vocab_count, rw.output, buf0, rw.device);
 
             const int64_t q_start = static_cast<int64_t>(rw.shard.q_head_start) * cfg.head_dim;
             const int64_t q_count = static_cast<int64_t>(rw.shard.q_head_count) * cfg.head_dim;
             const size_t q_row_b = g4::ggml_row_bytes(g4::GGMLType::Q4_K, cfg.n_embd);
-            const size_t wo_row_b = g4::ggml_row_bytes(g4::GGMLType::Q4_K, q_count);
-            const size_t down_row_b = g4::ggml_row_bytes(g4::GGMLType::Q4_K, rw.shard.ff_count);
-
             for (int32_t il = 0; il < cfg.n_layers; ++il) {
                 auto & lw = rw.layers[il];
                 const std::string p = "blk." + std::to_string(il) + ".";
@@ -2528,24 +2640,24 @@ public:
                 lw.ffn_norm = load_f32("ffn_norm.weight");
                 lw.ffn_post_norm = load_f32("post_ffw_norm.weight");
 
-                lw.wq = carve(static_cast<size_t>(q_count) * q_row_b);
-                upload_rows_q4k(gguf, must_find(p + "attn_q.weight"), q_start, q_count, lw.wq, buf0, rw.device);
+                lw.wq = place(must_find(p + "attn_q.weight"), q_count, cfg.n_embd);
+                upload_rows(gguf, must_find(p + "attn_q.weight"), q_start, q_count, lw.wq, buf0, rw.device);
 
                 const auto & t_k = must_find(p + "attn_k.weight");
-                lw.wk = carve(t_k.nbytes);
+                lw.wk = place(t_k, t_k.ne[1], t_k.ne[0]);
                 upload_full(gguf, t_k, lw.wk, buf0, rw.device);
 
                 const auto & t_v = must_find(p + "attn_v.weight");
-                lw.wv = carve(t_v.nbytes);
+                lw.wv = place(t_v, t_v.ne[1], t_v.ne[0]);
                 upload_full(gguf, t_v, lw.wv, buf0, rw.device);
 
-                lw.wgate = carve(static_cast<size_t>(q_count) * q_row_b);
-                upload_rows_q4k(gguf, must_find(p + "attn_gate.weight"), q_start, q_count, lw.wgate, buf0, rw.device);
+                lw.wgate = place(must_find(p + "attn_gate.weight"), q_count, cfg.n_embd);
+                upload_rows(gguf, must_find(p + "attn_gate.weight"), q_start, q_count, lw.wgate, buf0, rw.device);
                 {
                     const auto * bq = static_cast<const uint8_t *>(lw.wq);
                     const size_t q_b = static_cast<size_t>(q_count) * q_row_b;
                     const size_t kv_b = t_k.nbytes;
-                    lw.qkvg_contig = t_k.type == g4::GGMLType::Q4_K && t_v.type == g4::GGMLType::Q4_K &&
+                    lw.qkvg_contig = !st->blocks && t_k.type == g4::GGMLType::Q4_K && t_v.type == g4::GGMLType::Q4_K &&
                                      t_k.ne[0] == cfg.n_embd && t_v.ne[0] == cfg.n_embd &&
                                      t_k.ne[1] == static_cast<int64_t>(cfg.n_head_kv) * cfg.head_dim &&
                                      t_k.nbytes == t_v.nbytes &&
@@ -2554,19 +2666,24 @@ public:
                                      static_cast<const uint8_t *>(lw.wgate) == bq + q_b + 2 * kv_b;
                 }
 
-                lw.wo = carve(static_cast<size_t>(cfg.n_embd) * wo_row_b);
+                lw.wo = place(must_find(p + "attn_output.weight"), cfg.n_embd, q_count);
                 if (st->tp.n_ranks == 1) upload_full(gguf, must_find(p + "attn_output.weight"), lw.wo, buf0, rw.device);
-                else upload_cols_q4k(gguf, must_find(p + "attn_output.weight"), q_start, q_count, lw.wo, buf0, buf1, rw.device);
+                else upload_cols(gguf, must_find(p + "attn_output.weight"), q_start, q_count, lw.wo, buf0, buf1, rw.device);
 
-                lw.ffn_gate = carve(static_cast<size_t>(rw.shard.ff_count) * q_row_b);
-                upload_rows_q4k(gguf, must_find(p + "ffn_gate.weight"), rw.shard.ff_start, rw.shard.ff_count, lw.ffn_gate, buf0, rw.device);
+                lw.ffn_gate = place(must_find(p + "ffn_gate.weight"), rw.shard.ff_count, cfg.n_embd);
+                upload_rows(gguf, must_find(p + "ffn_gate.weight"), rw.shard.ff_start, rw.shard.ff_count, lw.ffn_gate, buf0, rw.device);
 
-                lw.ffn_up = carve(static_cast<size_t>(rw.shard.ff_count) * q_row_b);
-                upload_rows_q4k(gguf, must_find(p + "ffn_up.weight"), rw.shard.ff_start, rw.shard.ff_count, lw.ffn_up, buf0, rw.device);
+                lw.ffn_up = place(must_find(p + "ffn_up.weight"), rw.shard.ff_count, cfg.n_embd);
+                upload_rows(gguf, must_find(p + "ffn_up.weight"), rw.shard.ff_start, rw.shard.ff_count, lw.ffn_up, buf0, rw.device);
 
-                lw.ffn_down = carve(static_cast<size_t>(cfg.n_embd) * down_row_b);
+                lw.ffn_down = place(must_find(p + "ffn_down.weight"), cfg.n_embd, rw.shard.ff_count);
+                const auto q4 = [&](const void * w) { return rw.types.at(w) == g4::GGMLType::Q4_K; };
+                lw.q4_qkvg = q4(lw.wq) && q4(lw.wk) && q4(lw.wv) && q4(lw.wgate);
+                lw.q4_wo = q4(lw.wo);
+                lw.q4_glu = q4(lw.ffn_gate) && q4(lw.ffn_up);
+                lw.q4_down = q4(lw.ffn_down);
                 if (st->tp.n_ranks == 1) upload_full(gguf, must_find(p + "ffn_down.weight"), lw.ffn_down, buf0, rw.device);
-                else upload_cols_q4k(gguf, must_find(p + "ffn_down.weight"), rw.shard.ff_start, rw.shard.ff_count, lw.ffn_down, buf0, buf1, rw.device);
+                else upload_cols(gguf, must_find(p + "ffn_down.weight"), rw.shard.ff_start, rw.shard.ff_count, lw.ffn_down, buf0, buf1, rw.device);
             }
             require(static_cast<size_t>(cur - static_cast<uint8_t *>(rw.arena.ptr)) <= arena_bytes, "arena overrun");
             std::fprintf(stderr, "[mofu] muse-glimmer: rank=%d gpu=%d weights=%.2f GiB q_heads=%d ff=%d vocab=%d\n",
@@ -2576,7 +2693,282 @@ public:
 
         if (st->dfl) upload_dflash(*st->dfl, dfl_gguf, dfl_bytes, buf0);
 
+        st->prefill_fp8 = env_flag("MOFU_MUSE_FP8", true);
+        if (opts_.inference.autotune) tune_prefill(*st, *opts_.inference.autotune);
+        else if (st->blocks && rdna4::env_override("MOFU_MUSE_FP8", "1", "0") == "1") // Asked for without --autotune: every format it reads.
+            for (const auto type : block_formats(*st)) st->blocks_fp8 |= uint64_t(1) << unsigned(type);
         state_ = std::move(st);
+    }
+
+    // --autotune and --reproducible: FP8 E4M3 or FP16 WMMA for the prefill of a Q4_K file, timed over all layers on every
+    // rank, one after the other (the session switches all products at once). Temporary buffers, freed before any session.
+    // Other formats run the shared block kernels on the FP16 rows of the prefill: the block_q8_1 tiles would need
+    // activation blocks of a whole chunk, which the prefill does not make, so they have no candidate here.
+    void tune_prefill(ModelState & st, const rdna4::AutotuneConfig & config) {
+        using namespace rdna4;
+        const auto & cfg = st.cfg;
+        AutotuneSession tune(config);
+        if (st.blocks) return tune_blocks(st, tune);
+        const uint32_t batch = std::max(1u, std::min(opts_.max_batch, opts_.inference.context));
+        const int32_t M = static_cast<int32_t>(std::min<uint32_t>(st.tp.n_ranks == 2 ? batch : std::min(batch, single_gpu_batch_cap()), 256u));
+        const auto & sh0 = st.tp.rank[0];
+        KernelCandidate fp8, fp16;
+        fp8.id = "fp8_wmma", fp8.label = "FP8 E4M3 WMMA over re-encoded Q4_K", fp8.precision = PrecisionClass::LowBit8, fp8.is_default = true;
+        fp16.id = "fp16_wmma", fp16.label = "FP16 WMMA", fp16.precision = PrecisionClass::BitExact;
+        if (!muse_fused_ffn() || !fp8_shapes(st) || M <= kMuseFp8MinRows) {
+            fp8.eligible = false;
+            fp8.ineligible_reason = st.blocks ? "the file has matrices other than Q4_K" : !muse_fused_ffn() ? "MOFU_MUSE_FUSED_FFN=0"
+                                    : M <= kMuseFp8MinRows ? "prefill chunks of 16 rows or fewer" : "the TP2 split leaves odd q-head shards";
+        }
+        const KernelCandidate candidates[] = {fp8, fp16};
+        const KernelShapeKey key{st.tp.n_ranks == 2 ? "muse_glimmer-tp2" : "muse_glimmer", OpKind::Prefill, st.blocks ? "blocks" : "Q4_K",
+                                 static_cast<uint32_t>(M), static_cast<uint32_t>(sh0.ff_count), static_cast<uint32_t>(cfg.n_embd), "f16", "f32"};
+        struct Scratch {
+            int dev = -1;
+            hipStream_t stream = nullptr;
+            DevBuf x16, o16, h16, x8, o8, h8, qkvg, proj;
+            std::vector<const void *> layers;
+            ~Scratch() {
+                if (!stream) return;
+                (void)hipSetDevice(dev);
+                (void)hipStreamSynchronize(stream);
+                (void)hipStreamDestroy(stream);
+            }
+        };
+        Scratch scratch[2];
+        // Made at the first measurement: a cached choice, a single candidate or --autotune off allocate nothing.
+        enum class Room { kNone, kReady, kFailed } room = Room::kNone;
+        const auto prepare = [&] {
+            if (room != Room::kNone) return room == Room::kReady;
+            try {
+                for (int r = 0; r < st.tp.n_ranks; ++r) {
+                    auto & sc = scratch[r];
+                    const auto & sh = st.tp.rank[r];
+                    const size_t m = static_cast<size_t>(M), dim = cfg.n_embd, q_dim = static_cast<size_t>(sh.q_head_count) * cfg.head_dim;
+                    const size_t kv_dim = static_cast<size_t>(cfg.n_head_kv) * cfg.head_dim, ff = static_cast<size_t>(sh.ff_count);
+                    const int dev = st.devs[r];
+                    hip_require(hipSetDevice(dev), "set device");
+                    sc.dev = dev;
+                    hip_require(hipStreamCreateWithFlags(&sc.stream, hipStreamNonBlocking), "create stream");
+                    for (auto [buf, bytes] : {std::pair{&sc.x16, m * dim * 2}, {&sc.o16, m * q_dim * 2}, {&sc.h16, m * ff * 2},
+                                              {&sc.x8, fp8_tiles256_bytes(m, dim)}, {&sc.o8, fp8_tiles256_bytes(m, q_dim)},
+                                              {&sc.h8, fp8_tiles64_bytes(m, ff)}, {&sc.qkvg, m * (2 * q_dim + 2 * kv_dim) * 4},
+                                              {&sc.proj, m * dim * 4}}) {
+                        buf->alloc(dev, bytes);
+                        hip_require(hipMemsetAsync(buf->ptr, 0, bytes, sc.stream), "clear the autotune buffers");
+                    }
+                    for (const auto * buf : {&sc.x16, &sc.o16, &sc.h16})
+                        hip_require(hipMemsetD16Async(buf->ptr, 0x2c00, buf->bytes / 2, sc.stream), "fill the autotune inputs");
+                    std::vector<const void *> all;
+                    for (const auto & lw : st.ranks[r].layers) all.push_back(&lw);
+                    sc.layers = runtime::spread_layers(all, 8); // 8 layers of weights are far more than the caches hold.
+                }
+                room = Room::kReady;
+            } catch (const std::exception & e) {
+                (void)hipGetLastError(); // A failed allocation is not an error of the next launch.
+                std::fprintf(stderr, "[autotune] muse_glimmer: no room to time the prefill kernels (%s); default kept\n", e.what());
+                room = Room::kFailed;
+            }
+            return room == Room::kReady;
+        };
+        const auto layer = [&](int r, const LayerWeights & lw, bool eight) {
+            auto & sc = scratch[r];
+            const auto & sh = st.tp.rank[r];
+            const int32_t dim = cfg.n_embd, q_dim = sh.q_head_count * cfg.head_dim, kv_dim = cfg.n_head_kv * cfg.head_dim, ff = sh.ff_count;
+            auto * q = static_cast<float *>(sc.qkvg.ptr);
+            const Q4KGemmSeg segs[4] = {{lw.wq, q, q_dim}, {lw.wk, q + static_cast<size_t>(M) * q_dim, kv_dim},
+                                        {lw.wv, q + static_cast<size_t>(M) * (q_dim + kv_dim), kv_dim},
+                                        {lw.wgate, q + static_cast<size_t>(M) * (q_dim + 2 * kv_dim), q_dim}};
+            auto * proj = static_cast<float *>(sc.proj.ptr);
+            const hipStream_t s = sc.stream;
+            if (eight) {
+                const Q4KGemmSeg wo{lw.wo, proj, dim};
+                require(launch_gemm_fp8_q4k_multi(s, segs, 4, static_cast<const Fp8Tile256 *>(sc.x8.ptr), M, dim) &&
+                            launch_gemm_fp8_q4k_multi(s, &wo, 1, static_cast<const Fp8Tile256 *>(sc.o8.ptr), M, q_dim) &&
+                            launch_gemm_fp8_q4k_gate_up_swiglu(s, lw.ffn_gate, lw.ffn_up, static_cast<const Fp8Tile256 *>(sc.x8.ptr),
+                                                               static_cast<Fp8Tile64 *>(sc.h8.ptr), M, ff, dim) &&
+                            launch_gemm_fp8_q4k_b64(s, lw.ffn_down, static_cast<const Fp8Tile64 *>(sc.h8.ptr), proj, M, dim, ff),
+                        "FP8 prefill GEMM rejected");
+                return;
+            }
+            const auto * x16 = static_cast<const uint16_t *>(sc.x16.ptr);
+            require(launch_gemm_wmma_q4k_f16x_multi(s, segs, 4, x16, M, dim) &&
+                        g4::launch_gemm_wmma_f16x_fast(s, g4::GGMLType::Q4_K, lw.wo, static_cast<const uint16_t *>(sc.o16.ptr), proj, M, dim, q_dim) &&
+                        launch_gemm_wmma_q4k_gate_up_swiglu_f16(s, lw.ffn_gate, lw.ffn_up, x16, static_cast<uint16_t *>(sc.h16.ptr), M, ff, dim) &&
+                        g4::launch_gemm_wmma_f16x_fast(s, g4::GGMLType::Q4_K, lw.ffn_down, static_cast<const uint16_t *>(sc.h16.ptr), proj, M, dim, ff),
+                    "FP16 prefill GEMM rejected");
+        };
+        // A sample: the sum over the ranks of one layer's products, as the slower rank sets the pace less than both together.
+        const auto measure = [&](const KernelCandidate & c, unsigned warmup, unsigned timed) {
+            if (!prepare()) return std::vector<double>{}; // Not measured: the default stays.
+            std::vector<double> sum(timed, 0.0);
+            for (int r = 0; r < st.tp.n_ranks; ++r) {
+                hip_require(hipSetDevice(st.devs[r]), "set device");
+                const auto one = runtime::time_layers_hip(scratch[r].stream, scratch[r].layers, warmup, timed, [&](const void * lw) {
+                    layer(r, *static_cast<const LayerWeights *>(lw), c.id == "fp8_wmma");
+                });
+                for (size_t i = 0; i < sum.size(); ++i) sum[i] += i < one.size() ? one[i] : std::numeric_limits<double>::quiet_NaN();
+            }
+            return sum;
+        };
+        const auto d = tune.select(key, candidates, measure, env_override("MOFU_MUSE_FP8", "fp8_wmma", "fp16_wmma"));
+        if (d.ok()) st.prefill_fp8 = d.selected_id == "fp8_wmma";
+    }
+
+    // The formats of the layer matrices of a file with other formats than Q4_K, in the order of their GGML ids. All of them run
+    // on the shared block tiles or, Q4_K, the Muse FP16 kernels; launch_block_tiles_fp8 reads every one of them.
+    static std::vector<g4::GGMLType> block_formats(const ModelState & st) {
+        uint64_t seen = 0;
+        for (int r = 0; r < st.tp.n_ranks; ++r)
+            for (const auto & lw : st.ranks[r].layers)
+                for (const void * w : {lw.wq, lw.wk, lw.wv, lw.wgate, lw.wo, lw.ffn_gate, lw.ffn_up, lw.ffn_down})
+                    if (w) seen |= uint64_t(1) << unsigned(st.ranks[r].types.at(w));
+        std::vector<g4::GGMLType> out;
+        for (unsigned t = 0; t < 64; ++t)
+            if (seen >> t & 1u) out.push_back(g4::GGMLType(t));
+        return out;
+    }
+
+    // --autotune and --reproducible for a file of other formats than Q4_K: for each format, the prefill products of its matrices
+    // on the FP16 tiles (Q4_K: the Muse FP16 kernels, fused where a layer allows) or on the FP8 tiles, which the prefill then
+    // takes for that format alone. Timed over the layers that hold the format, every rank, one after the other.
+    void tune_blocks(ModelState & st, rdna4::AutotuneSession & tune) {
+        using namespace rdna4;
+        const auto & cfg = st.cfg;
+        const uint32_t batch = std::max(1u, std::min(opts_.max_batch, opts_.inference.context));
+        const int32_t M = static_cast<int32_t>(std::min<uint32_t>(st.tp.n_ranks == 2 ? batch : std::min(batch, single_gpu_batch_cap()), 256u));
+        const bool fused = muse_fused_ffn();
+        constexpr int32_t kGlu = kMuseGluRows;
+        struct Scratch {
+            int dev = -1;
+            hipStream_t stream = nullptr;
+            DevBuf x16, h16, y, qkvg, g, u, x8;
+            ~Scratch() {
+                if (!stream) return;
+                (void)hipSetDevice(dev);
+                (void)hipStreamSynchronize(stream);
+                (void)hipStreamDestroy(stream);
+            }
+        };
+        Scratch scratch[2];
+        // Made at the first measurement: a cached choice, a single candidate or --autotune off allocate nothing.
+        enum class Room { kNone, kReady, kFailed } room = Room::kNone;
+        const auto prepare = [&] {
+            if (room != Room::kNone) return room == Room::kReady;
+            try {
+                for (int r = 0; r < st.tp.n_ranks; ++r) {
+                    auto & sc = scratch[r];
+                    const auto & sh = st.tp.rank[r];
+                    const size_t m = static_cast<size_t>(M), dim = cfg.n_embd, q_dim = static_cast<size_t>(sh.q_head_count) * cfg.head_dim;
+                    const size_t kv_dim = static_cast<size_t>(cfg.n_head_kv) * cfg.head_dim, ff = static_cast<size_t>(sh.ff_count);
+                    const size_t widest = std::max({dim, q_dim, ff});
+                    const size_t glu_rows = fused ? std::min<size_t>(m, kGlu) : m;
+                    hip_require(hipSetDevice(st.devs[r]), "set device");
+                    sc.dev = st.devs[r];
+                    hip_require(hipStreamCreateWithFlags(&sc.stream, hipStreamNonBlocking), "create stream");
+                    for (auto [buf, bytes] : {std::pair{&sc.x16, m * widest * 2}, {&sc.h16, m * ff * 2}, {&sc.y, m * widest * 4},
+                                              {&sc.qkvg, m * (2 * q_dim + 2 * kv_dim) * 4}, {&sc.g, glu_rows * ff * 4},
+                                              {&sc.u, glu_rows * ff * 4},
+                                              {&sc.x8, g4::block_tiles_fp8_bytes(M, static_cast<int32_t>(widest))}}) {
+                        buf->alloc(sc.dev, bytes);
+                        hip_require(hipMemsetAsync(buf->ptr, 0, bytes, sc.stream), "clear the autotune buffers");
+                    }
+                    for (const auto * buf : {&sc.x16, &sc.h16})
+                        hip_require(hipMemsetD16Async(buf->ptr, 0x2c00, buf->bytes / 2, sc.stream), "fill the autotune inputs");
+                }
+                room = Room::kReady;
+            } catch (const std::exception & e) {
+                (void)hipGetLastError(); // A failed allocation is not an error of the next launch.
+                std::fprintf(stderr, "[autotune] muse_glimmer: no room to time the prefill kernels (%s); default kept\n", e.what());
+                room = Room::kFailed;
+            }
+            return room == Room::kReady;
+        };
+        // The products of layer lw whose matrices are of `type`, as MuseSession::prefill runs them on a chunk of M rows.
+        const auto layer = [&](int r, const LayerWeights & lw, g4::GGMLType type, bool eight) {
+            auto & sc = scratch[r];
+            const auto & rw = st.ranks[r];
+            const auto & sh = st.tp.rank[r];
+            const int32_t dim = cfg.n_embd, q_dim = sh.q_head_count * cfg.head_dim, kv_dim = cfg.n_head_kv * cfg.head_dim, ff = sh.ff_count;
+            const hipStream_t s = sc.stream;
+            const auto * x16 = static_cast<const uint16_t *>(sc.x16.ptr);
+            auto * h16 = static_cast<uint16_t *>(sc.h16.ptr);
+            auto * y = static_cast<float *>(sc.y.ptr);
+            const bool q4 = type == g4::GGMLType::Q4_K;
+            const auto is = [&](const void * w) { return rw.types.at(w) == type; };
+            const auto gemm = [&](const void * W, const uint16_t * X, float * Y, int32_t m, int32_t N, int32_t K) {
+                if (eight) g4::launch_block_tiles_fp8(s, type, W, X, Y, m, N, K, sc.x8.ptr);
+                else if (!q4) g4::launch_block_tiles(s, type, W, X, Y, m, N, K);
+                else require(g4::launch_gemm_wmma_f16x_fast(s, g4::GGMLType::Q4_K, W, X, Y, m, N, K), "FP16 prefill GEMM rejected");
+            };
+            auto * q = static_cast<float *>(sc.qkvg.ptr);
+            const Q4KGemmSeg segs[4] = {{lw.wq, q, q_dim}, {lw.wk, q + static_cast<size_t>(M) * q_dim, kv_dim},
+                                        {lw.wv, q + static_cast<size_t>(M) * (q_dim + kv_dim), kv_dim},
+                                        {lw.wgate, q + static_cast<size_t>(M) * (q_dim + 2 * kv_dim), q_dim}};
+            if (!(q4 && !eight && lw.q4_qkvg && launch_gemm_wmma_q4k_f16x_multi(s, segs, 4, x16, M, dim)))
+                for (const auto & sg : segs)
+                    if (is(sg.W)) gemm(sg.W, x16, sg.Y, M, sg.N, dim);
+            if (is(lw.wo)) gemm(lw.wo, x16, y, M, dim, q_dim);
+            if (!(q4 && !eight && fused && lw.q4_glu && launch_gemm_wmma_q4k_gate_up_swiglu_f16(s, lw.ffn_gate, lw.ffn_up, x16, h16, M, ff, dim))) {
+                const int32_t each = fused ? kGlu : M;
+                auto * g = static_cast<float *>(sc.g.ptr), * u = static_cast<float *>(sc.u.ptr);
+                for (int32_t at = 0; at < M; at += each) {
+                    const int32_t rows = std::min(each, M - at);
+                    const auto * x = x16 + static_cast<size_t>(at) * dim;
+                    if (is(lw.ffn_gate)) gemm(lw.ffn_gate, x, g, rows, ff, dim);
+                    if (is(lw.ffn_up)) gemm(lw.ffn_up, x, u, rows, ff, dim);
+                    // What the fused kernel did as well.
+                    if (q4 && lw.q4_glu) launch_swiglu_f16(s, g, u, h16 + static_cast<size_t>(at) * ff, static_cast<int64_t>(rows) * ff);
+                }
+            }
+            if (is(lw.ffn_down)) gemm(lw.ffn_down, h16, y, M, dim, ff);
+        };
+        for (const auto type : block_formats(st)) {
+            const bool q4 = type == g4::GGMLType::Q4_K;
+            const std::string name = g4::ggml_type_name(type);
+            KernelCandidate sixteen, eight;
+            sixteen.id = q4 ? "fp16_wmma" : "block_tiles_f16", sixteen.precision = PrecisionClass::BitExact, sixteen.is_default = true;
+            sixteen.label = q4 ? "FP16 WMMA" : "FP16 WMMA on the shared block tiles";
+            eight.id = "block_tiles_fp8", eight.label = "FP8 E4M3 WMMA on the shared block tiles", eight.precision = PrecisionClass::LowBit8;
+            bool reads = true;
+            for (int r = 0; r < st.tp.n_ranks; ++r)
+                for (const int32_t K : {cfg.n_embd, st.tp.rank[r].q_head_count * cfg.head_dim, st.tp.rank[r].ff_count})
+                    reads = reads && g4::reads_blocks_fp8(type, K);
+            if (M <= kMuseFp8MinRows) eight.eligible = false, eight.ineligible_reason = "prefill chunks of 16 rows or fewer";
+            else if (!reads) eight.eligible = false, eight.ineligible_reason = "rows of this shard are no whole slices of the format";
+            const KernelCandidate candidates[] = {sixteen, eight};
+            const KernelShapeKey key{st.tp.n_ranks == 2 ? "muse_glimmer-tp2" : "muse_glimmer", OpKind::Prefill, name, static_cast<uint32_t>(M),
+                                     static_cast<uint32_t>(st.tp.rank[0].ff_count), static_cast<uint32_t>(cfg.n_embd), "f16", "f32"};
+            // The layers that hold the format, spread over the model: 8 of them hold far more than the caches.
+            std::vector<const void *> layers[2];
+            for (int r = 0; r < st.tp.n_ranks; ++r) {
+                std::vector<const void *> all;
+                for (const auto & lw : st.ranks[r].layers)
+                    for (const void * w : {lw.wq, lw.wk, lw.wv, lw.wgate, lw.wo, lw.ffn_gate, lw.ffn_up, lw.ffn_down})
+                        if (st.ranks[r].types.at(w) == type) {
+                            all.push_back(&lw);
+                            break;
+                        }
+                layers[r] = runtime::spread_layers(all, 8);
+            }
+            const auto measure = [&](const KernelCandidate & c, unsigned warmup, unsigned timed) {
+                if (!prepare()) return std::vector<double>{}; // Not measured: the default stays.
+                std::vector<double> sum(timed, 0.0);
+                for (int r = 0; r < st.tp.n_ranks; ++r) {
+                    hip_require(hipSetDevice(st.devs[r]), "set device");
+                    if (layers[r].empty()) continue;
+                    const auto one = runtime::time_layers_hip(scratch[r].stream, layers[r], warmup, timed, [&](const void * lw) {
+                        layer(r, *static_cast<const LayerWeights *>(lw), type, c.id == "block_tiles_fp8");
+                    });
+                    for (size_t i = 0; i < sum.size(); ++i) sum[i] += i < one.size() ? one[i] : std::numeric_limits<double>::quiet_NaN();
+                }
+                return sum;
+            };
+            const auto d = tune.select(key, candidates, measure, env_override("MOFU_MUSE_FP8", "block_tiles_fp8", sixteen.id));
+            if (d.ok() && d.selected_id == "block_tiles_fp8") st.blocks_fp8 |= uint64_t(1) << unsigned(type);
+        }
+        for (int r = 0; r < st.tp.n_ranks; ++r)
+            if (scratch[r].stream) hip_require(hipStreamSynchronize(scratch[r].stream), "autotune");
     }
 
     // Uploads the drafter's GPU tensors into one arena on its device (after a live free-VRAM check) and reads the
@@ -2602,6 +2994,8 @@ public:
             cur += align256(t->nbytes);
             require(static_cast<size_t>(cur - static_cast<uint8_t *>(m.arena.ptr)) <= bytes, "DFlash-2 arena overrun");
             upload_full(gguf, *t, dst, staging, m.device);
+            m.types[dst] = t->type;
+            m.blocks |= t->ne[1] > 1 && t->type != g4::GGMLType::Q4_K && t->type != g4::GGMLType::F32 && t->type != g4::GGMLType::BF16;
             return dst;
         };
         auto f32 = [&](const std::string & n) { return static_cast<const float *>(up(n)); };

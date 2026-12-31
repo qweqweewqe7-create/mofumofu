@@ -861,11 +861,9 @@ void test_muse() {
             w.write(dir.path / "code.fitq");
             return make_plan(machine({nets[0]}), nullptr, inspect(dir.path / "code.fitq"), request(8192, d.none));
         };
-        for (const auto* code : {"t2", "t5", "t6"}) REQUIRE(up(code).runnable);
-        for (const auto* code : {"t2p5", "t3", "t3p5"}) {
-            const auto p = up(code);
-            REQUIRE(!p.runnable && p.rationale.back().find(std::string("FITQ code ") + code + " of " + layer) != std::string::npos);
-        }
+        for (const auto* code : {"t2", "t3", "t3p5", "t5", "t6"}) REQUIRE(up(code).runnable);
+        const auto p = up("t2p5");
+        REQUIRE(!p.runnable && p.rationale.back().find("FITQ code t2p5 of " + layer) != std::string::npos);
     }
     const auto broken = [&](std::string_view part, const std::function<void(Writer&)>& change) {
         auto w = muse_t4();

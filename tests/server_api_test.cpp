@@ -225,6 +225,19 @@ void telemetry_tests() {
     REQUIRE(num(member(history_turn, "prompt_reused_tokens")) == 7);
     REQUIRE(num(member(history_turn, "prompt_prefilled_tokens")) == 3);
     REQUIRE(num(member(member(status, "metrics"), "last_tg_tok_s")) == 74.0);
+    REQUIRE(!has(status, "expert_cache")); // Backends without an expert cache leave it out.
+
+    // The counters of the last turn that had them, as read on the worker thread.
+    telemetry.finish({}, {.hits = 300, .misses = 100, .cpu_fallbacks = 40, .valid = true});
+    telemetry.finish({}, {.hits = 1, .misses = 1});
+    snapshot = telemetry.snapshot();
+    REQUIRE(snapshot.expert_cache.valid && snapshot.expert_cache.hits == 300);
+    const auto counted = json::parse(status_json(snapshot));
+    const auto& experts = member(counted, "expert_cache");
+    REQUIRE(num(member(experts, "hits")) == 300 && num(member(experts, "misses")) == 100);
+    REQUIRE(num(member(experts, "hit_rate")) == 0.75 && num(member(experts, "cpu_fallbacks")) == 40);
+    snapshot.expert_cache = {.valid = true}; // No routes yet: a rate of 0, not NaN.
+    REQUIRE(num(member(member(json::parse(status_json(snapshot)), "expert_cache"), "hit_rate")) == 0);
 
     GenerationResult result;
     result.generated_tokens = 8;

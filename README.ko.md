@@ -6,7 +6,7 @@
 
 **Windows와 Linux(실험적)에서 AMD Radeon RDNA 4 GPU로 GGUF·FITQ 모델을 실행하는 네이티브 추론 엔진. 웹 UI와 OpenAI 호환 API를 내장했습니다.**
 
-[![릴리스 v0.4.0](https://img.shields.io/badge/release-v0.4.0-f0604d)](https://github.com/qweqweewqe7-create/mofumofu/releases/tag/v0.4.0)
+[![릴리스 v0.4.1](https://img.shields.io/badge/release-v0.4.1-f0604d)](https://github.com/qweqweewqe7-create/mofumofu/releases/tag/v0.4.1)
 ![Windows 지원, Linux는 실험적 지원](https://img.shields.io/badge/platform-Windows_%7C_Linux_(experimental)-0078d4)
 ![AMD RDNA 4 gfx1200 / gfx1201](https://img.shields.io/badge/AMD_RDNA_4-gfx1200%2F1201-c8102e)
 ![ROCm / HIP 기반](https://img.shields.io/badge/ROCm-HIP-2d7d46)
@@ -14,7 +14,7 @@
 
 [English](README.md) | **한국어**
 
-**[Windows용 다운로드](https://github.com/qweqweewqe7-create/mofumofu/releases/tag/v0.4.0)** · **[Linux에서 빌드(실험적)](#linux-실험적)** · [빠른 시작](#빠른-시작) · [성능](#성능) · [지원 모델](#지원-모델) · [현재 한계](#현재-한계)
+**[Windows용 다운로드](https://github.com/qweqweewqe7-create/mofumofu/releases/tag/v0.4.1)** · **[Linux에서 빌드(실험적)](#linux-실험적)** · [빠른 시작](#빠른-시작) · [성능](#성능) · [지원 모델](#지원-모델) · [현재 한계](#현재-한계)
 
 </div>
 
@@ -27,6 +27,7 @@
 ## 주요 특징
 
 - **16GB GPU 한 장으로도 빠릅니다.** RX 9070 XT 한 장에서 MTP를 켠 Gemma 4 26B A4B가 **306 tok/s**를 냅니다. 같은 입력에서 가장 빠른 `llama.cpp` 설정은 222 tok/s입니다.
+- **v0.4.1 신규 개선 — 거의 모든 GGUF 양자화 지원.** Gemma 4, Muse-Glimmer, Qwen4, Qwen3.5, NemoChonk와 일반 모델이 `IQ1_S`부터 `Q8_0`까지 양자화 형식 21종을 읽고, 한 파일에 섞여 있어도 됩니다([쓸 수 있는 파일](#지원-모델)). `--autotune`(기본값은 꺼짐)을 켜면 로드할 때 내 GPU에서 커널 속도를 재고 더 빠른 쪽을 씁니다.
 - **v0.4.0 신규 개선 — RDNA 4 2×-rate INT8/FP8 WMMA 프리필, MoE 상주율 개선, 대화형 컨텍스트 선택.**
   - **`Qwen4-35B-A3B` + MTP**: RX 9070 XT 한 장에서 SpeedBench **226.1 TG / 6,072 PP** (`llama.cpp` 대비 **TG 3.25× · PP 4.23×**) — 고속 linear/sum 프리필, INT8/FP8 2×-rate WMMA 하이브리드, 다중 요청 전문가 슬롯 상주율 개선이 반영되었습니다.
   - **Dense·하이브리드 백엔드 2×-rate INT8/FP8 WMMA 프리필**: **Gemma 4 31B** 듀얼 **88.0 TG / 1,872 PP** (`llama.cpp` 대비 **TG 3.81× · PP 3.33×**), **Muse-Glimmer-1.5-30B** GGUF 듀얼 + DFlash-2 **140.1 TG / 2,619 PP** (**TG 2.66× · PP 2.87×**), **Qwen3.5**(아래 메인 표 제외)는 SpeedBench 단일 RX 9070 XT 기준 **35B-A3B 137.0 TG / 6,343 PP**, **9B 99.4 TG / 6,462 PP**(v0.3.2 대비 PP **+76%**)를 기록했습니다.
@@ -38,13 +39,13 @@
 - **도구 호출, JSON 출력, 이미지 입력.** OpenAI API가 `tool_calls`와 문법 제약 `response_format`(`json_object` / `json_schema`)을 스트리밍 포함 지원하며 Open WebUI 같은 클라이언트와 함께 쓸 수 있습니다. `--mmproj`를 지정하면 **Gemma 4 26B·31B**, **Qwen4-35B-A3B**, **Qwen3.8-Flash-Next**, **Muse-Glimmer**, **NemoChonk**가 이미지도 읽습니다.
 - **최대 512K~1M 초장문 고속 처리.** 문맥 상한이 각 모델 GGUF 최대치(최대 1M)까지 열렸습니다. 단일 RX 9070 XT에서 **Qwen4-35B-A3B**가 **500K 입력에서도 4,325 tok/s PP · 138~142 tok/s TG**를 유지하며, **Gemma 4 26B** Elastic KV는 `--ctx 262144`에서도 4K 기준 **174 tok/s**를 유지합니다. RX 9070 XT + RX 9060 XT 혼합 듀얼 GPU도 지원합니다.
 - **다른 프로그램과 GPU를 나눠 써도 빠릅니다.** 모니터나 다른 프로그램이 쓰는 VRAM은 비워 두고, MoE 모델의 나머지는 램에 둡니다. RX 9070 XT의 VRAM 5GB가 이미 차 있어도 MTP를 켠 Gemma 4 26B A4B가 **262 tok/s**를 냅니다(v0.3.3은 71).
-- **Windows와 Linux 모두 설치가 간단합니다.** Windows용은 약 66MB ZIP 하나에 엔진, 웹 UI, API 서버, ROCm 10.4 런타임, Visual C++ 런타임이 모두 들어 있어 별도 툴킷을 설치할 필요가 없습니다. Linux(실험적 지원)에서는 설치된 ROCm으로 같은 엔진을 스크립트 하나로 빌드합니다.
+- **Windows와 Linux 모두 설치가 간단합니다.** Windows용은 약 80MB ZIP 하나에 엔진, 웹 UI, API 서버, ROCm 10.4 런타임, Visual C++ 런타임이 모두 들어 있어 별도 툴킷을 설치할 필요가 없습니다. Linux(실험적 지원)에서는 설치된 ROCm으로 같은 엔진을 스크립트 하나로 빌드합니다.
 
 ## 빠른 시작
 
 ### Windows
 
-1. [v0.4.0 릴리스](https://github.com/qweqweewqe7-create/mofumofu/releases/tag/v0.4.0)에서 **`mofu-0.4.0-win64-rdna4-standalone.zip`** (약 66MB)을 받아 압축을 풉니다. 최신 AMD 그래픽 드라이버만 있으면 바로 실행됩니다. *(코드 서명이 없어 첫 실행 시 Windows SmartScreen 경고가 한 번 뜰 수 있습니다.)*
+1. [v0.4.1 릴리스](https://github.com/qweqweewqe7-create/mofumofu/releases/tag/v0.4.1)에서 **`mofu-0.4.1-win64-rdna4-standalone.zip`** (약 80MB)을 받아 압축을 풉니다. 최신 AMD 그래픽 드라이버만 있으면 바로 실행됩니다. *(코드 서명이 없어 첫 실행 시 Windows SmartScreen 경고가 한 번 뜰 수 있습니다.)*
 2. GGUF 모델을 준비합니다(ZIP에는 모델이 들어 있지 않습니다). 16GB GPU 한 장이라면 [`gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf`](https://huggingface.co/unsloth/gemma-4-26B-A4B-it-qat-GGUF/blob/main/gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf)로 시작하는 것을 권합니다.
 3. 압축을 푼 폴더에서 PowerShell을 엽니다.
 
@@ -62,7 +63,7 @@ $model = 'D:\models\gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf'        # 내 모델 
 
 Linux 지원은 아직 실험적입니다. Radeon GPU에서 실행해 본 적은 있지만, 이후 버전은 Linux에서 컴파일과 CPU 테스트까지만 확인했습니다. 써 보신 결과를 [이슈](https://github.com/qweqweewqe7-create/mofumofu/issues)로 알려 주시면 큰 도움이 됩니다.
 
-아직 배포 파일이 없어 처음에 한 번 빌드해야 합니다. RDNA 4를 지원하는 ROCm과 CMake, Ninja, Python 3이 필요합니다([자세히](#linux-빌드-rocm--rdna-4)).
+Linux용 압축 파일도 조만간 제공할 예정입니다. 그전까지는 처음에 한 번 빌드해야 합니다. RDNA 4를 지원하는 ROCm과 CMake, Ninja, Python 3이 필요합니다([자세히](#linux-빌드-rocm--rdna-4)).
 
 ```bash
 git clone https://github.com/qweqweewqe7-create/mofumofu.git
@@ -76,7 +77,7 @@ cd mofumofu
 
 ### 드래프트로 더 빠르게
 
-일반 채팅에서 투기적 디코딩을 쓰려면 [MTP 드래프트](https://huggingface.co/unsloth/gemma-4-26B-A4B-it-qat-GGUF/blob/main/mtp-gemma-4-26B-A4B-it.gguf)(252MB, `Q4_0`)를 내려받고 `--draft`를 붙여 실행합니다. QAT가 아닌 저장소에 있는 같은 이름의 462MB `Q8_0` 파일은 열리지 않습니다.
+일반 채팅에서 투기적 디코딩을 쓰려면 [MTP 드래프트](https://huggingface.co/unsloth/gemma-4-26B-A4B-it-qat-GGUF/blob/main/mtp-gemma-4-26B-A4B-it.gguf)(252MB, `Q4_0`)를 내려받고 `--draft`를 붙여 실행합니다.
 
 ```powershell
 .\mofu.exe serve $model --draft 'D:\models\mtp-gemma-4-26B-A4B-it.gguf'
@@ -177,24 +178,26 @@ MTP와 DFlash-2는 샘플링을 켠 일반 채팅에서도 동작합니다. `tem
 | **Muse-Glimmer-1.5-30B** (GGUF · **FITQ `t4`**) | `muse` dense | 가능 (**FITQ + `5l-kor`/`3l-kor`**) | 가능 (GGUF TP2) | **지원** (GGUF) | DFlash-2 (GGUF·FITQ) | DFlash-2 / 조회(Lookup) |
 | **NemoChonk-Nano-95B** | `nemochonk` MoE | 가능 | 가능 | **지원** | MTP-1 | MTP-1 |
 | **DeepSeek-V4.1-Flash** | `deepseek41` MoE | 가능 (RAM + SSD) | 가능 | 미지원 | — | 조회(Lookup) |
-| **Generic Dense** | `llama`, `qwen2`, `qwen3`, `mistral` | 가능 (`Q4_0`~`Q8_0`) | 가능 | 미지원 | — | — |
+| **Generic Dense** | `llama`, `qwen2`, `qwen3`, `mistral` | 가능 | 가능 | 미지원 | — | — |
 
 - 투기적 디코딩은 기본적으로 꺼져 있으며, GGUF 자체에 MTP 층이 들어 있는 **Qwen4-35B-A3B**만 예외로 켜져 있습니다. MTP·DFlash-2는 `--draft FILE`, 프롬프트 조회는 `--draft-lookup`으로 켭니다(둘 중 하나 선택).
 - Greedy 전용 방식은 `temperature=0`, `repeat_penalty=1`에서만 동작하며 일반 채팅에서는 원본 모델로 자동 폴백합니다. API 응답의 `timings.draft_steps`와 `timings.accepted_draft_tokens`로 실제 동작을 확인할 수 있습니다.
 - **QFN DFlash-2**는 GGUF 형식 드래프터(`dflash` 아키텍처, llama.cpp의 `convert_hf_to_gguf.py` 생성 형식)를 사용합니다.
 - **Generic Dense**는 CPU 단위 검사와 GPU 커널 벤치마크를 통과했으며, 다양한 커뮤니티 GGUF 호환성 검증이 진행 중입니다.
 
-**불러올 수 있는 양자화:** 엔진마다 읽을 수 있는 형식이 정해져 있어서, 지원 모델이라도 모든 GGUF가 되지는 않습니다. `mofu FILE.gguf --plan-only`로 먼저 확인하세요. 파일의 헤더만 읽고, 읽을 수 없는 텐서가 있으면 이름을 알려 줍니다.
+**불러올 수 있는 양자화:** 대부분의 엔진이 거의 모든 GGUF 양자화를 읽지만, 지원 모델이라도 안 되는 파일이 일부 있습니다. `mofu FILE.gguf --plan-only`로 먼저 확인하세요. 파일의 헤더만 읽고, 읽을 수 없는 텐서가 있으면 이름을 알려 줍니다.
 
 | 모델 | 쓸 수 있는 파일 |
 |---|---|
-| Gemma 4 26B A4B | 모든 행렬이 `Q4_0`인 QAT 파일 |
-| Gemma 4 31B | `Q4_0`, `Q8_0`, `Q4_K`, `Q6_K` |
-| Qwen4-35B-A3B, Qwen3.8-Flash-Next | 전문가가 `Q4_K`, `Q5_K`, `Q6_K`, `Q4_0`, `Q8_0`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`, `IQ4_XS`, `IQ4_NL`, `Q2_0` 중 하나이고 `token_embd`가 `IQ4_NL`이나 `IQ4_XS`인 파일. 전문가가 `IQ1_M`, `IQ2_XXS`, `Q2_K`이면 안 됩니다 |
-| Qwen3.5 | `Q4_0`, `Q8_0`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ4_XS`, `F16`, `BF16` |
+| Gemma 4 26B A4B | `Q2_K`~`Q6_K`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `Q2_0`, `MXFP4`와 모든 `IQ` 형식. 한 파일에 섞여 있어도 됩니다. `Q4_0`(QAT 파일)이 가장 빠르고, RAM이 모자라 전문가를 고정하지 못할 때 CPU로 계산할 수 있는 형식도 `Q4_0`뿐입니다 |
+| Gemma 4 31B | Gemma 4 26B A4B와 같음. `Q4_0`, `Q8_0`, `Q4_K`, `Q6_K`가 가장 빠릅니다 |
+| Qwen4-35B-A3B, Qwen3.8-Flash-Next | 전문가와 출력층은 Gemma 4 26B A4B와 같은 양자화 형식을 지원하고, 한 층의 `gate`와 `up`은 형식이 같아야 합니다. `token_embd`는 여기에 `BF16`과 `F16`도, n-gram 표는 `Q5_1`도 됩니다. 프롬프트는 전문가가 `Q4_K`~`Q6_K`일 때 가장 빠릅니다 |
+| Qwen3.5 | Gemma 4 26B A4B와 같고 `F16`, `BF16`도 됩니다. 프롬프트는 `Q4_0`, `Q8_0`, `Q4_K`~`Q6_K`, `IQ4_XS`가 가장 빠릅니다 |
 | Inkling-2-Mini | 전문가가 `NVFP4`와 `Q8_0`인 배포 파일(`UD-Q4_K_XL`) |
-| Muse-Glimmer | 모든 행렬이 `Q4_K`인 GGUF, FITQ 코드 `t2`·`t4`·`t5`·`t6` (`t3` 배포본은 안 됨) |
-| NemoChonk | 전문가가 `MXFP4`인 `BF16` 파일. `token_embd`와 `output`도 `BF16`이어야 합니다 |
+| Muse-Glimmer | GGUF는 Gemma 4 26B A4B와 같고, 모든 행렬이 `Q4_K`일 때 가장 빠릅니다. FITQ 코드는 `t2`, `t3`, `t3p5`, `t4`, `t5`, `t6`. GGUF DFlash-2 드래프트도 같은 형식을 읽고 `Q4_K`가 가장 빠릅니다 |
+| Generic Dense | Gemma 4 26B A4B와 같음 |
+| DeepSeek-V4.1-Flash | 전문가가 `IQ1_S`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `Q2_K`인 파일 |
+| NemoChonk | 행렬과 `token_embd`, `output`은 `BF16`, `F16`이나 위 Qwen4 줄에 있는 양자화 형식. `Q8_0`보다 작은 행렬은 VRAM에도 그 크기 그대로 올라갑니다. 전문가는 `MXFP4`나 Qwen4 전문가와 같은 형식. `MXFP4`가 아닌 전문가는 GPU 한 장이 모두 계산하고, VRAM에 못 올린 것도 GPU가 RAM에서 읽습니다. MTP 드래프트는 전문가가 `MXFP4`여야 합니다 |
 
 ## 웹 UI와 OpenAI API
 
@@ -233,7 +236,7 @@ API의 모델 이름은 기본적으로 파일 이름입니다. `--alias 이름`
 | Inkling-2-Mini | none, minimal, low, medium, **high**, xhigh |
 | DeepSeek-V4.1-Flash | **off**, low, high, max |
 
-다른 OpenAI 이름(`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`)은 가장 가까운 단계로 바뀝니다. `chat_template_kwargs: {"enable_thinking": false}`도 쓸 수 있습니다. NemoChonk는 생각을 완전히 끌 수 없습니다. Inkling-2-Mini는 강도 0에서도 생각하므로, `none`이면 mofu가 답변 부분을 먼저 열어 줍니다. 도구가 있는 요청에서는 `none`이어도 생각할 수 있습니다.
+다른 OpenAI 이름(`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`)은 가장 가까운 단계로 바뀝니다. `chat_template_kwargs: {"enable_thinking": false}`도 쓸 수 있습니다. NemoChonk는 생각을 완전히 끌 수 없습니다. Inkling-2-Mini는 강도 0에서도 생각하므로, `none`이면 mofu가 답변 부분을 먼저 열어 줍니다. 도구가 있는 요청에서는 `none`이어도 생각할 수 있습니다. Inkling-2-Mini는 `--reasoning low`가 품질과 속도의 균형이 가장 좋고, `none`(또는 `off`)은 생각 없이 바로 답합니다.
 
 **쉬는 모델 내리기:** 기본적으로 모델은 서버를 끌 때까지 메모리에 남습니다. 쓰지 않는 동안 메모리를 비우려면 `--keep-alive 5m`으로 실행하세요. 마지막 답변 뒤 5분이 지나면 모델을 내리고, 다음 요청이 오면 다시 올린 뒤 답합니다. 이 옵션을 켜면 요청마다 `keep_alive`를 따로 줄 수 있고(`"5m"`, 초 단위 숫자, 답변 직후는 `0`, 계속 유지는 `-1`), 웹 UI에도 **Unload when idle** 항목이 나타납니다. `--keep-alive -1`은 요청이나 웹 UI에서 시간을 정했을 때만 내립니다. 모델을 내릴 때 모델이 있던 `mofu` 프로세스가 끝나므로 VRAM과 RAM이 모두 비워집니다. 다시 올릴 때는 그때 비어 있는 메모리에 맞춰 배치를 새로 정하므로 이전과 다르게 배치될 수 있고, 자리가 없으면 그 요청만 HTTP 503으로 실패하고 서버는 계속 켜져 있습니다. 대화 캐시도 사라져서 다음 프롬프트는 처음부터 다시 읽습니다.
 
@@ -268,7 +271,7 @@ JSON 출력에서는 `stop`을 비우고 도구를 끕니다. 메시지에 원�
 .\mofu.exe serve $model --draft D:\models\mtp-gemma-4-26B-A4B-it.gguf --ctx 262144
 ```
 
-이미 호환 ROCm 런타임(`amdhip64_7.dll`)이 `PATH`에 있고 [Visual C++ 재배포 패키지](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist)가 설치되어 있다면 더 가벼운 **`mofu-0.4.0-win64-rdna4-bin.zip`** (약 15MB)을 받아도 됩니다. 전체 CLI 옵션과 하드웨어 세부 설명은 [영문 README](README.md#reference)를 참고하세요.
+이미 호환 ROCm 런타임(`amdhip64_7.dll`)이 `PATH`에 있고 [Visual C++ 재배포 패키지](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist)가 설치되어 있다면 더 가벼운 **`mofu-0.4.1-win64-rdna4-bin.zip`** (약 32MB)을 받아도 됩니다. 전체 CLI 옵션과 하드웨어 세부 설명은 [영문 README](README.md#reference)를 참고하세요.
 
 ### 컨텍스트 길이
 
@@ -280,9 +283,21 @@ JSON 출력에서는 `stop`을 비우고 도구를 끕니다. 메시지에 원�
 - 기본값은 최대 128K입니다. 컨텍스트가 길수록 MoE 모델의 전문가가 쓸 VRAM이 줄어듭니다. VRAM에 있던 가중치가 12% 넘게 밀려나면 기본값을 더 짧게 잡습니다. 비어 있는 16GB 카드에서 Qwen4-35B-A3B, Qwen3.8-Flash-Next, Inkling-2-Mini는 64K이고 다른 모델은 128K입니다.
 - `/v1/models`가 이 길이를 `context_length`와 `max_model_len`으로 알려 줍니다. 클라이언트가 이 값을 읽지 않으면 클라이언트 설정에도 같은 값을 넣으세요. 그러지 않으면 너무 일찍 압축할 수 있습니다.
 
+### 커널 자동 튜닝
+
+`--autotune fast`(약 3초) 또는 `--autotune full`(30초)을 주면 로드할 때 실제 가중치로 후보 커널을 재고, 기본값보다 중앙값이 3% 넘게 빠르고 편차를 넘으며 p95가 5% 이내로만 나빠질 때에만 바꿉니다. 기본값은 `off`입니다. 모든 선택은 HIP 그래프를 캡처하기 전에 끝나며, 형태마다 한 줄이 stderr에 남고, 보정 프로필 옆 `autotune-v1-<key>.txt`에 저장되어 다음 로드에서는 다시 재지 않습니다. 다만 후보가 하나뿐인 형태(stderr 줄에 빠진 후보와 이유가 함께 나옵니다), `--reproducible`로 비트 동일 커널 하나만 남는 형태, 전문가 이동기가 도는 NemoChonk MXFP4는 재지도 저장하지도 않습니다.
+
+- **Qwen3.5:** 프리필 곱셈마다 FP8 또는 FP16 WMMA (`MOFU_QWEN35_FP8` 우선)
+- **Muse-Glimmer:** Q4_K 프리필 FP8 또는 FP16 WMMA, 다른 형식이 섞인 파일(`UD-Q3_K_XL`의 IQ3_S·IQ3_XXS·Q5_K·Q6_K·Q4_K)은 형식마다 FP16 또는 FP8 E4M3 블록 타일 (`MOFU_MUSE_FP8` 우선, `=1`이면 `--autotune off`에서도 FP8 타일)
+- **Gemma 4:** 31B 프리필 int8·FP16·Q8_1 WMMA(FP16이면 전용 커널이 없는 Q3_K·IQ3_*·Q5_K·IQ4_XS 등은 형식마다 FP16 또는 FP8 블록 타일), 26B A4B 밀집 프리필의 전용 Q8_1 커널 또는 공통 블록 타일
+- **Qwen4-35B-A3B·Qwen3.8-Flash-Next:** 프리필 밀집 곱셈 int8 또는 FP16 WMMA, 믹서 FP8 또는 FP16 WMMA, 전문가 FP8 또는 FP16 타일 (`MOFU_QWEN4_FP8`, `MOFU_QWEN4_INT8`, `MOFU_QWEN4_FP8_EXPERTS` 우선)
+- **NemoChonk:** 프롬프트의 전문가 전송. 고정 라우팅 재생으로 전송과 연산이 겹친 전체 지연을 재서 스테이징 묶음 크기를 고릅니다(IQ2_XXS 등 블록 형식, `--placement frozen`의 MXFP4). 전문가 이동기가 도는 MXFP4는 기준 자체가 흔들리므로 기본값을 유지합니다. 차가운 MXFP4 전문가의 CPU 분담은 짧은 재생으로는 실제 프롬프트의 비용을 잴 수 없어 `MOFU_NEMO_MOE_TRANSFER=gpu_stream_all|cpu_split_wide`로 지정할 때만 쓰며, 블록 형식은 GPU 전용이라 CPU 분배를 탐색하지 않습니다. `MOFU_NEMO_MOE_TRANSFER=stage_full|stage_half|stage_quarter`는 측정보다 우선합니다.
+
+`--reproducible`은 `--autotune off`에서도 FP16 커널이 있는 프리필 곱셈을 FP8·int8 대신 FP16으로 돌립니다(Qwen3.5, Muse-Glimmer Q4_K와 블록 타일, Gemma 4 31B와 블록 타일, Qwen4·Qwen3.8-Flash-Next는 전문가가 어디 있든 모든 층). NemoChonk는 기본 MXFP4 전송 순서를 유지합니다. 이와 함께 FP8·int8·Q8_32 경로를 명시적으로 고르는 스위치(`MOFU_QWEN4_FP8=1`, `MOFU_NEMO_MOE_TRANSFER=cpu_split_wide` 등)를 주면 로드 전에 오류로 거절합니다.
+
 ## 현재 한계
 
-- **하드웨어:** RDNA 4(`gfx1200`, `gfx1201`)만 지원합니다. Windows 11에서 동작하고, x86-64 Linux는 실험적으로 지원합니다. 배포 파일은 Windows용만 있고 Linux에서는 [소스에서 빌드](#linux-빌드-rocm--rdna-4)합니다. WSL2는 아직 지원하지 않습니다. 공개한 벤치마크는 Windows에서 측정했습니다. 32~64GB RAM 환경은 더 큰 호스트에서 `--host-limit`로 시뮬레이션해 검증했습니다(Qwen 모델 실행 전 큰 프로그램은 닫아 두는 것을 권합니다).
+- **하드웨어:** RDNA 4(`gfx1200`, `gfx1201`)만 지원합니다. Windows 11에서 동작하고, x86-64 Linux는 실험적으로 지원합니다. 배포 파일은 아직 Windows용만 있습니다. Linux용은 조만간 제공할 예정이며, 그전까지는 [소스에서 빌드](#linux-빌드-rocm--rdna-4)합니다. WSL2는 아직 지원하지 않습니다. 공개한 벤치마크는 Windows에서 측정했습니다. 32~64GB RAM 환경은 더 큰 호스트에서 `--host-limit`로 시뮬레이션해 검증했습니다(Qwen 모델 실행 전 큰 프로그램은 닫아 두는 것을 권합니다).
 - **메모리:** Gemma 4 31B는 16GB GPU 한 장에 들어가지 않습니다. 연산용 GPU에 모니터가 연결돼 있으면 가용 VRAM이 줄어듭니다.
 - **투기적 디코딩:** MTP, DFlash-2, Gemma 4 `--draft-lookup`은 샘플링과 함께 작동합니다. 다른 모델의 프롬프트 조회는 `temperature 0`, `repeat_penalty 1`에서만 동작합니다.
 - **이미지:** DeepSeek과 Generic Dense는 미지원입니다. `mofu serve`(웹 UI, API)에서만 쓸 수 있고, 음성과 영상은 받지 않습니다.
@@ -294,7 +309,7 @@ CPU 전용 빌드와 Windows HIP 빌드·패키징 방법은 [영문 README](REA
 
 ### Linux 빌드 (ROCm / RDNA 4)
 
-Linux용 배포 파일은 아직 없으므로 소스에서 빌드합니다. 이 문서의 성능 수치는 Windows에서 측정한 값입니다.
+Linux용 압축 파일은 조만간 제공할 예정입니다. 그전까지는 소스에서 빌드합니다. 이 문서의 성능 수치는 Windows에서 측정한 값입니다.
 
 **요구 사항**
 

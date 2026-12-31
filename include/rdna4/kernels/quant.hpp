@@ -13,7 +13,17 @@ namespace rdna4::kernels {
 enum class QType : std::uint32_t {
     F32 = 0, F16 = 1, Q4_0 = 2, Q8_0 = 8,
     Q4_K = 12, Q5_K = 13, Q6_K = 14, IQ4_XS = 23, BF16 = 30,
+    // Read as slices only (slices.hpp). decode_row in gguf_rows.hpp decodes them on the CPU, dequantize_row below does not.
+    Q4_1 = 3, Q5_0 = 6, Q5_1 = 7, Q2_K = 10, Q3_K = 11, IQ2_XXS = 16, IQ2_XS = 17, IQ3_XXS = 18, IQ1_S = 19, IQ4_NL = 20, IQ3_S = 21,
+    IQ2_S = 22, IQ1_M = 29, MXFP4 = 39, Q2_0 = 42,
 };
+constexpr bool slices_only(QType t) noexcept {
+    switch (t) {
+    case QType::F32: case QType::F16: case QType::BF16: case QType::Q4_0: case QType::Q8_0:
+    case QType::Q4_K: case QType::Q5_K: case QType::Q6_K: case QType::IQ4_XS: return false;
+    default: return true;
+    }
+}
 
 inline constexpr int kQK8 = 32;    // Q4_0 / Q8_0 block
 inline constexpr int kQKK = 256;   // K-quant / IQ4_XS super-block
@@ -38,6 +48,21 @@ constexpr int block_elems(QType t) noexcept {
     case QType::F32: case QType::F16: case QType::BF16: return 1;
     case QType::Q4_0: case QType::Q8_0: return kQK8;
     case QType::Q4_K: case QType::Q5_K: case QType::Q6_K: case QType::IQ4_XS: return kQKK;
+    case QType::Q4_1: return 32;
+    case QType::Q5_0: return 32;
+    case QType::Q5_1: return 32;
+    case QType::Q2_K: return 256;
+    case QType::Q3_K: return 256;
+    case QType::IQ2_XXS: return 256;
+    case QType::IQ2_XS: return 256;
+    case QType::IQ3_XXS: return 256;
+    case QType::IQ1_S: return 256;
+    case QType::IQ4_NL: return 32;
+    case QType::IQ3_S: return 256;
+    case QType::IQ2_S: return 256;
+    case QType::IQ1_M: return 256;
+    case QType::MXFP4: return 32;
+    case QType::Q2_0: return 64;
     }
     return 0;
 }
@@ -51,6 +76,21 @@ constexpr std::size_t block_bytes(QType t) noexcept {
     case QType::Q5_K: return sizeof(BlockQ5_K);
     case QType::Q6_K: return sizeof(BlockQ6_K);
     case QType::IQ4_XS: return sizeof(BlockIQ4_XS);
+    case QType::Q4_1: return 20;
+    case QType::Q5_0: return 22;
+    case QType::Q5_1: return 24;
+    case QType::Q2_K: return 84;
+    case QType::Q3_K: return 110;
+    case QType::IQ2_XXS: return 66;
+    case QType::IQ2_XS: return 74;
+    case QType::IQ3_XXS: return 98;
+    case QType::IQ1_S: return 50;
+    case QType::IQ4_NL: return 18;
+    case QType::IQ3_S: return 110;
+    case QType::IQ2_S: return 82;
+    case QType::IQ1_M: return 56;
+    case QType::MXFP4: return 17;
+    case QType::Q2_0: return 18;
     }
     return 0;
 }
@@ -71,6 +111,21 @@ constexpr const char* qtype_name(QType t) noexcept {
     case QType::Q6_K: return "Q6_K";
     case QType::IQ4_XS: return "IQ4_XS";
     case QType::BF16: return "BF16";
+    case QType::Q4_1: return "Q4_1";
+    case QType::Q5_0: return "Q5_0";
+    case QType::Q5_1: return "Q5_1";
+    case QType::Q2_K: return "Q2_K";
+    case QType::Q3_K: return "Q3_K";
+    case QType::IQ2_XXS: return "IQ2_XXS";
+    case QType::IQ2_XS: return "IQ2_XS";
+    case QType::IQ3_XXS: return "IQ3_XXS";
+    case QType::IQ1_S: return "IQ1_S";
+    case QType::IQ4_NL: return "IQ4_NL";
+    case QType::IQ3_S: return "IQ3_S";
+    case QType::IQ2_S: return "IQ2_S";
+    case QType::IQ1_M: return "IQ1_M";
+    case QType::MXFP4: return "MXFP4";
+    case QType::Q2_0: return "Q2_0";
     }
     return "?";
 }

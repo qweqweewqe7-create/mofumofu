@@ -101,6 +101,7 @@ inline Bytes kv_bytes(const Config& c, unsigned context, unsigned batch) {
 
 inline std::size_t experts_fitting(const Config& c, Bytes budget) {
     const std::size_t all = std::size_t(c.n_layer) * std::size_t(c.n_expert);
+    if (budget >= c.all_experts()) return all; // Layers of different formats: less than `all` slots of the largest.
     return std::min<std::size_t>(all, std::size_t(budget / c.expert_bytes()));
 }
 
@@ -125,7 +126,7 @@ inline MemoryPlan plan_memory(const Config& c, Bytes dense, Bytes device_budget,
     const Bytes fixed = p.dense + p.kv + p.scratch;
     const Bytes room = device_budget > fixed ? device_budget - fixed : 0;
     p.resident = std::min(experts_fitting(c, room), max_resident);
-    p.experts_vram = Bytes(p.resident) * c.expert_bytes();
+    p.experts_vram = p.resident == p.total ? Bytes(c.all_experts()) : Bytes(p.resident) * c.expert_bytes();
     p.experts_host = Bytes(p.total - p.resident) * c.expert_bytes();
     p.total_vram = fixed + p.experts_vram;
     p.fits = device_budget >= fixed && p.resident >= std::size_t(c.n_layer);

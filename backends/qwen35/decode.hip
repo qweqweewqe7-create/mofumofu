@@ -26,19 +26,35 @@ template<class F> constexpr bool kPlain = false;
 template<QType T> constexpr bool kPlain<Plain<T>> = true;
 
 // Bytes of 256 weights.
-template<class F> constexpr int kSuper = 0;
-template<> inline constexpr int kSuper<slices::Q4_0> = 144;
-template<> inline constexpr int kSuper<slices::Q8_0> = 272;
-template<> inline constexpr int kSuper<slices::K45<false>> = 144;
-template<> inline constexpr int kSuper<slices::K45<true>> = 176;
-template<> inline constexpr int kSuper<slices::Q6_K> = 210;
-template<> inline constexpr int kSuper<slices::IQ4_XS> = 136;
+template<class F> constexpr int kSuper = slices::kSuper<F>;
 template<> inline constexpr int kSuper<Plain<QType::F16>> = 512;
 template<> inline constexpr int kSuper<Plain<QType::BF16>> = 512;
 template<> inline constexpr int kSuper<Plain<QType::F32>> = 1024;
 template<class F> constexpr std::size_t bytes_of(int cols) { return std::size_t(cols) * kSuper<F> / 256; }
 
-template<class Run> __device__ __forceinline__ void with_format(QType t, const Run& run) {
+// Kernels with Wide read every format, the others only those of the usual files: they stay smaller and faster.
+constexpr int kCodebook = 1024;
+template<bool Wide, class Run> __device__ __forceinline__ void with_format(QType t, const Run& run) {
+    if constexpr (Wide) {
+        switch (t) {
+        case QType::Q4_1: return run(slices::Q4_1{});
+        case QType::Q5_0: return run(slices::Q5_0{});
+        case QType::Q5_1: return run(slices::Q5_1{});
+        case QType::Q2_K: return run(slices::Q2_K{});
+        case QType::Q3_K: return run(slices::Q3_K{});
+        case QType::IQ2_XXS: return run(slices::IQ2_XXS{});
+        case QType::IQ2_XS: return run(slices::IQ2_XS{});
+        case QType::IQ3_XXS: return run(slices::IQ3_XXS{});
+        case QType::IQ1_S: return run(slices::IQ1_S{});
+        case QType::IQ4_NL: return run(slices::IQ4_NL{});
+        case QType::IQ3_S: return run(slices::IQ3_S{});
+        case QType::IQ2_S: return run(slices::IQ2_S{});
+        case QType::IQ1_M: return run(slices::IQ1_M{});
+        case QType::MXFP4: return run(slices::MXFP4{});
+        case QType::Q2_0: return run(slices::Q2_0{});
+        default: break;
+        }
+    }
     switch (t) {
     case QType::Q4_0: run(slices::Q4_0{}); break;
     case QType::Q8_0: run(slices::Q8_0{}); break;
@@ -49,7 +65,21 @@ template<class Run> __device__ __forceinline__ void with_format(QType t, const R
     case QType::F16: run(Plain<QType::F16>{}); break;
     case QType::BF16: run(Plain<QType::BF16>{}); break;
     case QType::F32: run(Plain<QType::F32>{}); break;
+    default: break;
     }
+}
+
+// Copies the codebook of a format to `codes`, in local memory. All threads of a workgroup call it.
+template<class F> __device__ __forceinline__ void open_codes(std::uint32_t* codes) {
+    if constexpr (slices::Coded<F>) {
+        static_assert(F::kCodes <= kCodebook);
+        __syncthreads(); // The one before may still be in use.
+        reinterpret_cast<slices::Codes<F>*>(codes)->load();
+    }
+}
+template<class F> __device__ __forceinline__ void read_slice(const std::uint8_t* row, int slice, slices::Slice<F::kParts>& s, const std::uint32_t* codes) {
+    if constexpr (slices::Coded<F>) F::read(row, slice, s, codes);
+    else F::read(row, slice, s);
 }
 
 // Code i of a part. Formats with an offset have unsigned codes.
@@ -92,7 +122,7 @@ template<class F> __device__ __forceinline__ float dot(const slices::Slice<F::kP
 
 // Products of N rows with x. A row is spread over `Lanes` lanes, so a wave has 32 / Lanes sets of rows. Lane i of a set ends
 // up with product i % N.
-template<class F, int Lanes, int N> __device__ __forceinline__ float products(const std::uint8_t* const (&rows)[N], const float* x, int cols) {
+template<class F, int Lanes, int N> __device__ __forceinline__ float products(const std::uint8_t* const (&rows)[N], const float* x, int cols, const std::uint32_t* codes) {
     const int all = cols / kSlice;
     float sum[N] = {};
     for (int s = threadIdx.x & (Lanes - 1); s < all; s += Lanes) {
@@ -109,7 +139,7 @@ template<class F, int Lanes, int N> __device__ __forceinline__ float products(co
         } else {
             slices::Slice<F::kParts> w[N];
 #pragma unroll
-            for (int r = 0; r < N; ++r) F::read(rows[r], s, w[r]);
+            for (int r = 0; r < N; ++r) read_slice<F>(rows[r], s, w[r], codes);
             Input<F> in;
             in.load(x, s);
 #pragma unroll
@@ -124,38 +154,41 @@ constexpr int lanes_for(int cols) { return cols > 16 * kSlice ? 32 : cols > 8 * 
 constexpr int group_rows(int lanes) { return 8 * kRows * 32 / lanes; }
 
 // Part `group` of y = W x, for a workgroup of eight waves.
-template<int Lanes> __device__ __forceinline__ void gemv(const Matrix& m, int group, const float* x, int cols, float* y) {
+template<int Lanes, bool Wide> __device__ __forceinline__ void gemv(const Matrix& m, int group, const float* x, int cols, float* y, std::uint32_t* codes) {
     const int lane = threadIdx.x & 31, r = lane & (Lanes - 1);
     const int first = ((group * 8 + int(threadIdx.x >> 5)) * (32 / Lanes) + lane / Lanes) * kRows;
-    with_format(m.type, [&]<class F>(F) __attribute__((always_inline)) {
+    with_format<Wide>(m.type, [&]<class F>(F) __attribute__((always_inline)) {
+        open_codes<F>(codes);
         const std::uint8_t* rows[kRows];
 #pragma unroll
         for (int i = 0; i < kRows; ++i) rows[i] = m.w + std::size_t(min(first + i, m.rows - 1)) * bytes_of<F>(cols);
-        const float v = products<F, Lanes>(rows, x, cols);
+        const float v = products<F, Lanes>(rows, x, cols, codes);
         if (r < kRows && first + r < m.rows) y[first + r] = v;
     });
 }
 // Part `group` of y = silu(gate x) * (up x).
-__device__ __forceinline__ void swiglu(const Matrix& gate, const Matrix& up, int group, const float* x, int cols, float* y) {
+template<bool Wide> __device__ __forceinline__ void swiglu(const Matrix& gate, const Matrix& up, int group, const float* x, int cols, float* y, std::uint32_t* codes) {
     const int lane = threadIdx.x & 31, first = (group * 8 + int(threadIdx.x >> 5)) * kRows;
     float g = 0.f, u = 0.f;
     if (gate.type == up.type && cols < 4096) { // Both at once. For long rows it is faster to take turns.
-        with_format(gate.type, [&]<class F>(F) __attribute__((always_inline)) {
+        with_format<Wide>(gate.type, [&]<class F>(F) __attribute__((always_inline)) {
+            open_codes<F>(codes);
             const std::uint8_t* rows[2 * kRows];
 #pragma unroll
             for (int i = 0; i < 2 * kRows; ++i) rows[i] = (i < kRows ? gate.w : up.w) + std::size_t(min(first + i % kRows, gate.rows - 1)) * bytes_of<F>(cols);
-            g = products<F, 32>(rows, x, cols);
+            g = products<F, 32>(rows, x, cols, codes);
             u = __shfl_xor(g, kRows, 32);
         });
     } else {
 #pragma clang loop unroll(disable)
         for (int side = 0; side < 2; ++side) {
             const Matrix& m = side ? up : gate;
-            with_format(m.type, [&]<class F>(F) __attribute__((always_inline)) {
+            with_format<Wide>(m.type, [&]<class F>(F) __attribute__((always_inline)) {
+                open_codes<F>(codes);
                 const std::uint8_t* rows[kRows];
 #pragma unroll
                 for (int i = 0; i < kRows; ++i) rows[i] = m.w + std::size_t(min(first + i, m.rows - 1)) * bytes_of<F>(cols);
-                const float v = products<F, 32>(rows, x, cols);
+                const float v = products<F, 32>(rows, x, cols, codes);
                 if (side) u = v;
                 else g = v;
             });
@@ -166,13 +199,14 @@ __device__ __forceinline__ void swiglu(const Matrix& gate, const Matrix& up, int
 
 // ---- Kernels ----
 
-template<class F> __device__ __forceinline__ void read_row(const std::uint8_t* row, float* x, int E) {
+template<class F> __device__ __forceinline__ void read_row(const std::uint8_t* row, float* x, int E, std::uint32_t* codes) {
+    open_codes<F>(codes);
     if constexpr (kPlain<F>) {
         for (int i = threadIdx.x * 4; i < E; i += 1024) *reinterpret_cast<float4*>(x + i) = F::four(row, i);
     } else
         for (int s = threadIdx.x; s < E / kSlice; s += 256) {
             slices::Slice<F::kParts> w;
-            F::read(row, s, w);
+            read_slice<F>(row, s, w, codes);
 #pragma unroll
             for (int p = 0; p < F::kParts; ++p) {
                 float* to = x + F::block(s, p) * 32 + F::word(s, p) * 4;
@@ -181,16 +215,18 @@ template<class F> __device__ __forceinline__ void read_row(const std::uint8_t* r
             }
         }
 }
-__global__ __launch_bounds__(256) void k_embed(const Matrix table, const std::int32_t* __restrict__ tokens, float* __restrict__ x, int E) {
-    with_format(table.type, [&]<class F>(F) __attribute__((always_inline)) {
-        read_row<F>(table.w + std::size_t(tokens[blockIdx.x]) * bytes_of<F>(E), x + std::size_t(blockIdx.x) * E, E);
+template<bool Wide> __global__ __launch_bounds__(256) void k_embed(const Matrix table, const std::int32_t* __restrict__ tokens, float* __restrict__ x, int E) {
+    __shared__ std::uint32_t codes[Wide ? kCodebook : 1];
+    with_format<Wide>(table.type, [&]<class F>(F) __attribute__((always_inline)) {
+        read_row<F>(table.w + std::size_t(tokens[blockIdx.x]) * bytes_of<F>(E), x + std::size_t(blockIdx.x) * E, E, codes);
     });
 }
 
-__global__ __launch_bounds__(256) void k_begin(const Begin b, const Tail t, int E) {
+template<bool Wide> __global__ __launch_bounds__(256) void k_begin(const Begin b, const Tail t, int E) {
+    __shared__ std::uint32_t codes[Wide ? kCodebook : 1];
     __shared__ float shared[8];
     if (int(threadIdx.x) < b.counter_count) b.counters[threadIdx.x] = 0;
-    if (b.table.w) with_format(b.table.type, [&]<class F>(F) __attribute__((always_inline)) { read_row<F>(b.table.w + std::size_t(b.token) * bytes_of<F>(E), t.x, E); });
+    if (b.table.w) with_format<Wide>(b.table.type, [&]<class F>(F) __attribute__((always_inline)) { read_row<F>(b.table.w + std::size_t(b.token) * bytes_of<F>(E), t.x, E, codes); });
     else for (int i = threadIdx.x * 4; i < E; i += 1024) *reinterpret_cast<float4*>(t.x + i) = *reinterpret_cast<const float4*>(b.row + i);
     __threadfence();
     __syncthreads();
@@ -204,21 +240,23 @@ struct GemvArgs {
     int cols;
     Tail tail;
 };
-__global__ __launch_bounds__(256) void k_gemv(const GemvArgs a) {
+template<bool Wide> __global__ __launch_bounds__(256) void k_gemv(const GemvArgs a) {
+    __shared__ std::uint32_t codes[Wide ? kCodebook : 1];
     __shared__ float shared[8];
     __shared__ bool last;
     int p = 0;
     while (int(blockIdx.x) >= a.end[p]) ++p;
     const auto& part = a.part[p];
-    gemv<32>(part.m, blockIdx.x - (p ? a.end[p - 1] : 0), a.x, a.cols, part.y);
+    gemv<32, Wide>(part.m, blockIdx.x - (p ? a.end[p - 1] : 0), a.x, a.cols, part.y, codes);
     if (!a.tail.x || !ends_last(a.tail.counter, gridDim.x, last)) return;
     __syncthreads();
     const volatile float* y = a.part[0].y;
     add_norm(a.tail, a.part[0].m.rows, shared, [&](int i) { return y[i]; });
 }
 
-__global__ __launch_bounds__(256) void k_swiglu(const Matrix gate, const Matrix up, const float* __restrict__ x, float* __restrict__ y, int cols) {
-    swiglu(gate, up, blockIdx.x, x, cols, y);
+template<bool Wide> __global__ __launch_bounds__(256) void k_swiglu(const Matrix gate, const Matrix up, const float* __restrict__ x, float* __restrict__ y, int cols) {
+    __shared__ std::uint32_t codes[Wide ? kCodebook : 1];
+    swiglu<Wide>(gate, up, blockIdx.x, x, cols, y, codes);
 }
 
 // One workgroup a value head. Lane j of a half of the workgroup holds 64 columns of row j of the state, so a product with a
@@ -533,9 +571,10 @@ __device__ __forceinline__ void copy_in(const Pick& p, const std::uint64_t* answ
     for (int i = threadIdx.x; i < n; i += 256) to[i] = from[i];
 }
 
-__global__ __launch_bounds__(256) void k_experts_up(const Experts e, const Pick* __restrict__ picks, const std::uint64_t* __restrict__ answers,
+template<bool Wide> __global__ __launch_bounds__(256) void k_experts_up(const Experts e, const Pick* __restrict__ picks, const std::uint64_t* __restrict__ answers,
                                                     const float* __restrict__ x, float* __restrict__ hidden, int E, int each) {
     constexpr int kEach = 8 * kRows;
+    __shared__ std::uint32_t codes[Wide ? kCodebook : 1];
     const int k = min(int(blockIdx.x) / each, e.top), group = blockIdx.x - k * each;
     Matrix gate = e.shared_gate, up = e.shared_up;
     if (k < e.top) {
@@ -551,14 +590,15 @@ __global__ __launch_bounds__(256) void k_experts_up(const Experts e, const Pick*
         gate = {record, e.ff, e.gate_type};
         up = {record + e.up_at, e.ff, e.up_type};
     }
-    swiglu(gate, up, group, x, E, hidden + std::size_t(k) * e.widest());
+    swiglu<Wide>(gate, up, group, x, E, hidden + std::size_t(k) * e.widest(), codes);
 }
 
-template<int Lanes>
+template<int Lanes, bool Wide>
 __global__ __launch_bounds__(256) void k_experts_down(const Experts e, const Pick* __restrict__ picks, const std::uint64_t* __restrict__ answers,
                                                       const float* __restrict__ hidden, float* __restrict__ rows, const float* __restrict__ weights, int E,
                                                       const Tail tail) {
     constexpr int kEach = group_rows(Lanes);
+    __shared__ std::uint32_t codes[Wide ? kCodebook : 1];
     __shared__ float shared[8];
     __shared__ bool last;
     const int k = blockIdx.y, group = blockIdx.x;
@@ -573,7 +613,7 @@ __global__ __launch_bounds__(256) void k_experts_down(const Experts e, const Pic
         }
         down = {(pick.fill ? pick.fill : source(pick, answers, k)) + e.down_at, E, e.down_type};
     }
-    gemv<Lanes>(down, group, hidden + std::size_t(k) * e.widest(), k < e.top ? e.ff : e.shared_ff, rows + std::size_t(k) * E);
+    gemv<Lanes, Wide>(down, group, hidden + std::size_t(k) * e.widest(), k < e.top ? e.ff : e.shared_ff, rows + std::size_t(k) * E, codes);
     if (!ends_last(tail.counter, gridDim.x * gridDim.y, last)) return;
     __syncthreads();
     const volatile float* all = rows;
@@ -646,28 +686,35 @@ __global__ __launch_bounds__(256) void k_candidates(const float* __restrict__ lo
 } // namespace
 
 void launch_begin(hipStream_t s, const Begin& b, const Tail& t, int E) {
-    k_begin<<<1, 256, 0, s>>>(b, t, E);
+    if (b.table.w && slices_only(b.table.type)) k_begin<true><<<1, 256, 0, s>>>(b, t, E);
+    else k_begin<false><<<1, 256, 0, s>>>(b, t, E);
     launched("embedding");
 }
 void launch_embed(hipStream_t s, const Matrix& table, const std::int32_t* tokens, float* x, int M, int E) {
-    k_embed<<<M, 256, 0, s>>>(table, tokens, x, E);
+    if (slices_only(table.type)) k_embed<true><<<M, 256, 0, s>>>(table, tokens, x, E);
+    else k_embed<false><<<M, 256, 0, s>>>(table, tokens, x, E);
     launched("embedding");
 }
 void launch_gemv(hipStream_t s, const GemvPart* parts, int count, const float* x, int cols, const Tail& tail) {
     GemvArgs a{};
     int all = 0;
+    bool wide = false;
     for (int i = 0; i < count; ++i) {
         a.part[i] = parts[i];
         a.end[i] = all += groups(parts[i].m.rows, group_rows(32));
+        wide |= slices_only(parts[i].m.type);
     }
     a.x = x;
     a.cols = cols;
     a.tail = tail;
-    k_gemv<<<all, 256, 0, s>>>(a);
+    if (wide) k_gemv<true><<<all, 256, 0, s>>>(a);
+    else k_gemv<false><<<all, 256, 0, s>>>(a);
     launched("matrix product");
 }
 void launch_swiglu(hipStream_t s, const Matrix& gate, const Matrix& up, const float* x, float* y, int cols) {
-    k_swiglu<<<groups(gate.rows, group_rows(32)), 256, 0, s>>>(gate, up, x, y, cols);
+    const int all = groups(gate.rows, group_rows(32));
+    if (slices_only(gate.type) || slices_only(up.type)) k_swiglu<true><<<all, 256, 0, s>>>(gate, up, x, y, cols);
+    else k_swiglu<false><<<all, 256, 0, s>>>(gate, up, x, y, cols);
     launched("feed-forward block");
 }
 void launch_delta(hipStream_t s, const Delta& d, const float* qkvz, const float* ab, float* out, int position) {
@@ -693,7 +740,10 @@ void launch_route(hipStream_t s, const Router& r, const float* x, int E) {
 }
 void launch_experts_up(hipStream_t s, const Experts& e, const Pick* picks, const std::uint64_t* answers, const float* x, float* hidden, int E) {
     const int each = groups(e.ff, group_rows(32));
-    k_experts_up<<<each * e.top + groups(e.shared_ff, group_rows(32)), 256, 0, s>>>(e, picks, answers, x, hidden, E, each);
+    const int all = each * e.top + groups(e.shared_ff, group_rows(32));
+    if (slices_only(e.gate_type) || slices_only(e.up_type) || slices_only(e.shared_gate.type) || slices_only(e.shared_up.type))
+        k_experts_up<true><<<all, 256, 0, s>>>(e, picks, answers, x, hidden, E, each);
+    else k_experts_up<false><<<all, 256, 0, s>>>(e, picks, answers, x, hidden, E, each);
     launched("experts");
 }
 void launch_experts_down(hipStream_t s, const Experts& e, const Pick* picks, const std::uint64_t* answers, const float* hidden, float* rows,
@@ -701,9 +751,13 @@ void launch_experts_down(hipStream_t s, const Experts& e, const Pick* picks, con
     // Spread the rows of both widths over as many lanes as the wider one needs.
     const int lanes = lanes_for(e.widest());
     const dim3 grid(groups(E, group_rows(lanes)), e.top + 1);
-    if (lanes == 32) k_experts_down<32><<<grid, 256, 0, s>>>(e, picks, answers, hidden, rows, weights, E, tail);
-    else if (lanes == 16) k_experts_down<16><<<grid, 256, 0, s>>>(e, picks, answers, hidden, rows, weights, E, tail);
-    else k_experts_down<8><<<grid, 256, 0, s>>>(e, picks, answers, hidden, rows, weights, E, tail);
+    const auto run = [&]<bool Wide>() {
+        if (lanes == 32) k_experts_down<32, Wide><<<grid, 256, 0, s>>>(e, picks, answers, hidden, rows, weights, E, tail);
+        else if (lanes == 16) k_experts_down<16, Wide><<<grid, 256, 0, s>>>(e, picks, answers, hidden, rows, weights, E, tail);
+        else k_experts_down<8, Wide><<<grid, 256, 0, s>>>(e, picks, answers, hidden, rows, weights, E, tail);
+    };
+    if (slices_only(e.down_type) || slices_only(e.shared_down.type)) run.operator()<true>();
+    else run.operator()<false>();
     launched("experts");
 }
 void launch_argmax(hipStream_t s, const float* logits, int n, Best* scratch, Best* out) {

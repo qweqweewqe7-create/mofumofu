@@ -5,8 +5,13 @@ set(gpu_d ${d}/gpu_kernels.hip ${d}/gpu_iq_kernels.hip ${d}/gpu_wmma.hip ${d}/gp
 set_source_files_properties(${gpu_g} ${gpu_d} PROPERTIES LANGUAGE CXX
   COMPILE_OPTIONS "-x;hip;${flags};-O3;-fno-gpu-rdc")
 set_property(SOURCE ${gpu_g} APPEND PROPERTY COMPILE_OPTIONS -ffast-math)
-add_library(gemma_backend STATIC ${gpu_g} ${g}/c_api.cpp ${g}/gguf.cpp)
+# No -ffast-math: the rows of a step get the same bits whatever their number is.
+set_source_files_properties(${g}/kernels_blocks.hip PROPERTIES LANGUAGE CXX
+  COMPILE_OPTIONS "-x;hip;${flags};-O3;-ffp-contract=off;-fno-gpu-rdc")
+add_library(gemma_backend STATIC ${gpu_g} ${g}/kernels_blocks.hip ${g}/c_api.cpp ${g}/gguf.cpp)
 target_include_directories(gemma_backend PUBLIC include)
+# The engine times its prefill kernels with the autotuner of rdna4 (--autotune).
+target_link_libraries(gemma_backend PUBLIC rdna4)
 if(WIN32)
   set(d_platform ${d}/platform_win32.cpp)
 else()
@@ -76,4 +81,15 @@ target_link_libraries(cpu_experts_isa_test PRIVATE deepseek_backend)
 add_test(NAME cpu_experts_isa COMMAND cpu_experts_isa_test)
 if(mofu_rocm_env)
   set_tests_properties(cpu_experts_isa PROPERTIES ENVIRONMENT_MODIFICATION "${mofu_rocm_env}")
+endif()
+if(BUILD_TESTING)
+  # The autotuner on the GPU: time_layers_hip and select_kernel over synthetic Q4_K, Q3_K and IQ4_XS matrices (seconds).
+  add_executable(autotuner_gpu_test tests/autotuner_gpu_test.cpp)
+  target_link_libraries(autotuner_gpu_test PRIVATE gemma_backend)
+  target_link_options(autotuner_gpu_test PRIVATE ${flags})
+  add_test(NAME autotuner_gpu COMMAND autotuner_gpu_test)
+  set_tests_properties(autotuner_gpu PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120 RUN_SERIAL TRUE)
+  if(mofu_rocm_env)
+    set_tests_properties(autotuner_gpu PROPERTIES ENVIRONMENT_MODIFICATION "${mofu_rocm_env}")
+  endif()
 endif()

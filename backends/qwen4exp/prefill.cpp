@@ -5,20 +5,11 @@
 #include <rdna4/runtime/image_batch.hpp>
 #include <cstdlib>
 #include <cstring>
-#include <string_view>
 
 namespace qx {
 PrefillMode prefill_mode_from_env() {
-    PrefillMode m;
-    const auto off = [](const char* name) {
-        const char* v = std::getenv(name);
-        return v && std::string_view(v) == "0";
-    };
-    m.fast = !off("MOFU_QWEN4_FAST_PREFILL");
-    m.fp8 = !off("MOFU_QWEN4_FP8");
-    m.int8 = m.fp8 && !off("MOFU_QWEN4_INT8");
-    m.fp8_experts = m.fp8 && !off("MOFU_QWEN4_FP8_EXPERTS");
-    return m;
+    return prefill_mode(std::getenv("MOFU_QWEN4_FAST_PREFILL"), std::getenv("MOFU_QWEN4_FP8"), std::getenv("MOFU_QWEN4_INT8"),
+                        std::getenv("MOFU_QWEN4_FP8_EXPERTS"));
 }
 
 // Places the buffers for `rows` tokens. Without a base it only counts the bytes.
@@ -215,7 +206,7 @@ void EngineImpl::batch_attention(const Layer& y, int pos, int M) {
     auto& w = batch_;
     const auto s = stream_;
     const bool pick = pos + M > kPicked * kPool;
-    const bool dense8 = prefill_mode_.fp8 && eight_.h.q && c_.E % 256 == 0;
+    const bool dense8 = prefill_mode_.dense8 && eight_.h.q && c_.E % 256 == 0;
     if (y.q_raw.empty()) batch_product(y.q, w.h, w.queries, M, c_.E, dense8);
     else raw_product(y.q_raw, w.h, w.queries, M, c_.E);
     launch_gemm(s, y.k, w.h, w.k, M, c_.E);
@@ -387,13 +378,13 @@ void EngineImpl::batch(std::span<const std::int32_t> tokens, std::size_t behind)
     up(w.tokens, host.tokens, std::size_t(M) * sizeof(int));
     up(w.rope, host.rope, std::size_t(M + 3) * sizeof(int[3]));
     up(w.steps, host.steps, (std::size_t(M) / kAttend + 1) * sizeof(Step));
-    launch_embed(s, embedding_.device<void>(), embedding_super_, w.tokens, w.x, kStreams, M, E);
+    launch_embed(s, embedding_.device<void>(), embedding_type_, w.tokens, w.x, kStreams, M, E);
     place_images(w.x, kStreams, 0);
     mark("batch embed");
     fetch_ahead(0, M);
     const float* b = nullptr;
     // The products in eight bits take K in blocks of 256.
-    const bool dense8 = prefill_mode_.fp8 && eight_.h.q && E % 256 == 0;
+    const bool dense8 = prefill_mode_.dense8 && eight_.h.q && E % 256 == 0;
     for (int l = 0; l < layers; ++l) {
         const auto& y = layers_[std::size_t(l)];
         if (l == c_.ngram_layer) {
@@ -435,7 +426,7 @@ void EngineImpl::batch(std::span<const std::int32_t> tokens, std::size_t behind)
         launch_wide_mix_in(s, w.x, b, last_.gamma, {}, w.spread[0], nullptr, w.n, M, E, c_.eps);
         ok(hipMemcpyAsync(x_, w.x + std::size_t(M - 1) * kStreams * E, std::size_t(kStreams) * E * sizeof(float), hipMemcpyDeviceToDevice, s), "prefill");
         if (const int pairs = M - 1; pairs > 0) {
-            launch_embed(s, embedding_.device<void>(), embedding_super_, w.tokens + 1, w.b, 1, pairs, E);
+            launch_embed(s, embedding_.device<void>(), embedding_type_, w.tokens + 1, w.b, 1, pairs, E);
             place_images(w.b, 1, 1);
             launch_norm16(s, w.b, draft_.token_norm, w.h, pairs, E, c_.eps);
             launch_gemm(s, draft_.token, w.h, w.b, pairs, E);

@@ -1,5 +1,6 @@
 #include <rdna4/engine.hpp>
 #include <rdna4/address_space.hpp>
+#include <rdna4/autotuner.hpp>
 #include <rdna4/calibration_v3.hpp>
 #include <rdna4/context_choice.hpp>
 #include <rdna4/generation.hpp>
@@ -891,14 +892,14 @@ static int mofu_main(int argc,ArgChar** argv) try {
                    "mofu serve FIRST.gguf [--host 127.0.0.1] [--port 8080] [--api-key KEY] [--allow-origin URL|*]\n"
                    "     [--alias NAME] [--ctx N] [--batch N] [--threads N] [--primary ID] [--secondary ID|-1]\n"
                    "     [--draft PATH] [--placement frozen|async|epoch] [--host-limit MIB]\n"
-                   "     [--vram-limit MIB] [--pin-limit MIB]\n"
+                   "     [--vram-limit MIB] [--pin-limit MIB] [--autotune off|fast|full] [--reproducible]\n"
                    "     [--mmproj FILE] [--image-max-tokens N] [--vision-device ID]\n"
                    "     [--reasoning LEVEL] [--keep-alive TIME]\n"
                    "mofu FIRST.gguf (-p TEXT | --chat [-p TEXT]) [-n N] [--system TEXT] [--no-chat-template]\n"
                    "     [--temp F] [--top-k N] [--top-p F] [--min-p F] [--repeat-penalty F] [--seed N]\n"
                    "mofu FIRST.gguf [--primary ID] [--secondary ID|-1] [--steps N] [--warmup N] [--ctx N]\n"
                    "     [--threads N] [--batch N] [--dump NEW_DIR] [--json OUT] [--repeat [N]]\n"
-                   "     [--reset-mode kv|full] [--placement frozen|async|epoch]\n"
+                   "     [--reset-mode kv|full] [--placement frozen|async|epoch] [--autotune off|fast|full] [--reproducible]\n"
                    "     (--tokens ID ... | --tokens-file FILE)\n"
                    "mofu FIRST.gguf --plan-only [--primary ID] [--secondary ID|-1] [--json OUT]\n"
                    "  --plan-only        inspect headers and device budgets, print the plan, and exit; also takes\n"
@@ -950,7 +951,17 @@ static int mofu_main(int argc,ArgChar** argv) try {
                    "                     MOFU_DISPLAY_RESERVE_MIB sets what a GPU with a monitor leaves free (1024)\n"
                    "  --pin-limit MIB    pin at most this much RAM for experts (Task Manager: shared GPU memory), at least\n"
                    "                     2048; the others stay in ordinary RAM, which is slower (Qwen 3.8 / 4,\n"
-                   "                     Qwen3.5 MoE, NemoChonk)\n"
+                   "                     Qwen3.5 MoE, NemoChonk, Inkling-2-Mini)\n"
+                   "  --autotune MODE    off (default), fast (about 3 s at load) or full (30 s): time the prefill kernels a\n"
+                   "                     matrix may use and keep another only if 3% faster beyond jitter, one line on\n"
+                   "                     stderr per shape. Qwen3.5 (FP8/FP16 WMMA), Muse-Glimmer (FP8/FP16 WMMA of Q4_K),\n"
+                   "                     Gemma 4 31B (int8/FP16/Q8_1 WMMA), Gemma 4 26B A4B (native/shared Q8_1 tiles),\n"
+                   "                     Qwen4/QFN (dense int8/FP16, mixers FP8/FP16, experts FP8/FP16) and NemoChonk\n"
+                   "                     (prompt staging chunks by a fixed routing replay; block formats GPU only)\n"
+                   "                     offer candidates; the choices are cached beside the calibration profiles\n"
+                   "  --reproducible     prefill products with an FP16 kernel use it instead of FP8 or int8 (Qwen3.5,\n"
+                   "                     Muse-Glimmer Q4_K, Gemma 4 31B, Qwen4/QFN); NemoChonk keeps its MXFP4\n"
+                   "                     transfer schedule; DeepSeek publishes expert placements at token boundaries\n"
                    "  --force FILE       teacher forcing: decode step i feeds FILE's token i-1 instead of the greedy\n"
                    "                     prediction (parity against a reference continuation; top1 is still recorded)\n";
         return argc<2 || (serve && argc==2)?2:0;
@@ -968,13 +979,14 @@ static int mofu_main(int argc,ArgChar** argv) try {
     std::vector<fs::path> more_drafts; // a second --draft (NemoChonk: its MTP GGUF and a DFlash-2 folder)
     std::optional<unsigned> image_max_tokens,vision_device;
     bool explicit_secondary=false,plan_only=false,auto_plan=true,chat=false,raw=false,sampling_flags=false;
-    bool draft_lookup=false,skip_calibrate=false,context_given=false;
+    bool draft_lookup=false,skip_calibrate=false,context_given=false,reproducible=false;
     std::optional<std::string> prompt,system;
     std::optional<unsigned> max_tokens;
     GenerationRequest generation;
     std::optional<unsigned> threads;
     std::optional<Bytes> host_limit,vram_limit,pin_limit;
     std::optional<Placement> placement;
+    AutotuneMode autotune=AutotuneMode::Off;
     std::optional<int> draft_topk;
     unsigned steps=1,warmup=0,extra_passes=0;
     bool explicit_steps=false;
@@ -984,6 +996,7 @@ static int mofu_main(int argc,ArgChar** argv) try {
         if(k==ARG("--plan-only")) { plan_only=true; continue; }
         if(k==ARG("--draft-lookup")) { draft_lookup=true; continue; }
         if(k==ARG("--skip-calibrate")) { skip_calibrate=true; continue; }
+        if(k==ARG("--reproducible")) { reproducible=true; continue; }
         if(k==ARG("--chat")) { chat=true; continue; }
         if(k==ARG("--no-chat-template")) { raw=true; continue; }
         if(k==ARG("--auto-plan") || k==ARG("--no-plan")) { auto_plan=k==ARG("--auto-plan"); continue; }
@@ -1074,6 +1087,10 @@ static int mofu_main(int argc,ArgChar** argv) try {
             if(v==ARG("kv")) o.reset_mode=ResetMode::Kv;
             else if(v==ARG("full")) o.reset_mode=ResetMode::Full;
             else throw std::invalid_argument("--reset-mode expects kv or full");
+        } else if(k==ARG("--autotune")) {
+            const auto mode=parse_autotune_mode(utf8_arg(v));
+            if(!mode) throw std::invalid_argument("--autotune expects off, fast or full");
+            autotune=*mode;
         } else if(k==ARG("--placement")) {
             if(v==ARG("frozen")) placement=Placement::Frozen;
             else if(v==ARG("async")) placement=Placement::Async;
@@ -1209,8 +1226,8 @@ static int mofu_main(int argc,ArgChar** argv) try {
     if(host_limit && ((!qwen4exp && !gemma_moe && !deepseek && !nemochonk && !inkling && !qwen35) || (!plan_only && !auto_plan)))
         throw std::invalid_argument("--host-limit requires DeepSeek, Qwen3.8 Flash Next, Qwen4 35B, Qwen3.5, Gemma 26B A4B, NemoChonk or Inkling-2-Mini planning");
     if(vram_limit && !plan_only && !auto_plan) throw std::invalid_argument("--vram-limit requires automatic placement");
-    if(pin_limit && ((!qwen4exp && !qwen35 && !nemochonk) || (!plan_only && !auto_plan)))
-        throw std::invalid_argument("--pin-limit requires Qwen3.8 Flash Next, Qwen4 35B, Qwen3.5 or NemoChonk planning");
+    if(pin_limit && ((!qwen4exp && !qwen35 && !nemochonk && !inkling) || (!plan_only && !auto_plan)))
+        throw std::invalid_argument("--pin-limit requires Qwen3.8 Flash Next, Qwen4 35B, Qwen3.5, NemoChonk or Inkling-2-Mini planning");
     if(pin_limit && *pin_limit<2048*MiB) throw std::invalid_argument("--pin-limit expects at least 2048 MiB");
     const auto batch_env=o.explicit_batch?std::nullopt:gemma?env_number(ARG("MOFU_G4_UBATCH")):
         deepseek?env_number(ARG("MOFU_DS_PREFILL")):qwen4exp?env_number(ARG("MOFU_QFN_PREFILL")):qwen35?env_number(ARG("MOFU_QWEN35_PREFILL")):
@@ -1264,6 +1281,7 @@ static int mofu_main(int argc,ArgChar** argv) try {
     }
     PlacementPlan planned;
     GemmaPlan gemma_plan;
+    fs::path profile_dir; // Of the calibration profiles, where the autotune cache lies beside them.
     Provenance provenance;
     if(!json_out.empty() || muse || generic) provenance.model_hash=model_fingerprint(w);
     if(plan_only || auto_plan) {
@@ -1279,6 +1297,8 @@ static int mofu_main(int argc,ArgChar** argv) try {
         if(o.primary>=0) request.primary=o.primary;
         if(explicit_secondary) request.secondary=o.secondary;
         request.placement=placement;
+        request.autotune=autotune;
+        request.reproducible=reproducible;
         const auto * fitq=std::getenv("G4_FITQ");
         request.fitq=gemma && fitq && *fitq;
         request.images=o.images;
@@ -1319,6 +1339,7 @@ static int mofu_main(int argc,ArgChar** argv) try {
         request.verified_splits=splits;
         provenance.calibration_key=cache.key;
         provenance.calibration_status=cache.status(h);
+        profile_dir=cache.directory;
         // Refresh free headroom after the child exits and releases its allocations.
         if(!plan_only && !skip_calibrate && calibration.quick) h=hardware();
         // The encoder is opened before the model: plan with what it leaves.
@@ -1451,7 +1472,16 @@ static int mofu_main(int argc,ArgChar** argv) try {
         server_options.vision=vision.get();
         server_options.info.vision_model=path_text(mmproj.filename());
     }
-    auto engine=gemma && (auto_plan || use_draft || draft_lookup || vision) ? gemma_planned_backend(std::move(gemma_plan)) :
+    if(autotune!=AutotuneMode::Off || reproducible) {
+        // Measured once per hardware, driver, build, file and limits; the choices are made before any graph is captured.
+        const auto h=hardware();
+        if(profile_dir.empty() && autotune!=AutotuneMode::Off) profile_dir=lookup_calibration(h).directory;
+        const auto build=autotune!=AutotuneMode::Off?file_hash(executable_path()):std::string{};
+        const std::string_view speculative=draft_lookup?"lookup":own_draft?"mtp":use_draft?(muse?"dflash":"draft"):"none";
+        o.autotune=make_autotune_config(autotune,reproducible,h,profile_dir,build,w,o.context,vram_limit.value_or(0),pin_limit.value_or(0),
+                                        speculative);
+    }
+    auto engine=gemma && (auto_plan || use_draft || draft_lookup || vision) ? gemma_planned_backend(std::move(gemma_plan),o.autotune) :
         auto_plan ? native_backend(o,planned) : native_backend(o);
     auto start=Clock::now();
     const ExecutionPlan manual{family};

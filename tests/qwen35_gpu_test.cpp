@@ -11,6 +11,7 @@
 #include "../backends/qwen35/reference.hpp"
 
 #include <rdna4/hardware.hpp>
+#include <rdna4/kernels/gguf_rows.hpp>
 #include <rdna4/plan.hpp>
 #include <rdna4/runtime/host_objects.hpp>
 #include <rdna4/tokenizer.hpp>
@@ -94,7 +95,9 @@ void expect(const std::string& what, double error, double limit) {
     if (!(error < limit)) throw std::runtime_error(what + ": relative error " + std::to_string(error) + ", limit " + std::to_string(limit));
 }
 
-constexpr QType kTypes[] = {QType::Q4_0, QType::Q8_0, QType::Q4_K, QType::Q5_K, QType::Q6_K, QType::IQ4_XS, QType::F16, QType::BF16, QType::F32};
+constexpr QType kTypes[] = {QType::Q4_0, QType::Q8_0, QType::Q4_K, QType::Q5_K, QType::Q6_K, QType::IQ4_XS, QType::F16, QType::BF16, QType::F32,
+                            QType::Q4_1, QType::Q5_0, QType::Q5_1, QType::Q2_K, QType::Q3_K, QType::IQ2_XXS, QType::IQ2_XS, QType::IQ3_XXS, QType::IQ1_S,
+                            QType::IQ4_NL, QType::IQ3_S, QType::IQ2_S, QType::IQ1_M, QType::MXFP4, QType::Q2_0};
 struct Weights { // Random codes with scales of a usual size, and what they mean.
     QType type;
     int rows, cols;
@@ -107,7 +110,29 @@ struct Weights { // Random codes with scales of a usual size, and what they mean
         };
         for (auto& b : bytes) b = std::uint8_t(rng());
         const auto each = [&](std::size_t block, auto&& f) { for (std::size_t i = 0; i < bytes.size(); i += block) f(&bytes[i]); };
+        // Of the formats that only slices.hpp reads: where the FP16 scales of a block are, and how much larger the weights get.
+        const auto scaled = [&](float by, std::initializer_list<int> at) {
+            each(rdna4::kernels::block_bytes(t), [&](std::uint8_t* b) { for (const int i : at) random_half(b + i, sigma / by); });
+        };
         switch (t) {
+        case QType::Q4_1: scaled(8, {0, 2}); break;
+        case QType::Q5_0: scaled(9, {0}); break;
+        case QType::Q5_1: scaled(16, {0, 2}); break;
+        case QType::Q2_K: scaled(12, {80, 82}); break;
+        case QType::Q3_K: scaled(40, {108}); break;
+        case QType::IQ2_XXS: case QType::IQ2_XS: case QType::IQ2_S: case QType::IQ3_XXS: scaled(50, {0}); break;
+        case QType::IQ3_S: scaled(200, {0}); break;
+        case QType::IQ1_S: scaled(6, {0}); break;
+        case QType::IQ4_NL: scaled(60, {0}); break;
+        case QType::Q2_0: scaled(1, {0}); break;
+        case QType::MXFP4: each(17, [](std::uint8_t* b) { b[0] = 120; }); break;
+        case QType::IQ1_M: // The scale is spread over the top bits of four words.
+            each(56, [&](std::uint8_t* b) {
+                std::uint8_t h[2];
+                random_half(h, sigma / 6);
+                for (int i = 0; i < 4; ++i) b[49 + 2 * i] = std::uint8_t((b[49 + 2 * i] & 15) | (h[i / 2] >> 4 * (i % 2) & 15) << 4);
+            });
+            break;
         case QType::Q4_0: each(18, [&](std::uint8_t* b) { random_half(b, sigma / 4); }); break;
         case QType::Q8_0: each(34, [&](std::uint8_t* b) { random_half(b, sigma / 64); }); break;
         case QType::Q4_K: each(144, [&](std::uint8_t* b) { random_half(b, sigma / 200), random_half(b + 2, sigma / 30); }); break;
@@ -128,7 +153,7 @@ struct Weights { // Random codes with scales of a usual size, and what they mean
         }
         std::vector<double> wide(std::size_t(c), 0);
         for (int i = 0; i < r; ++i) {
-            REQUIRE(rdna4::kernels::dequantize_row(t, bytes.data() + rdna4::kernels::row_bytes(t, c) * std::size_t(i), wide.data(), c));
+            REQUIRE(rdna4::kernels::read_row(t, bytes.data() + rdna4::kernels::row_bytes(t, c) * std::size_t(i), wide.data(), c));
             for (int j = 0; j < c; ++j) values[std::size_t(i) * std::size_t(c) + std::size_t(j)] = float(wide[std::size_t(j)]);
         }
     }
@@ -544,8 +569,8 @@ void attention_tests() {
 // Routes and experts, wherever the weights are.
 void expert_tests() {
     constexpr int E = 1024, kExperts = 200, kTop = 8, kFf = 512, kReal = 12; // Only the first few experts have weights.
-    for (const auto type : {QType::Q4_K, QType::IQ4_XS}) {
-        const auto down_type = type == QType::Q4_K ? QType::Q5_K : QType::Q8_0;
+    for (const auto type : {QType::Q4_K, QType::IQ4_XS, QType::IQ3_S, QType::Q2_K}) {
+        const auto down_type = type == QType::Q4_K ? QType::Q5_K : type == QType::IQ4_XS ? QType::Q8_0 : type == QType::Q2_K ? QType::IQ4_NL : type;
         std::vector<Weights> gate, up, down;
         for (int e = 0; e <= kReal; ++e) gate.emplace_back(type, kFf, E), up.emplace_back(type, kFf, E, .1f), down.emplace_back(down_type, E, kFf);
         Experts x;

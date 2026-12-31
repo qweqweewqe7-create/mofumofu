@@ -81,9 +81,10 @@ void EngineImpl::place_experts(bool wait) {
 
 void EngineImpl::ngram_rows(std::span<const std::int32_t> tokens, float* out) {
     const auto& t = weights_.at("per_layer_token_embd.weight");
-    if (t.type != 20 || t.dimensions[0] != Bytes(c_.ngram_dim)) throw std::runtime_error("n-gram table has an unexpected format");
+    const auto dim = std::size_t(c_.ngram_dim);
+    const Bytes row = quant::row_size(t.type, c_.ngram_dim);
+    if (!row || t.dimensions[0] != dim) throw std::runtime_error("n-gram table has an unexpected format");
     const auto* table = files_[t.shard]->map() + t.offset;
-    const Bytes row = Bytes(c_.ngram_dim) / 32 * 18;
     std::vector<const std::uint8_t*> rows;
     std::vector<std::span<const std::uint8_t>> ranges;
     for (std::size_t i = 0; i < tokens.size(); ++i) {
@@ -103,18 +104,7 @@ void EngineImpl::ngram_rows(std::span<const std::int32_t> tokens, float* out) {
         }
     }
     read_ahead(ranges);
-    const auto convert = [&](std::size_t r) {
-        for (int b = 0; b < c_.ngram_dim / 32; ++b) {
-            const auto* block = rows[r] + b * 18;
-            std::uint16_t half;
-            std::memcpy(&half, block, 2);
-            const float d = quant::fp16_to_fp32(half);
-            for (int i = 0; i < 16; ++i) {
-                out[r * std::size_t(c_.ngram_dim) + std::size_t(b * 32 + i)] = d * float(quant::kIq4nlValues[block[2 + i] & 15]);
-                out[r * std::size_t(c_.ngram_dim) + std::size_t(b * 32 + 16 + i)] = d * float(quant::kIq4nlValues[block[2 + i] >> 4]);
-            }
-        }
-    };
+    const auto convert = [&](std::size_t r) { quant::decode_row(t.type, rows[r], out + r * dim, c_.ngram_dim); };
     if (tokens.size() > std::size_t(kMaxRows)) parallel(rows.size(), 8, convert);
     else
         for (std::size_t r = 0; r < rows.size(); ++r) convert(r);
@@ -197,7 +187,7 @@ void EngineImpl::enqueue(int M, const Cut* cut) {
     const int E = c_.E, end = pos_ + M;
     const auto s = stream_;
     const std::size_t total = std::size_t(M) * E;
-    launch_embed(s, embedding_.device<void>(), embedding_super_, step_->tokens, x_, kStreams, M, E);
+    launch_embed(s, embedding_.device<void>(), embedding_type_, step_->tokens, x_, kStreams, M, E);
     mark("embed");
     const float* b = nullptr;
     for (int l = 0; l < c_.layers; ++l) {
@@ -269,7 +259,7 @@ void EngineImpl::enqueue_pairs(bool predict) {
     const auto& y = layers_.back();
     const auto s = stream_;
     const int M = fresh_, end = fresh_at_ + 1 + M;
-    launch_embed(s, embedding_.device<void>(), embedding_super_, draft_.steps->tokens, draft_.embedded, 1, M, c_.E);
+    launch_embed(s, embedding_.device<void>(), embedding_type_, draft_.steps->tokens, draft_.embedded, 1, M, c_.E);
     g4::launch_rms_norm_q8_1(s, draft_.embedded, draft_.token_norm, draft_.token_act, nullptr, M, c_.E, c_.eps);
     g4::launch_rms_norm_q8_1(s, x_, draft_.hidden_norm, draft_.hidden_act, nullptr, M, kStreams * c_.E, c_.eps);
     launch_gemv8(s, {draft_.token, draft_.from_token}, {}, {}, draft_.token_act, M, c_.E);
@@ -313,7 +303,7 @@ void EngineImpl::draft(std::int32_t next, std::span<std::int32_t> tokens, std::s
     for (int i = 1; i < count; ++i) {
         const auto* step = draft_.steps + 1 + i;
         const int at = pos_ + i;
-        launch_embed(s, embedding_.device<void>(), embedding_super_, step->tokens, draft_.embedded, 1, 1, c_.E);
+        launch_embed(s, embedding_.device<void>(), embedding_type_, step->tokens, draft_.embedded, 1, 1, c_.E);
         g4::launch_rms_norm_q8_1(s, draft_.embedded, draft_.token_norm, draft_.token_act, nullptr, 1, c_.E, c_.eps);
         g4::launch_rms_norm_q8_1(s, x, draft_.hidden_norm, draft_.hidden_act, nullptr, 1, kStreams * c_.E, c_.eps);
         launch_gemv8(s, {draft_.token, draft_.from_token}, {}, {}, draft_.token_act, 1, c_.E);

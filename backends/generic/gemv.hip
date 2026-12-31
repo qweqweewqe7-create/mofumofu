@@ -5,6 +5,7 @@
 // A row is cut into slices of 64 weights and shared by eight lanes, so a wave works on four rows. A lane expands one
 // slice to int8 once and multiplies it with every column (rdna4/kernels/slices.hpp).
 #include "kernels.hpp"
+#include "../gemma4/kernels_blocks.hpp"
 
 #include <rdna4/kernels/slices.hpp>
 
@@ -63,6 +64,18 @@ void launch_gemv(hipStream_t stream, QType type, const void* w, const g4::block_
     if (!row_bytes || k % kSlice || m < 1 || n < 1)
         throw std::invalid_argument("matrix of " + std::to_string(n) + " x " + std::to_string(k) + " " +
                                     rdna4::kernels::qtype_name(type) + " has no kernel");
+    // Keep the original six specializations. Both the target and draft heads use
+    // this entry point; split wide verifies without touching output padding.
+    if (rdna4::kernels::slices_only(type)) {
+        if (stride < n) throw std::invalid_argument("gemv: output stride smaller than row");
+        for (int32_t first = 0; first < m;) {
+            const int count = stride == n ? min(m - first, g4::kBlockRows) : 1;
+            const g4::BlockMatrix part{static_cast<g4::GGMLType>(type), w, n, y + size_t(first) * stride};
+            g4::launch_block_rows(stream, &part, 1, x + size_t(first) * (k / 32), count, k);
+            first += count;
+        }
+        return;
+    }
     for (int32_t c; m; m -= c, x += size_t(c) * (k / 32), y += size_t(c) * stride) {
         c = min(m, kMaxColumns);
         switch (type) {

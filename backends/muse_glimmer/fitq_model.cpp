@@ -315,8 +315,7 @@ std::string fitq_unreadable(const File& f) {
     for (const auto& t : f.tensors()) {
         if (!t.code) continue;
         const auto code = t.code->name;
-        if (code != "t2" && code != "t4" && code != "t5" && code != "t6")
-            return "The engine cannot read the FITQ code " + std::string(code) + " of " + t.name + ". It reads t2, t4, t5 and t6.";
+        if (code == "t2p5") return "The engine cannot read the FITQ code t2p5 of " + t.name + ".";
     }
     return {};
 }

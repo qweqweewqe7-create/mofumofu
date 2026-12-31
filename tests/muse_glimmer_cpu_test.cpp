@@ -38,6 +38,8 @@ rdna4::WeightIndex fake_muse_index() {
     w.model.experts = 0;
     w.model.active = 0;
     w.bytes = 15684000000ull; // ~14.61 GiB Q4_K_XL
+    // The planner leaves the embeddings of the file, Q4_K here, in host RAM.
+    w.tensors.push_back({"token_embd.weight", 0, 0, {6656, 202048}, 12, 202048ull * 6656 / 256 * 144});
     return w;
 }
 

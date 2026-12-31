@@ -28,9 +28,18 @@ enum class GGMLType : uint32_t {
     Q5_K    = 13,
     Q6_K    = 14,
     Q8_K    = 15,
+    IQ2_XXS = 16,
+    IQ2_XS  = 17,
+    IQ3_XXS = 18,
+    IQ1_S   = 19,
     IQ4_NL  = 20,
+    IQ3_S   = 21,
+    IQ2_S   = 22,
     IQ4_XS  = 23,
+    IQ1_M   = 29,
     BF16    = 30,
+    MXFP4   = 39,
+    Q2_0    = 42,
 };
 
 inline const char * ggml_type_name(GGMLType t) {
@@ -45,7 +54,20 @@ inline const char * ggml_type_name(GGMLType t) {
         case GGMLType::Q4_K: return "Q4_K";
         case GGMLType::Q5_K: return "Q5_K";
         case GGMLType::Q6_K: return "Q6_K";
+        case GGMLType::Q2_K: return "Q2_K";
+        case GGMLType::Q3_K: return "Q3_K";
+        case GGMLType::IQ2_XXS: return "IQ2_XXS";
+        case GGMLType::IQ2_XS: return "IQ2_XS";
+        case GGMLType::IQ3_XXS: return "IQ3_XXS";
+        case GGMLType::IQ1_S: return "IQ1_S";
+        case GGMLType::IQ4_NL: return "IQ4_NL";
+        case GGMLType::IQ3_S: return "IQ3_S";
+        case GGMLType::IQ2_S: return "IQ2_S";
+        case GGMLType::IQ4_XS: return "IQ4_XS";
+        case GGMLType::IQ1_M: return "IQ1_M";
         case GGMLType::BF16: return "BF16";
+        case GGMLType::MXFP4: return "MXFP4";
+        case GGMLType::Q2_0: return "Q2_0";
         default:             return "UNKNOWN";
     }
 }
@@ -59,7 +81,20 @@ G4_HD uint32_t ggml_block_size(GGMLType t) {
         case GGMLType::Q4_1:
         case GGMLType::Q5_0:
         case GGMLType::Q5_1:
+        case GGMLType::IQ4_NL:
+        case GGMLType::MXFP4:
         case GGMLType::Q8_0: return 32;
+        case GGMLType::Q2_0: return 64;
+        case GGMLType::Q2_K:
+        case GGMLType::Q3_K:
+        case GGMLType::IQ2_XXS:
+        case GGMLType::IQ2_XS:
+        case GGMLType::IQ3_XXS:
+        case GGMLType::IQ1_S:
+        case GGMLType::IQ3_S:
+        case GGMLType::IQ2_S:
+        case GGMLType::IQ4_XS:
+        case GGMLType::IQ1_M:
         case GGMLType::Q4_K:
         case GGMLType::Q5_K:
         case GGMLType::Q6_K: return 256;
@@ -80,6 +115,19 @@ G4_HD uint32_t ggml_type_bytes(GGMLType t) {
         case GGMLType::Q4_K: return 144; // 2 + 2 + 12 + 128
         case GGMLType::Q5_K: return 176; // 2 + 2 + 12 + 32 + 128
         case GGMLType::Q6_K: return 210; // 128 + 64 + 16 + 2
+        case GGMLType::Q2_K: return 84;
+        case GGMLType::Q3_K: return 110;
+        case GGMLType::IQ2_XXS: return 66;
+        case GGMLType::IQ2_XS: return 74;
+        case GGMLType::IQ3_XXS: return 98;
+        case GGMLType::IQ1_S: return 50;
+        case GGMLType::IQ4_NL: return 18;
+        case GGMLType::IQ3_S: return 110;
+        case GGMLType::IQ2_S: return 82;
+        case GGMLType::IQ4_XS: return 136;
+        case GGMLType::IQ1_M: return 56;
+        case GGMLType::MXFP4: return 17;
+        case GGMLType::Q2_0: return 18;
         default:             return 0;
     }
 }

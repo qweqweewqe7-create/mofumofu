@@ -80,7 +80,7 @@ struct Writer {
 
 struct Variant {
     std::uint32_t experts = 128;
-    bool drop_down_scale = false, q8_attn_q = false, extra_tensor = false;
+    bool drop_down_scale = false, f32_attn_q = false, extra_tensor = false;
 };
 
 fs::path write_a4b(const fs::path& dir, const std::string& name, const Variant& v = {}) {
@@ -121,7 +121,7 @@ fs::path write_a4b(const fs::path& dir, const std::string& name, const Variant& 
         w.tensor(b + "attn_k_norm.weight", F, {hd});
         w.tensor(b + "attn_norm.weight", F, {2816});
         w.tensor(b + "attn_output.weight", Q4, {q, 2816});
-        w.tensor(b + "attn_q.weight", v.q8_attn_q && i == 3 ? 8u : Q4, {2816, q});
+        w.tensor(b + "attn_q.weight", v.f32_attn_q && i == 3 ? F : Q4, {2816, q});
         w.tensor(b + "attn_q_norm.weight", F, {hd});
         if (swa[std::size_t(i)]) w.tensor(b + "attn_v.weight", Q4, {2816, k});
         w.tensor(b + "ffn_down.weight", Q4, {2112, 2816});
@@ -182,7 +182,7 @@ void test_gguf(const fs::path& dir) {
     const struct { Variant v; const char* expect; } bad[] = {
         {{64, false, false, false}, "26B A4B shape"},
         {{128, true, false, false}, "missing blk.7.ffn_down_exps.scale"},
-        {{128, false, true, false}, "only Q4_0"},
+        {{128, false, true, false}, "which the kernels do not read"},
         {{128, false, false, true}, "unexpected tensor"},
     };
     int i = 0;

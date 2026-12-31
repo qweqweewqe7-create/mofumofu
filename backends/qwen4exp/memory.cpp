@@ -78,7 +78,7 @@ void EngineImpl::start_split() {
 }
 // Gives every expert its first place, without knowing yet which ones matter: the same share for each layer.
 void EngineImpl::place_all(const std::vector<int>& kind_of, const std::vector<int>& vram, const std::vector<Bytes>& total, Bytes sum,
-                           std::vector<std::uint64_t>& table) {
+                           std::vector<std::uint64_t>& table, rdna4::LoadPhases& phases) {
     start_split();
     const auto kinds = total.size();
     const auto experts = std::size_t(c_.experts);
@@ -118,6 +118,7 @@ void EngineImpl::place_all(const std::vector<int>& kind_of, const std::vector<in
         stats_.host_slots += host_at_[k].size();
         stats_.loose_slots += loose_at_[k].size();
     }
+    phases.mark("pin");
     host_ = std::make_unique<ExpertCache>(c_.experts, kind_of, pinned);
     if (stats_.loose_slots) loose_ = std::make_unique<ExpertCache>(c_.experts, kind_of, loose);
 
@@ -148,6 +149,7 @@ void EngineImpl::place_all(const std::vector<int>& kind_of, const std::vector<in
             }
         }
     parallel(to_ram.size() * 3, 16, [&](std::size_t i) { fetch_part(to_ram[i / 3].first, int(i % 3), to_ram[i / 3].second); });
+    phases.mark("read");
     o.assign(kinds, 0);
     for (const auto& [key, at] : to_ram)
         if (const auto k = std::size_t(kind_of[std::size_t(key.layer)]); host_->slot(key) < 0) loose_->put(key, o[k]++);

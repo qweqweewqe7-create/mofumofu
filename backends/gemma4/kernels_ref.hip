@@ -1,3 +1,4 @@
+#include "kernels_blocks.hpp"
 #include "kernels_ref.hpp"
 
 #include <hip/hip_runtime.h>
@@ -553,6 +554,8 @@ void launch_embed_lookup(
     int32_t vocab_start, int32_t vocab_count, int32_t n_embd,
     const int32_t * tokens_dev, int32_t n_tokens, float scale, float * out) {
     if (n_tokens <= 0) return;
+    if (!native_blocks(wtype) && wtype != GGMLType::Q5_K && reads_blocks(wtype, n_embd))
+        return launch_block_embed(stream, wtype, weight, vocab_start, vocab_count, n_embd, tokens_dev, n_tokens, scale, out);
     k_embed_lookup<<<dim3(n_tokens), dim3(256), 0, stream>>>(
         wtype, (const uint8_t *)weight, vocab_start, vocab_count, n_embd, tokens_dev, n_tokens, scale, out);
 }

@@ -8,7 +8,9 @@
 // A dense model that is too large leaves its first layers in pinned RAM: read in place in decode, copied over in prefill.
 #include "model.hpp"
 
+#include <rdna4/autotuner.hpp>
 #include <rdna4/prefix_cache.hpp>
+#include <rdna4/runtime/autotune_timer.hpp>
 #include <rdna4/sampler.hpp>
 
 #include <algorithm>
@@ -29,6 +31,153 @@ using Clock = std::chrono::steady_clock;
 constexpr int kCandidates = 4096;   // Logits of a compact decode.
 constexpr float kDecay = 1.f / 32; // Of the use of an expert, per token.
 double ms_since(Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); }
+
+// The products of a layer in prefill that may take FP8 inputs, as bits of Layer::fp16.
+enum Role : std::uint8_t { kMixIn = 1, kMixOut = 2, kFfnUp = 4, kFfnDown = 8 };
+gpu::Fp8Room fp8_room(const Rank& r) { return {r.buffer<std::uint8_t>(Work::Fp8), std::size_t(r.layout.size[Work::Fp8])}; }
+bool tiled_products() {
+    static const bool tiled = setting("MOFU_QWEN35_TILED", 1, 0, 1) != 0;
+    return tiled;
+}
+
+// --autotune and --reproducible: FP8 or FP16 inputs for each product of the prefill, by role and formats, timed over the
+// layers in VRAM as the prefill runs them. The choice lands in Layer::fp16 before the first session. Decode has one kernel
+// for each format, so there is nothing to choose there.
+void tune_prefill(Model& model, const rdna4::AutotuneConfig& config) {
+    using namespace rdna4;
+    const auto& c = model.config();
+    AutotuneSession tune(config);
+    const auto override_id = env_override("MOFU_QWEN35_FP8", "fp8_wmma", "fp16_wmma");
+    const bool tiled = tiled_products();
+    for (std::size_t number = 0; number < model.ranks.size(); ++number) {
+        auto& r = *model.ranks[number];
+        r.use_device();
+        const auto s = r.stream;
+        // Defined inputs: zeros, then FP16 ones of a usual size where products read activations.
+        check(hipMemsetAsync(r.work.data(), 0, r.layout.total, s), "clear the scratch memory");
+        for (const auto b : {Work::Norm, Work::Mixed, Work::Hidden, Work::SharedHidden})
+            if (r.layout.size[b] >= 2) check(hipMemsetD16Async(r.buffer<std::uint8_t>(b), 0x2c00, r.layout.size[b] / 2, s), "fill the inputs");
+        const int mix_rows = std::min(model.batch, 256), ffn_rows = std::min(model.chunk, 256), E = c.E;
+        const bool n_tiled = tiled && (model.batch % kTileRows == 0) && (E % 32 == 0);
+        const auto room = fp8_room(r);
+        auto *in = r.buffer<>(Work::In), *gates = r.buffer<>(Work::Gates), *y = r.buffer<>(Work::Out), *wide = r.buffer<>(Work::Wide);
+        auto* n = r.buffer<_Float16>(Work::Norm);
+        auto* mixed = r.buffer<_Float16>(Work::Mixed);
+        auto* hidden = r.buffer<_Float16>(c.moe ? Work::SharedHidden : Work::Hidden);
+        auto* down_out = c.moe ? static_cast<void*>(r.buffer<_Float16>(Work::Shared)) : static_cast<void*>(wide);
+        const int ff = c.moe ? c.shared_ff : c.ff;
+        (void)gates;
+
+        struct Product {
+            Role role{};
+            bool recurrent{};
+            std::vector<Matrix> parts; // Of the first layer of the group, for the shape.
+            std::vector<const void*> layers, vram; // All that take the choice; those in VRAM, which are timed.
+        };
+        const auto group_of = [&](const Layer& l, Role role) {
+            Product p;
+            p.role = role, p.recurrent = l.recurrent;
+            if (role == kMixIn) p.parts = l.recurrent ? std::vector<Matrix>{l.qkv, l.gate} : std::vector<Matrix>{l.q, l.k, l.v};
+            else if (role == kMixOut) p.parts = {l.out};
+            else if (role == kFfnUp) p.parts = {l.ffn_gate, l.ffn_up};
+            else p.parts = {l.ffn_down};
+            return p;
+        };
+        const auto signature = [](const Product& p) {
+            std::string sig;
+            for (const auto& m : p.parts) {
+                const std::string name(rdna4::kernels::row_format(std::uint32_t(m.type)).name);
+                if (sig.find(name) == std::string::npos) sig += (sig.empty() ? "" : "+") + name;
+            }
+            return sig;
+        };
+        std::vector<Product> groups;
+        // Layers in pinned RAM are copied over for each chunk, which takes longer than either product: they are not timed,
+        // but take the choice of their group, so that --reproducible and an override hold for them too.
+        for (const auto& l : r.layers) {
+            for (const Role role : {kMixIn, kMixOut, kFfnUp, kFfnDown}) {
+                auto p = group_of(l, role);
+                // The input of a mixer depends on its kind; the products of the feed-forward block do not.
+                const auto width = [&](const Product& g) { return g.role == kMixOut ? (g.recurrent ? c.inner : c.heads * kHeadDim) : 0; };
+                const auto it = std::ranges::find_if(groups, [&](const Product& g) {
+                    if (g.role != role || g.parts.size() != p.parts.size() || width(g) != width(p)) return false;
+                    if (role == kMixIn && g.recurrent != p.recurrent) return false;
+                    for (std::size_t i = 0; i < p.parts.size(); ++i)
+                        if (g.parts[i].type != p.parts[i].type || g.parts[i].rows != p.parts[i].rows) return false;
+                    return true;
+                });
+                auto* g = it != groups.end() ? &*it : &groups.emplace_back(std::move(p));
+                g->layers.push_back(&l);
+                if (!l.host) g->vram.push_back(&l);
+            }
+        }
+        for (const auto& g : groups) {
+            const int M = g.role == kMixIn || g.role == kMixOut ? mix_rows : ffn_rows;
+            const int cols = g.role == kMixOut ? (g.recurrent ? c.inner : c.heads * kHeadDim) : g.role == kFfnDown ? ff : E;
+            const bool m_tiled = tiled && (cols % 32 == 0);
+            const auto launch = [&](const Layer& l, const gpu::Fp8Room& with) {
+                switch (g.role) {
+                case kMixIn:
+                    if (l.recurrent) {
+                        const int width = c.channels() + c.inner;
+                        const GemmPart parts[] = {{l.qkv, in, width}, {l.gate, in + c.channels(), width}};
+                        launch_gemm(s, parts, 2, n, M, E, 1.f, n_tiled, tiled, with);
+                    } else {
+                        const int width = 2 * c.heads * kHeadDim, kv = c.kv_heads * kHeadDim;
+                        auto *k = in + std::size_t(M) * std::size_t(width), *v = k + std::size_t(M) * std::size_t(kv);
+                        const GemmPart parts[] = {{l.q, in}, {l.k, k}, {l.v, v}};
+                        launch_gemm(s, parts, 3, n, M, E, 1.f, n_tiled, tiled, with);
+                    }
+                    break;
+                case kMixOut: {
+                    const GemmPart o{l.out, y};
+                    launch_gemm(s, &o, 1, mixed, M, cols, 1.f, m_tiled, tiled, with);
+                    break;
+                }
+                case kFfnUp: {
+                    const bool h_tiled = tiled && (l.ffn_gate.type == l.ffn_up.type) && (ff % 32 == 0);
+                    launch_swiglu_batch(s, l.ffn_gate, l.ffn_up, n, hidden, r.buffer<>(Work::Both), M, E, !c.moe && n_tiled, h_tiled, tiled, with);
+                    break;
+                }
+                case kFfnDown: {
+                    const bool h_tiled = tiled && (l.ffn_gate.type == l.ffn_up.type) && (ff % 32 == 0);
+                    const GemmPart down{l.ffn_down, down_out, 0, c.moe};
+                    launch_gemm(s, &down, 1, hidden, M, ff, 1 / kHiddenScale, h_tiled, tiled, with);
+                    break;
+                }
+                }
+            };
+            int rows = 0;
+            bool eight = false;
+            for (const auto& m : g.parts) rows += m.rows, eight = eight || gpu::fp8_runs(room, m.type, M, cols);
+            KernelCandidate fp8, fp16;
+            fp8.id = "fp8_wmma", fp8.label = "FP8 E4M3 WMMA, activations in 128 x 256 tiles", fp8.precision = PrecisionClass::LowBit8;
+            fp8.is_default = true;
+            fp8.eligible = eight;
+            if (!eight) fp8.ineligible_reason = fp8_prefill() ? "no FP8 kernel for this format, width or chunk" : "MOFU_QWEN35_FP8=0 leaves no FP8 room";
+            fp16.id = "fp16_wmma", fp16.label = "FP16 WMMA", fp16.precision = PrecisionClass::BitExact;
+            const KernelCandidate candidates[] = {fp8, fp16};
+            const KernelShapeKey key{number ? "qwen35-rank1" : "qwen35", g.role == kFfnUp ? OpKind::Glu : OpKind::Prefill, signature(g),
+                                     std::uint32_t(M), std::uint32_t(rows), std::uint32_t(cols), "f16", "f32"};
+            // None for a group only in pinned RAM: nothing measured, the default stays unless --reproducible or an override.
+            const auto timed_layers = rdna4::runtime::spread_layers(g.vram, 8);
+            const auto measure = [&](const KernelCandidate& k, unsigned warmup, unsigned timed) {
+                const auto with = k.id == "fp8_wmma" ? room : gpu::Fp8Room{};
+                return rdna4::runtime::time_layers_hip(s, timed_layers, warmup, timed, [&](const void* l) { launch(*static_cast<const Layer*>(l), with); });
+            };
+            const auto d = tune.select(key, candidates, measure, override_id);
+            if (d.ok() && d.selected_id == "fp16_wmma")
+                for (const void* l : g.layers) const_cast<Layer*>(static_cast<const Layer*>(l))->fp16 |= g.role;
+        }
+        // --reproducible: FP16 inputs for every product of every layer, wherever it lies, whatever the groups held.
+        if (tune.reproducible())
+            for (auto& l : r.layers) l.fp16 = std::uint8_t(kMixIn | kMixOut | kFfnUp | kFfnDown);
+        check(hipStreamSynchronize(s), "time the products");
+        check(hipMemsetAsync(r.buffer<>(Work::Counters), 0, kCounters * sizeof(std::uint32_t), s), "clear the counters");
+        check(hipStreamSynchronize(s), "clear the counters");
+    }
+    tune.save();
+}
 
 class HybridSession final : public rdna4::Session {
 public:
@@ -603,10 +752,10 @@ private:
                 auto* hidden = r.buffer<_Float16>(Work::Hidden);
                 const bool h_tiled = tiled && (l.ffn_gate.type == l.ffn_up.type) && (c_.ff % 32 == 0);
                 launch_swiglu_batch(s, l.ffn_gate, l.ffn_up, n, hidden, r.buffer<>(Work::Both), rows, E,
-                                    ffn_norm_tiled, h_tiled, tiled, fp8(r));
+                                    ffn_norm_tiled, h_tiled, tiled, fp8(r, l, kFfnUp));
                 r.profile.mark(s, "ffn up");
                 const GemmPart down{l.ffn_down, wide};
-                launch_gemm(s, &down, 1, hidden, rows, c_.ff, 1 / kHiddenScale, h_tiled, tiled, fp8(r));
+                launch_gemm(s, &down, 1, hidden, rows, c_.ff, 1 / kHiddenScale, h_tiled, tiled, fp8(r, l, kFfnDown));
                 r.profile.mark(s, "ffn down");
             }
             before = wide;
@@ -618,8 +767,8 @@ private:
             chunk_promoted_ = false;
         }
     }
-    // Room for the FP8 inputs of the products, if any.
-    static gpu::Fp8Room fp8(Rank& r) { return {r.buffer<std::uint8_t>(Work::Fp8), std::size_t(r.layout.size[Work::Fp8])}; }
+    // Room for the FP8 inputs of the products of a role, if any. None where the autotuner kept FP16.
+    static gpu::Fp8Room fp8(Rank& r, const Layer& l, Role role) { return l.fp16 & role ? gpu::Fp8Room{} : fp8_room(r); }
     Layer staged(Rank& r, const Layer& l) {
         auto* to = r.buffer<std::uint8_t>(Work::Stage);
         check(hipMemcpyAsync(to, l.base, l.bytes, hipMemcpyHostToDevice, r.stream), "copy a layer");
@@ -633,14 +782,14 @@ private:
         auto* mixed = r.buffer<_Float16>(Work::Mixed);
         const GemmPart parts[] = {{l.qkv, qkvz, width}, {l.gate, qkvz + c_.channels(), width}, {l.beta, ab, gates}, {l.alpha, ab + c_.value_heads, gates}};
         // The decays and learning rates stay in FP16: their errors would add up in the state over all tokens.
-        launch_gemm(s, parts, 2, n, M, c_.E, 1.f, n_tiled, tiled, fp8(r));
+        launch_gemm(s, parts, 2, n, M, c_.E, 1.f, n_tiled, tiled, fp8(r, l, kMixIn));
         launch_gemm(s, parts + 2, 2, n, M, c_.E, 1.f, n_tiled, tiled);
         r.profile.mark(s, "gdn projections");
         const bool m_tiled = tiled && (c_.inner % 32 == 0);
         launch_delta_batch(s, delta(l), qkvz, ab, r.buffer<>(Work::Update), mixed, M, position, m_tiled);
         r.profile.mark(s, "gdn state");
         const GemmPart o{l.out, y};
-        launch_gemm(s, &o, 1, mixed, M, c_.inner, 1.f, m_tiled, tiled, fp8(r));
+        launch_gemm(s, &o, 1, mixed, M, c_.inner, 1.f, m_tiled, tiled, fp8(r, l, kMixOut));
         r.profile.mark(s, "mixer output");
     }
     void mix_full(Rank& r, const Layer& l, const _Float16* n, float* y, int M, int position, bool n_tiled, bool tiled) {
@@ -650,14 +799,14 @@ private:
         auto *k = qg + std::size_t(M) * std::size_t(width), *v = k + std::size_t(M) * std::size_t(kv);
         auto *q = r.buffer<_Float16>(Work::Update), *mixed = r.buffer<_Float16>(Work::Mixed);
         const GemmPart parts[] = {{l.q, qg}, {l.k, k}, {l.v, v}};
-        launch_gemm(s, parts, 3, n, M, c_.E, 1.f, n_tiled, tiled, fp8(r));
+        launch_gemm(s, parts, 3, n, M, c_.E, 1.f, n_tiled, tiled, fp8(r, l, kMixIn));
         r.profile.mark(s, "attn projections");
         launch_store(s, {l.cache, r.rope, l.q_norm, l.k_norm, qg, k, v, q, c_.heads, position, c_.eps}, M);
         const bool m_tiled = tiled && ((c_.heads * kHeadDim) % 32 == 0);
         launch_attention_batch(s, {l.cache, q, qg, c_.heads, position}, mixed, M, m_tiled);
         r.profile.mark(s, "attention");
         const GemmPart o{l.out, y};
-        launch_gemm(s, &o, 1, mixed, M, c_.heads * kHeadDim, 1.f, m_tiled, tiled, fp8(r));
+        launch_gemm(s, &o, 1, mixed, M, c_.heads * kHeadDim, 1.f, m_tiled, tiled, fp8(r, l, kMixOut));
         r.profile.mark(s, "mixer output");
     }
 
@@ -689,9 +838,10 @@ private:
         launch();
         static const bool tiled = setting("MOFU_QWEN35_TILED", 1, 0, 1) != 0;
         const bool sh_tiled = tiled && (l.ffn_gate.type == l.ffn_up.type) && (c_.shared_ff % 32 == 0);
-        launch_swiglu_batch(s, l.ffn_gate, l.ffn_up, n, shared_hidden, r.buffer<>(Work::Both), rows, E, false, sh_tiled, tiled, fp8(r));
+        launch_swiglu_batch(s, l.ffn_gate, l.ffn_up, n, shared_hidden, r.buffer<>(Work::Both), rows, E, false, sh_tiled, tiled,
+                            fp8(r, l, kFfnUp));
         const GemmPart down{l.ffn_down, shared, 0, true};
-        launch_gemm(s, &down, 1, shared_hidden, rows, c_.shared_ff, 1 / kHiddenScale, sh_tiled, tiled, fp8(r));
+        launch_gemm(s, &down, 1, shared_hidden, rows, c_.shared_ff, 1 / kHiddenScale, sh_tiled, tiled, fp8(r, l, kFfnDown));
         r.profile.mark(s, "shared expert");
         if (r.partial) {
             r.done.submit(s);
@@ -979,11 +1129,13 @@ private:
 
 class HybridBackend final : public rdna4::ModelBackend {
 public:
-    HybridBackend(Qwen35Plan plan, unsigned threads) : plan_(std::move(plan)), threads_(threads) {}
+    HybridBackend(Qwen35Plan plan, unsigned threads, std::shared_ptr<const rdna4::AutotuneConfig> autotune)
+        : plan_(std::move(plan)), threads_(threads), autotune_(std::move(autotune)) {}
     std::size_t vocab() const override { return model_ ? std::size_t(model_->config().vocab) : 0; }
     void load(const rdna4::WeightIndex& index, const rdna4::ExecutionPlan&) override {
         if (model_) throw std::logic_error("backend already loaded");
         model_ = std::make_shared<Model>(plan_, threads_, index);
+        if (autotune_) tune_prefill(*model_, *autotune_);
     }
     std::unique_ptr<rdna4::Session> create_session(std::uint32_t context) override {
         if (!model_ || !context || context > plan_.context || model_->busy)
@@ -996,6 +1148,7 @@ public:
 private:
     Qwen35Plan plan_;
     unsigned threads_;
+    std::shared_ptr<const rdna4::AutotuneConfig> autotune_;
     std::shared_ptr<Model> model_;
 };
 } // namespace
@@ -1004,6 +1157,6 @@ private:
 namespace rdna4 {
 std::unique_ptr<ModelBackend> qwen35_backend(const InferenceOptions& options, const Qwen35Plan& plan) {
     if (plan.ranks.empty() || plan.ranks.size() > 2) throw std::invalid_argument("no placement for this model");
-    return std::make_unique<q35::HybridBackend>(plan, options.threads);
+    return std::make_unique<q35::HybridBackend>(plan, options.threads, options.autotune);
 }
 } // namespace rdna4

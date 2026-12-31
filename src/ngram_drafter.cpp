@@ -78,6 +78,7 @@ public:
     bool accepts_images() const override { return target_.accepts_images(); }
     void set_images(std::span<const ImageInput> images) override { target_.set_images(images); }
     std::span<const ImageInput> images() const override { return target_.images(); }
+    ExpertCacheStats expert_cache_stats() const override { return target_.expert_cache_stats(); }
     void prefill(std::span<const std::int32_t> ids, std::span<float> logits) override {
         target_.prefill(ids, logits);
         history_.insert(history_.end(), ids.begin(), ids.end());

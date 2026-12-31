@@ -1,5 +1,6 @@
 #include "kernels.hpp"
 #include "dense_ext.hpp"
+#include "../gemma4/kernels_blocks.hpp"
 #include <rdna4/runtime/decoder_desc.hpp>
 
 #include <cmath>
@@ -250,7 +251,9 @@ __global__ __launch_bounds__(32) void k_argmax_final(const ArgmaxScratch * s, in
 
 void launch_embed_rows(hipStream_t s, QType type, const void * rows, size_t row_bytes, const int32_t * idx,
                        float * x, int32_t M, int32_t dim) {
-    if (M > 0) k_embed_rows<<<M, 256, 0, s>>>(type, static_cast<const uint8_t *>(rows), row_bytes, idx, x, dim);
+    if (M > 0 && (rdna4::kernels::slices_only(type) || type == QType::IQ4_XS))
+        g4::launch_block_embed(s, static_cast<g4::GGMLType>(type), rows, 0, 0x7fffffff, dim, idx, M, 1.0f, x);
+    else if (M > 0) k_embed_rows<<<M, 256, 0, s>>>(type, static_cast<const uint8_t *>(rows), row_bytes, idx, x, dim);
 }
 
 void launch_add_rms_norm(hipStream_t s, float * x, const float * proj, const float * w, float * y_f32,

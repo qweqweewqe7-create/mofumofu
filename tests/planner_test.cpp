@@ -1,10 +1,13 @@
+#include <rdna4/kernels/gguf_rows.hpp>
 #include <rdna4/context_choice.hpp>
 #include <rdna4/plan.hpp>
 #include <rdna4/speculative.hpp>
+#include "inkling2_index.hpp"
 
 #include <algorithm>
 #include <cstdlib>
 #include <iostream>
+#include <numeric>
 #include <stdexcept>
 #include <string>
 
@@ -146,6 +149,30 @@ WeightIndex muse_release() {
     WeightIndex w{};
     w.model = {"muse-glimmer", 52, 6656};
     w.bytes = 15684000000ull;
+    // Its Q4_K token table: 202048 rows of 26 superblocks.
+    w.tensors.push_back({"token_embd.weight", 12, 0, {6656, 202048}, 0, Bytes(202048) * 26 * 144});
+    return w;
+}
+
+// Muse-Glimmer 30B Q3_K_M as llama.cpp writes it: Q3_K for most matrices, Q5_K for the FFN down projections, a Q6_K
+// head and a Q3_K token table (202048 rows of 6656), 12.5 GiB in all.
+WeightIndex muse_q3_k_m() {
+    WeightIndex w{};
+    w.model = {"muse-glimmer", 52, 6656};
+    const auto add = [&](std::string name, std::uint32_t type, std::vector<Bytes> dims, Bytes bytes) {
+        w.tensors.push_back({std::move(name), type, 0, std::move(dims), 0, bytes});
+        w.bytes += bytes;
+    };
+    add("token_embd.weight", 11, {6656, 202048}, Bytes(202048) * 26 * 110);
+    add("output.weight", 14, {6656, 202048}, Bytes(202048) * 26 * 210);
+    add("output_norm.weight", 0, {6656}, 6656 * 4);
+    const Bytes down = 52 * (Bytes(6656) * 19968 / 256 * 176);
+    const Bytes rest = 12800 * MiB - w.bytes - down;
+    for (unsigned i = 0; i < 52; ++i) {
+        const auto p = "blk." + std::to_string(i) + ".";
+        add(p + "ffn_down.weight", 13, {19968, 6656}, down / 52);
+        add(p + "ffn_up.weight", 11, {6656, 19968}, rest / 52 + (i == 51 ? rest % 52 : 0));
+    }
     return w;
 }
 
@@ -228,6 +255,44 @@ void test_other_programs() {
     small.gpus[0].wddm_shared_budget = 2 * GiB;
     const auto on_cpu = make_plan(small, nullptr, a4b_release(), u);
     REQUIRE(on_cpu.runnable && !std::get<GemmaMoePlan>(on_cpu.backend).cache);
+
+    // Half of the layers in Q6_K, half in Q2_K: a slot holds the larger expert, but all of them take what the file has. The CPU has no
+    // kernels for such experts.
+    auto mixed = a4b_release();
+    mixed.bytes = 2 * GiB;
+    for (int il = 0; il < 30; ++il) {
+        const auto name = "blk." + std::to_string(il) + ".ffn_";
+        const Bytes up = Bytes(1408) * 11 * (il < 15 ? 210 : 84) * 128, down = Bytes(2816) * 22 * 18 * 128;
+        mixed.tensors.push_back({name + "gate_up_exps.weight", il < 15 ? 14u : 10u, 0, {2816, 1408, 128}, 0, up});
+        mixed.tensors.push_back({name + "down_exps.weight", 20, 0, {704, 2816, 128}, 0, down});
+        mixed.bytes += up + down;
+    }
+    auto roomy = h;
+    roomy.gpus[0].vram_others = 0;
+    const auto whole = make_plan(roomy, nullptr, mixed, u), part = make_plan(h, nullptr, mixed, u);
+    const auto &w = std::get<GemmaMoePlan>(whole.backend), &c = std::get<GemmaMoePlan>(part.backend);
+    REQUIRE(whole.runnable && !w.hybrid && w.expert_vram_bytes == Bytes(15) * 128 * (1408 * 11 * (210 + 84) + 2 * 2816 * 22 * 18));
+    REQUIRE(part.runnable && c.cache && c.record_bytes == 1408 * 11 * 210 + 2816 * 22 * 18 && c.expert_host_bytes % c.record_bytes == 0);
+    REQUIRE(c.resident_experts * c.record_bytes == c.expert_vram_bytes);
+    small.gpus[0].vram_others = 0, small.gpus[0].wddm_budget = small.gpus[0].vram_free = 11 * GiB;
+    // A different embedding does not change the CPU expert layout.
+    auto embed = a4b_release();
+    embed.bytes += Bytes(2816) * 262144 * (34 - 18) / 32;
+    embed.tensors.push_back({"token_embd.weight", 8, 0, {2816, 262144}, 0, Bytes(2816) * 262144 * 34 / 32});
+    for (int il = 0; il < 30; ++il) {
+        const auto name = "blk." + std::to_string(il) + ".ffn_";
+        embed.tensors.push_back({name + "gate_up_exps.weight", 2, 0, {2816, 1408, 128}, 0, Bytes(1408) * 2816 * 18 / 32 * 128});
+        embed.tensors.push_back({name + "down_exps.weight", 2, 0, {704, 2816, 128}, 0, Bytes(704) * 2816 * 18 / 32 * 128});
+    }
+    const auto cpu = make_plan(small, nullptr, embed, u);
+    REQUIRE(cpu.runnable && std::get<GemmaMoePlan>(cpu.backend).hybrid && !std::get<GemmaMoePlan>(cpu.backend).cache);
+    auto tight = roomy;
+    tight.gpus[0].wddm_budget = tight.gpus[0].vram_free = 3404 * MiB;
+    const auto tiny = make_plan(tight, nullptr, mixed, u);
+    const auto& plan = std::get<GemmaMoePlan>(tiny.backend);
+    REQUIRE(plan.resident_experts >= 30 && plan.resident_experts < 192 && !plan.cache && !tiny.runnable);
+    const auto no_ram = make_plan(small, nullptr, mixed, u);
+    REQUIRE(!no_ram.runnable && no_ram.shortfall && std::ranges::any_of(no_ram.rationale, [](const auto& s) { return s.find("only has kernels for Q4_0") != s.npos; }));
 
     // A model that does not fit beside them is still loaded, with a warning.
     h.gpus[0].vram_others = 14 * GiB;
@@ -563,6 +628,72 @@ int main() try {
     }
     std::cout << "compat cases 9/14/15/16: automatic single-GPU fallback, explicit choices kept\n";
 
+    // Muse-Glimmer Q3_K_M (12.5 GiB) fits one 16 GB GPU, also with the Q4_K_M DFlash-2 drafter (1.75 GiB in VRAM, the
+    // selector tables in RAM). Its Q3_K token table stays in host RAM at its own size.
+    {
+        auto one = host(64, 16, 1, 16);
+        enable_avx512(one.cpu);
+        one.gpus = {gpu(0, true, false)};
+        const auto w = muse_q3_k_m();
+        const Bytes embd = Bytes(202048) * 26 * 110;
+        REQUIRE(w.bytes == 12800 * MiB);
+        UserRequest r;
+        r.context = 4096;
+        auto q = make_plan(one, nullptr, w, r);
+        fits(q);
+        const auto& alone = std::get<MusePlan>(q.backend);
+        REQUIRE(q.runnable && !alone.tp2 && alone.dev_large == 0 && alone.max_batch == 512 && alone.draft_vram_bytes == 0);
+        REQUIRE(q.budget.host_weights == embd && q.budget.gpu_weights[0] == w.bytes - embd);
+        // The totals of the plan are those of its budget.
+        const auto totals = [](const PlacementPlan& p) {
+            REQUIRE(p.host_weights == p.budget.host_weights);
+            REQUIRE(p.gpu_weights == std::accumulate(p.budget.gpu_weights.begin(), p.budget.gpu_weights.end(), Bytes{}));
+        };
+        totals(q);
+        auto drafted = r;
+        drafted.draft_path = "dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf";
+        drafted.draft_bytes = 1883987232;
+        drafted.muse_drafter = MuseDrafterCost{false, 5, 1792 * MiB, 206 * MiB};
+        q = make_plan(one, nullptr, w, drafted);
+        fits(q);
+        const auto& with = std::get<MusePlan>(q.backend);
+        std::cout << "9070 XT: Muse Q3_K_M 4K + DFlash-2 runnable=" << q.runnable << ", batch " << with.max_batch << ", "
+                  << (q.budget.gpu_available[0] - q.budget.gpu_weights[0] - q.budget.gpu_kv[0] - q.budget.gpu_scratch[0]) / MiB
+                  << " MiB to spare\n";
+        REQUIRE(q.runnable && !with.tp2 && with.max_batch == 512 && with.draft_vram_bytes == 1792 * MiB);
+        REQUIRE(q.budget.gpu_weights[0] == w.bytes - embd + 1792 * MiB && q.budget.host_weights == embd + 206 * MiB);
+        totals(q);
+        // Without a measured cost the file size counts as VRAM.
+        drafted.muse_drafter.reset();
+        q = make_plan(one, nullptr, w, drafted);
+        REQUIRE(q.runnable && std::get<MusePlan>(q.backend).draft_vram_bytes == 1883987232);
+        // The 15.7 GB Q4_K_XL file and the drafter do not fit together there.
+        auto big = drafted;
+        big.muse_drafter = MuseDrafterCost{false, 5, 1792 * MiB, 206 * MiB};
+        const auto q4 = make_plan(one, nullptr, muse_release(), big);
+        REQUIRE(!q4.runnable);
+        // Its Q4_K token table counts at its size in the file, not a rounded constant.
+        const Bytes q4_embd = Bytes(202048) * 26 * 144;
+        REQUIRE(q4_embd == 756467712 && q4.budget.host_weights == q4_embd + 206 * MiB);
+        REQUIRE(q4.budget.gpu_weights[0] == muse_release().bytes - q4_embd + 1792 * MiB);
+        totals(q4);
+        // A GPU that drives the monitor keeps 1 GiB more: the target alone still fits.
+        auto desk = one;
+        desk.gpus[0].drives_display = true;
+        q = make_plan(desk, nullptr, w, r);
+        fits(q);
+        REQUIRE(q.runnable && !std::get<MusePlan>(q.backend).tp2);
+        // Two GPUs: TP2, with the drafter on the large one.
+        auto two = one;
+        two.gpus = {gpu(0, true, false), gpu(1, false, false)};
+        drafted.muse_drafter = MuseDrafterCost{false, 5, 1792 * MiB, 206 * MiB};
+        q = make_plan(two, nullptr, w, drafted);
+        fits(q);
+        REQUIRE(q.runnable && std::get<MusePlan>(q.backend).tp2);
+        totals(q);
+    }
+    std::cout << "Muse Q3_K_M: one 16 GB GPU with and without the DFlash-2 drafter\n";
+
     // Single RX 9070 XT 16 GiB driving the monitor (WDDM budget 15600 MiB, usage 100 MiB).
     {
         auto desk = host(64, 16, 1, 16);
@@ -830,7 +961,8 @@ int main() try {
         constexpr Bytes small = 41 * 3 * 166 * MiB, large = 48 * 3 * 320 * MiB;
         const auto d32 = make_plan(h32, nullptr, qwen4(), {});
         REQUIRE(inside(d32, small) && d32.budget.host_pinned <= 13 * GiB && d32.budget.host_weights <= 28 * GiB);
-        REQUIRE(!make_plan(h64, nullptr, qwen4(10), {}).runnable); // No kernel for these experts.
+        REQUIRE(!make_plan(h64, nullptr, qwen4(30), {}).runnable); // No kernel for these experts.
+        for (const auto low : {10u, 11u, 16u, 17u, 19u, 29u}) REQUIRE(make_plan(h64, nullptr, qwen4(low), {}).runnable);
         {   // A limit for pinned RAM moves experts to ordinary RAM, and drops none.
             UserRequest r;
             r.pin_limit = 4 * GiB;
@@ -840,6 +972,34 @@ int main() try {
             r.pin_limit = 100 * GiB;
             REQUIRE(std::get<Qwen4ExpPlan>(make_plan(h64, nullptr, qwen4(), r).backend).host_pinned_bytes ==
                     std::get<Qwen4ExpPlan>(d64.backend).host_pinned_bytes);
+        }
+        {   // Inkling-2-Mini on 16 GB and 32 GB: a limit pins fewer copies of experts, and below what the cache needs, none.
+            auto h = host(32, 16, 1, 16);
+            h.gpus = {gpu(0, true, false)};
+            const auto index = inkling2_index();
+            const auto inkling = [&](std::optional<Bytes> limit) {
+                UserRequest r;
+                r.pin_limit = limit;
+                return make_plan(h, nullptr, index, r);
+            };
+            const auto said = [](const PlacementPlan& p, const char* text) {
+                return std::ranges::any_of(p.rationale, [&](const std::string& s) { return s.find(text) != s.npos; });
+            };
+            constexpr Bytes staging = 128 * MiB;
+            const auto all = inkling({});
+            const auto& k = std::get<Inkling2Plan>(all.backend);
+            REQUIRE(all.runnable && k.gpu_cache && all.budget.host_pinned > 6 * GiB && !said(all, "--pin-limit"));
+            const auto capped = inkling(6 * GiB);
+            const auto& c = std::get<Inkling2Plan>(capped.backend);
+            REQUIRE(capped.runnable && c.gpu_cache && capped.budget.host_pinned <= 6 * GiB && said(capped, "--pin-limit keeps"));
+            REQUIRE(capped.budget.host_pinned == staging + c.host_expert_bytes && c.host_expert_bytes < k.host_expert_bytes);
+            REQUIRE(c.nvfp4_records <= k.nvfp4_records && c.q8_records <= k.q8_records);
+            const auto none = inkling(2048 * MiB);
+            const auto& o = std::get<Inkling2Plan>(none.backend);
+            REQUIRE(none.runnable && !o.gpu_cache && none.budget.host_pinned == staging && said(none, "--pin-limit is below"));
+            REQUIRE(!o.nvfp4_records && !o.q8_records && o.host_expert_bytes > k.host_expert_bytes);
+            const auto loose = inkling(100 * GiB);
+            REQUIRE(loose.budget.host_pinned == all.budget.host_pinned && !said(loose, "--pin-limit"));
         }
         // Files that the engines cannot read are refused by name, not after loading (#7).
         const auto refused = [&](WeightIndex w, std::uint32_t good, std::uint32_t bad, std::string name) {
@@ -855,8 +1015,71 @@ int main() try {
             const auto p = make_plan(one, nullptr, w, {});
             return !before && !p.runnable && p.shortfall && said(p);
         };
-        REQUIRE(refused(nemochonk(), 30, 12, "output.weight") && refused(nemochonk(), 39, 12, "blk.3.ffn_up_exps.weight"));
-        REQUIRE(refused(muse_release(), 12, 19, "blk.0.ffn_up.weight"));
+        for (const std::uint32_t good : {30u, 8u, 14u, 16u}) REQUIRE(refused(nemochonk(), good, 34, "output.weight"));
+        REQUIRE(refused(nemochonk(), 30, 34, "token_embd.weight"));
+        {   // NemoChonk: slots have the size of the largest expert, and experts in other formats than MXFP4 stay on one GPU.
+            const auto files = [&](std::uint32_t experts, std::uint32_t matrices, bool named = true) {
+                WeightIndex w{};
+                w.model = {"nemochonk", 40, 3072, 512, 10};
+                const auto add = [&](std::string name, std::uint32_t type, Bytes k, Bytes n) {
+                    const Bytes bytes = rdna4::kernels::row_size(type, std::int64_t(k)) * n;
+                    w.tensors.push_back({std::move(name), type, 0, {k, n}, 0, bytes});
+                    w.bytes += bytes;
+                };
+                add("token_embd.weight", matrices, 3072, 262144);
+                add("output.weight", matrices, 3072, 262144);
+                add("blk.0.attn_gate.weight", matrices, 3072, 520000); // All the other matrices.
+                if (named) add("blk.0.hc_attn_mix.weight", 30, 3, 3);
+                for (int il = 14; il < 40; ++il) {
+                    const std::uint32_t type = il % 2 ? experts : 39;
+                    add("blk." + std::to_string(il) + ".ffn_up_exps.weight", type, 768, 4096 * 512);
+                    add("blk." + std::to_string(il) + ".ffn_down_exps.weight", type, 4096, 768 * 512);
+                }
+                return w;
+            };
+            const auto both = compat_pair(false, 0, true, 0);
+            const auto plain = make_plan(both, nullptr, files(39, 30), {}), packed = make_plan(both, nullptr, files(39, 8), {});
+            REQUIRE(plain.runnable && packed.runnable && plain.needs.dense == packed.needs.dense && plain.needs.per_expert == 3342336);
+            REQUIRE(std::get<NemoChonkPlan>(plain.backend).gpu_ids.size() == 2 && plain.budget.gpu_weights == packed.budget.gpu_weights);
+            const auto low = make_plan(both, nullptr, files(16, 8), {}); // Half of the layers stay MXFP4, so its records set the size.
+            const auto& nc = std::get<NemoChonkPlan>(low.backend);
+            REQUIRE(low.runnable && nc.gpu_ids == std::vector<int>{0} && low.needs.per_expert == 3342336 && !nc.expert_cache_secondary);
+            REQUIRE(nc.expert_cache_primary % low.needs.per_expert == 0 && nc.expert_cache_primary > GiB && low.needs.experts < plain.needs.experts);
+            // Q5_K matrices take the VRAM they take in the file, and experts get what Q8 ones would have needed on top.
+            const auto kept = make_plan(both, nullptr, files(16, 13), {});
+            const auto& kc = std::get<NemoChonkPlan>(kept.backend);
+            const Bytes matrices = Bytes(3072 / 256 * 176) * (262144 + 520000);
+            const Bytes dense = kept.budget.gpu_weights[0] - kc.expert_cache_primary;
+            REQUIRE(kept.runnable && dense >= matrices && dense < matrices + MiB && kc.expert_cache_primary > nc.expert_cache_primary);
+            REQUIRE(make_plan(both, nullptr, files(12, 8), {}).needs.per_expert == 2 * Bytes(4096) * 768 / 256 * 144);
+            REQUIRE(!make_plan(both, nullptr, files(16, 34), {}).runnable && !make_plan(both, nullptr, files(34, 8), {}).runnable);
+            REQUIRE(!make_plan(both, nullptr, files(39, 30, false), {}).runnable);
+            UserRequest small_batch;
+            small_batch.max_batch = 32;
+            bool threw = false;
+            try { (void)make_plan(both, nullptr, files(16, 8), small_batch); } catch (const std::invalid_argument&) { threw = true; }
+            REQUIRE(threw);
+        }
+        for (const std::uint32_t good : {12u, 8u, 19u, 21u, 39u}) {
+            REQUIRE(refused(muse_release(), good, 34, "blk.0.ffn_up.weight") && refused(a4b_release(), good, 34, "blk.0.ffn_up.weight"));
+            REQUIRE(refused(gemma(), good, 34, "blk.0.ffn_up.weight"));
+        }
+        // Qwen4: Q5_K, Q8_0 and BF16 tables of the usual files, but no TQ1_0 ones, and no kernel for an IQ4_NL head.
+        for (const std::uint32_t good : {1u, 8u, 13u, 14u, 20u, 23u, 30u}) REQUIRE(refused(qwen4(), good, 34, "token_embd.weight"));
+        for (const std::uint32_t good : {1u, 7u, 8u, 20u, 30u}) REQUIRE(refused(qwen4(), good, 34, "per_layer_token_embd.weight"));
+        for (const auto good : {2u, 3u, 6u, 7u, 8u, 10u, 11u, 12u, 13u, 14u, 16u, 17u, 18u, 19u, 20u, 21u, 22u, 23u, 29u, 39u, 42u})
+            REQUIRE(refused(qwen4(), good, 34, "output.weight"));
+        REQUIRE(refused(flash_next(), 13, 34, "blk.0.attn_output.weight"));
+        {
+            auto apart = qwen4(); // Without the n-gram table.
+            std::erase_if(apart.tensors, [](const Tensor& t) { return t.name == "per_layer_token_embd.weight"; });
+            REQUIRE(!make_plan(h64, nullptr, apart, {}).runnable);
+            auto mixed = qwen4();
+            std::ranges::find(mixed.tensors, "blk.3.ffn_up_exps.weight", &Tensor::name)->type = 13;
+            REQUIRE(!make_plan(h64, nullptr, mixed, {}).runnable);
+            std::ranges::find(mixed.tensors, "blk.3.ffn_gate_exps.weight", &Tensor::name)->type = 13;
+            REQUIRE(make_plan(h64, nullptr, mixed, {}).runnable);
+        }
         h64.gpus[0].wddm_shared_usage = 14 * GiB; // Another program holds shared memory.
         REQUIRE(inside(make_plan(h64, nullptr, qwen4(), {}), small));
 

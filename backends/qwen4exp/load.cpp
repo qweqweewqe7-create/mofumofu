@@ -24,13 +24,10 @@ std::vector<float> EngineImpl::values(const rdna4::Tensor& t) const {
         }
         break;
     default: {
-        const auto type = quant::QType(t.type);
-        const auto k = std::size_t(t.dimensions[0]), row = quant::row_bytes(type, std::int64_t(k));
+        const auto k = std::size_t(t.dimensions[0]), row = quant::row_size(t.type, std::int64_t(k));
         if (!row) throw std::runtime_error(t.name + " has a format this engine cannot read");
         parallel(count / k, std::thread::hardware_concurrency() / 2, [&](std::size_t r) {
-            std::vector<double> d(k);
-            quant::dequantize_row(type, raw.data() + r * row, d.data(), std::int64_t(k));
-            std::copy(d.begin(), d.end(), v.begin() + std::ptrdiff_t(r * k));
+            quant::decode_row(t.type, raw.data() + r * row, v.data() + r * k, std::int64_t(k));
         });
     }
     }
@@ -214,8 +211,8 @@ void EngineImpl::load_dense() {
     const auto head_bytes = bytes_of(head);
     upload(head_, head_bytes.data(), head.bytes);
     const auto& table = weights_.at("token_embd.weight");
-    if (table.type != 20 && table.type != 23) throw std::runtime_error("token embeddings have an unexpected format");
-    embedding_super_ = table.type == 23;
+    if (!reads_embedding(table.type)) throw std::runtime_error("token embeddings have an unexpected format");
+    embedding_type_ = table.type;
     embedding_ = Pinned(table.bytes);
     files_[table.shard]->read(embedding_.host<void>(), table.offset, table.bytes);
 
@@ -272,11 +269,11 @@ void EngineImpl::load_dense() {
     logits_host_ = Pinned(std::size_t(M) * c_.vocab * sizeof(float));
 }
 
-void EngineImpl::load_experts() {
+void EngineImpl::load_experts(rdna4::LoadPhases& phases) {
     const int layers = int(layers_.size());
     std::map<Bytes, int> kinds;
     std::vector<int> kind_of;
-    std::vector<Bytes> total;
+    std::vector<Bytes> total, records;
     for (int l = 0; l < layers; ++l) {
         auto& y = layers_[std::size_t(l)];
         const auto &gate = weights_.layer(l, "ffn_gate_exps.weight"), &up = weights_.layer(l, "ffn_up_exps.weight"),
@@ -289,7 +286,12 @@ void EngineImpl::load_experts() {
         y.experts.down_bytes = d;
         y.experts.ff = c_.ff;
         y.experts.top = c_.top;
-        y.record = y.experts.down_at + align_up(d, 256);
+        records.push_back(y.experts.down_at + align_up(d, 256));
+    }
+    merge_records(records);
+    for (int l = 0; l < layers; ++l) {
+        auto& y = layers_[std::size_t(l)];
+        y.record = records[std::size_t(l)];
         const auto [kind, fresh] = kinds.emplace(y.record, int(kinds.size()));
         if (fresh) total.push_back(0);
         y.kind = kind->second;
@@ -308,6 +310,7 @@ void EngineImpl::load_experts() {
     if (!split_) {
         try {
             for (const auto& y : layers_) records_.emplace_back(y.record * experts);
+            phases.mark("pin");
         } catch (const std::runtime_error&) {
             // Windows gives no more. Take what it gave and ordinary memory for the rest.
             Bytes got = 0;
@@ -327,6 +330,7 @@ void EngineImpl::load_experts() {
             const Key k{int(i / 3 / experts), int(i / 3 % experts)};
             fetch_part(k, int(i % 3), record_of(k));
         });
+        phases.mark("read");
     }
 
     table_ = dense_.of<std::uint64_t>(std::size_t(layers) * experts);
@@ -348,9 +352,12 @@ void EngineImpl::load_experts() {
     std::vector<int> count(kinds.size());
     lend_class_ = int(std::max_element(total.begin(), total.end()) - total.begin());
     if (opt_.batch) {
-        // Batches may take up to a third of the slots.
-        while (opt_.batch > kTileRows && batch_bytes(opt_.batch) > budget / 3) opt_.batch = std::max(kTileRows, opt_.batch / 2 / kTileRows * kTileRows);
-        if (batch_bytes(opt_.batch) > budget / 3) opt_.batch = 0;
+        // Batches may take up to a third of the slots, all from one class.
+        const auto lender = std::size_t(lend_class_);
+        const Bytes share = Bytes(double(budget) * double(total[lender]) / double(sum)), record = largest_record_;
+        const Bytes most = std::min(budget / 3, share - std::min(share, record));
+        while (opt_.batch > kTileRows && batch_bytes(opt_.batch) > most) opt_.batch = std::max(kTileRows, opt_.batch / 2 / kTileRows * kTileRows);
+        if (batch_bytes(opt_.batch) > most) opt_.batch = 0;
     }
     for (const auto& [record, kind] : kinds) {
         const auto n = std::min<Bytes>(Bytes(double(budget) * double(total[std::size_t(kind)]) / double(sum)) / record, total[std::size_t(kind)] / record);
@@ -370,7 +377,7 @@ void EngineImpl::load_experts() {
     // Without a profile every layer gets the same share.
     std::vector<std::uint64_t> table(std::size_t(layers) * experts);
     std::vector<int> used(kinds.size());
-    if (split_) place_all(kind_of, count, total, sum, table);
+    if (split_) place_all(kind_of, count, total, sum, table, phases);
     else
         for (int e = 0; e < c_.experts; ++e)
             for (int l = 0; l < layers; ++l) {
@@ -390,6 +397,7 @@ void EngineImpl::load_experts() {
     if (peer_) {
         fill_peer();
     }
+    phases.mark("experts");
     stats_.slots = std::size_t(std::accumulate(count.begin(), count.end(), 0));
     stats_.experts = table.size();
     stats_.vram = dense_.total() + slots_.total();

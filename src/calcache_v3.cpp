@@ -115,15 +115,7 @@ std::string encode(std::string_view key, const CalibrationProfile& profile) {
     const std::string payload = out.str();
     return payload + checksum(payload) + '\n';
 }
-std::string read_profile(const std::filesystem::path& path) {
-    std::ifstream file(path, std::ios::binary);
-    if (!file) return {};
-    std::string text(kMaxFile + 1, '\0');
-    file.read(text.data(), static_cast<std::streamsize>(text.size()));
-    if (file.bad() || file.gcount() > static_cast<std::streamsize>(kMaxFile)) return {};
-    text.resize(static_cast<std::size_t>(file.gcount()));
-    return text;
-}
+std::string read_profile(const std::filesystem::path& path) { return detail::read_small_file(path, kMaxFile); }
 
 bool valid_split(const ModelSplitRecord& record) {
     return key_ok(record.model_hash) && bus_ok(record.small_pci_bus) && bus_ok(record.large_pci_bus) &&
@@ -142,8 +134,22 @@ std::string encode_splits(std::string_view key, const std::vector<ModelSplitReco
     return payload + checksum(payload) + '\n';
 }
 
-bool write_profile(const std::filesystem::path&, const std::string&);
+bool write_profile(const std::filesystem::path& path, const std::string& data) {
+    return data.size() <= kMaxFile && detail::replace_file(path, data);
+}
 } // namespace
+
+std::string detail::fnv1a_hex(std::string_view bytes) { return checksum(bytes); }
+
+std::string detail::read_small_file(const std::filesystem::path& path, std::size_t max_bytes) {
+    std::ifstream file(path, std::ios::binary);
+    if (!file) return {};
+    std::string text(max_bytes + 1, '\0');
+    file.read(text.data(), static_cast<std::streamsize>(text.size()));
+    if (file.bad() || file.gcount() > static_cast<std::streamsize>(max_bytes)) return {};
+    text.resize(static_cast<std::size_t>(file.gcount()));
+    return text;
+}
 
 std::string file_hash(const std::filesystem::path& path) {
     std::ifstream file(path, std::ios::binary);
@@ -314,9 +320,7 @@ bool write_calibration_v3(const std::filesystem::path& path, std::string_view ke
     return write_profile(path, encode(key, profile));
 }
 
-namespace {
-bool write_profile(const std::filesystem::path& path, const std::string& data) {
-    if (data.size() > kMaxFile) return false;
+bool detail::replace_file(const std::filesystem::path& path, std::string_view data) {
     static std::atomic_uint64_t sequence{};
     for (unsigned attempt = 0; attempt < 16; ++attempt) {
         auto temp = path;
@@ -360,5 +364,4 @@ bool write_profile(const std::filesystem::path& path, const std::string& data) {
     }
     return false;
 }
-} // namespace
 } // namespace rdna4

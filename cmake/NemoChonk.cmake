@@ -7,6 +7,10 @@ set_source_files_properties(${gpu_nc} PROPERTIES LANGUAGE CXX
 set_source_files_properties(${nc}/dflash_kernels.hip PROPERTIES LANGUAGE CXX
   COMPILE_OPTIONS "-x;hip;${flags};-O3;-fno-gpu-rdc")
 
+# One order of sums: a verification computes several tokens at once, and must get the bits of one at a time.
+set_source_files_properties(${nc}/block_experts.hip ${nc}/dense_blocks.hip PROPERTIES LANGUAGE CXX
+  COMPILE_OPTIONS "-x;hip;${flags};-O3;-ffp-contract=off;-fno-gpu-rdc")
+
 add_library(nemochonk_cpu_mxfp4 STATIC
   ${nc}/mxfp4_cpu.cpp
   ${nc}/mxfp4_cpu_scalar.cpp
@@ -19,15 +23,19 @@ set_source_files_properties(${nc}/mxfp4_cpu_avx512.cpp PROPERTIES
 target_compile_features(nemochonk_cpu_mxfp4 PUBLIC cxx_std_20)
 target_include_directories(nemochonk_cpu_mxfp4 PUBLIC ${nc})
 
-add_library(nemochonk_backend STATIC ${gpu_nc} ${nc}/dflash_kernels.hip)
+add_library(nemochonk_backend STATIC ${gpu_nc} ${nc}/block_experts.hip ${nc}/dense_blocks.hip ${nc}/dflash_kernels.hip)
 target_compile_features(nemochonk_backend PUBLIC cxx_std_20)
 target_include_directories(nemochonk_backend PUBLIC ${nc})
 # generic_decoder_backend: the Q4_0 / Q8_0 GEMV of the DFlash-2 drafter (backends/generic/gemv.hip).
-target_link_libraries(nemochonk_backend PUBLIC nemochonk_cpu_mxfp4 generic_decoder_backend gemma_backend rdna4 hip::host)
+target_link_libraries(nemochonk_backend PUBLIC nemochonk_cpu_mxfp4 generic_decoder_backend gemma_backend qwen4exp_backend rdna4 hip::host)
 target_compile_definitions(nemochonk_backend PUBLIC
   __HIP_PLATFORM_AMD__ NOMINMAX _CRT_SECURE_NO_WARNINGS WIN32_LEAN_AND_MEAN)
 
 if(BUILD_TESTING)
+  # Experts of every format against the CPU decoder. Needs a GPU, so it is not part of ctest.
+  add_executable(nemochonk_blocks_gpu_test EXCLUDE_FROM_ALL tests/nemochonk_blocks_gpu_test.cpp)
+  target_link_libraries(nemochonk_blocks_gpu_test PRIVATE nemochonk_backend)
+
   add_executable(nemochonk_cpu_test tests/nemochonk_cpu_test.cpp)
   target_compile_features(nemochonk_cpu_test PRIVATE cxx_std_20)
   target_include_directories(nemochonk_cpu_test PRIVATE ${nc})

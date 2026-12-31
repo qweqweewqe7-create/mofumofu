@@ -2,6 +2,7 @@
 
 #include "../muse_glimmer/kv_q8.hpp"
 
+#include <rdna4/kernels/gguf_rows.hpp>
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -204,7 +205,7 @@ struct Reference::Impl {
                 out[i] = rdna4::kernels::fp16_to_fp32(half);
             }
         } else {
-            if (!rdna4::kernels::dequantize_row(view.type(), bytes, wide, view.cols))
+            if (!rdna4::kernels::read_row(view.type(), bytes, wide, view.cols))
                 throw std::runtime_error("cannot read " + view.tensor->name);
             for (std::size_t i = 0; i < cols; ++i) out[i] = float(wide[i]);
         }

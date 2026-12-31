@@ -26,4 +26,13 @@ bool write_model_split(const std::filesystem::path& directory, std::string_view 
 std::string calibration_key_v3(const HardwareProfile&, std::string_view engine_build_id);
 bool read_calibration_v3(const std::filesystem::path&, std::string_view key, CalibrationProfile& out);
 bool write_calibration_v3(const std::filesystem::path&, std::string_view key, const CalibrationProfile&);
+
+// For the other files beside the profiles.
+namespace detail {
+std::string fnv1a_hex(std::string_view bytes); // 16 hex digits of 64-bit FNV-1a.
+// Empty when the file is missing, unreadable or longer than max_bytes.
+std::string read_small_file(const std::filesystem::path&, std::size_t max_bytes);
+// Writes a temporary file beside it, flushes it and renames it over the old one.
+bool replace_file(const std::filesystem::path&, std::string_view data);
+} // namespace detail
 } // namespace rdna4

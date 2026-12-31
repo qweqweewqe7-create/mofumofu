@@ -14,6 +14,8 @@
 #include <unordered_map>
 #include <vector>
 
+namespace rdna4 { struct AutotuneConfig; class AutotuneSession; }
+
 namespace g4 {
 
 // Host-pinned mapped per-step arguments for zero-relaunch HIP Graph decode replay
@@ -42,6 +44,9 @@ struct DevWeight {
     void *fit_host = nullptr; // owns mapped FITQ embedding, if enabled
     void *   ptr  = nullptr;
     float *  d_fp8_ps = nullptr; // per-row FP8 E4M3 prescale [rows] (240 / row_max) for Q4_K/Q6_K
+    // The rank's DevRankState::d_blocks_fp8 where --autotune moved this matrix's format to the FP8 block tiles
+    // (launch_block_tiles_fp8) for the FP16 prefill; null: the FP16 tiles. Not owned.
+    void *   blocks_fp8 = nullptr;
     GGMLType type = GGMLType::F32;
     int32_t  rows = 0; // N (ne[1])
     int32_t  cols = 0; // K (ne[0])
@@ -177,6 +182,7 @@ struct DevRankState {
     block_q8_1 * d_q8_act     = nullptr; // [max_batch, max(n_embd, max_q_dim_local, ff_count) / 32]
     uint16_t *   d_x_f16      = nullptr; // [max_batch, max(n_embd, max_q_dim_local, ff_count)] (_Float16; also aliased as FP8)
     float *      d_x_fp8_sc   = nullptr; // [max_batch] per-row FP8 E4M3 activation scales
+    void *       d_blocks_fp8 = nullptr; // block_tiles_fp8_bytes(max_batch, widest K): only once a format takes the FP8 block tiles
     float *      d_fd_partial = nullptr; // [64 * 4 * max_q_heads * (max_head_dim + 2)]
     int32_t      fd_max_splits = 64;
     uint64_t *   d_prof_stamps = nullptr; // [60 * 10 + 16] wall_clock64() timestamps for G4_PROFILE=1
@@ -192,6 +198,7 @@ struct EngineImpl {
     bool              has_draft = false;
     bool              has_all_k_quants = false;
     bool              has_all_f16x_quants = false;
+    bool              f16x_tiles = true; // Every format has a kernel for the tiled FP16 layout (kernels_blocks has none).
     bool              q32_pipe = false; // every layer weight is Q4_0 or Q8_0
     TPShardPlan       plan;
     DevRankState      ranks[2];
@@ -207,6 +214,12 @@ struct EngineImpl {
 
     bool load(const g4_load_params_t & p, const g4_tune_params_t * tune, std::string & err);
     bool load_draft(const std::string & draft_path, std::string & err);
+    // --autotune and --reproducible: int8 (Q4_0 / Q8_0 files), FP16 or Q8_1 inputs for the prefill products, timed over the
+    // layers of every rank. Sets q32_i8 and f16x, which the prefill reads. explicit_mode: the user chose with G4_Q32_I8 or
+    // G4_F16X, which wins.
+    void tune_prefill(const rdna4::AutotuneConfig & config, bool explicit_mode);
+    // Within tune_prefill, once the FP16 prefill is chosen: FP16 or FP8 block tiles for each format without kernels of its own.
+    void tune_block_tiles(rdna4::AutotuneSession & tune, int32_t M, bool explicit_mode, const std::vector<const void *> (&layers)[2]);
     void destroy();
 
     int kv_rm(int32_t slot, int32_t pos_from, int32_t pos_to);
