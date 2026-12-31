@@ -4,18 +4,17 @@
 
 # mofumofu
 
-**Windows에서 AMD Radeon RDNA 4 GPU로 GGUF·FITQ 모델을 실행하는 네이티브 추론 엔진. 웹 UI와 OpenAI 호환 API를 내장했습니다.**
+**Windows와 Linux(실험적)에서 AMD Radeon RDNA 4 GPU로 GGUF·FITQ 모델을 실행하는 네이티브 추론 엔진. 웹 UI와 OpenAI 호환 API를 내장했습니다.**
 
 [![릴리스 v0.4.0](https://img.shields.io/badge/release-v0.4.0-f0604d)](https://github.com/qweqweewqe7-create/mofumofu/releases/tag/v0.4.0)
-![Windows x64](https://img.shields.io/badge/Windows-x64-0078d4)
-![Linux x64 소스 빌드](https://img.shields.io/badge/Linux-source_build-f5a623)
+![Windows 지원, Linux는 실험적 지원](https://img.shields.io/badge/platform-Windows_%7C_Linux_(experimental)-0078d4)
 ![AMD RDNA 4 gfx1200 / gfx1201](https://img.shields.io/badge/AMD_RDNA_4-gfx1200%2F1201-c8102e)
-![ROCm 10.4 포함](https://img.shields.io/badge/ROCm_10.4-bundled-2d7d46)
+![ROCm / HIP 기반](https://img.shields.io/badge/ROCm-HIP-2d7d46)
 [![MIT 라이선스](https://img.shields.io/badge/license-MIT-6e7b8f)](LICENSE)
 
 [English](README.md) | **한국어**
 
-**[v0.4.0 다운로드](https://github.com/qweqweewqe7-create/mofumofu/releases/tag/v0.4.0)** · [빠른 시작](#빠른-시작) · [성능](#성능) · [지원 모델](#지원-모델) · [현재 한계](#현재-한계)
+**[Windows용 다운로드](https://github.com/qweqweewqe7-create/mofumofu/releases/tag/v0.4.0)** · **[Linux에서 빌드(실험적)](#linux-실험적)** · [빠른 시작](#빠른-시작) · [성능](#성능) · [지원 모델](#지원-모델) · [현재 한계](#현재-한계)
 
 </div>
 
@@ -39,9 +38,11 @@
 - **도구 호출, JSON 출력, 이미지 입력.** OpenAI API가 `tool_calls`와 문법 제약 `response_format`(`json_object` / `json_schema`)을 스트리밍 포함 지원하며 Open WebUI 같은 클라이언트와 함께 쓸 수 있습니다. `--mmproj`를 지정하면 **Gemma 4 26B·31B**, **Qwen4-35B-A3B**, **Qwen3.8-Flash-Next**, **Muse-Glimmer**, **NemoChonk**가 이미지도 읽습니다.
 - **최대 512K~1M 초장문 고속 처리.** 문맥 상한이 각 모델 GGUF 최대치(최대 1M)까지 열렸습니다. 단일 RX 9070 XT에서 **Qwen4-35B-A3B**가 **500K 입력에서도 4,325 tok/s PP · 138~142 tok/s TG**를 유지하며, **Gemma 4 26B** Elastic KV는 `--ctx 262144`에서도 4K 기준 **174 tok/s**를 유지합니다. RX 9070 XT + RX 9060 XT 혼합 듀얼 GPU도 지원합니다.
 - **다른 프로그램과 GPU를 나눠 써도 빠릅니다.** 모니터나 다른 프로그램이 쓰는 VRAM은 비워 두고, MoE 모델의 나머지는 램에 둡니다. RX 9070 XT의 VRAM 5GB가 이미 차 있어도 MTP를 켠 Gemma 4 26B A4B가 **262 tok/s**를 냅니다(v0.3.3은 71).
-- **약 66MB ZIP 하나면 끝.** 엔진, 웹 UI, API 서버, ROCm 10.4 런타임, Visual C++ 런타임이 모두 들어 있어 별도 툴킷을 설치할 필요가 없습니다.
+- **Windows와 Linux 모두 설치가 간단합니다.** Windows용은 약 66MB ZIP 하나에 엔진, 웹 UI, API 서버, ROCm 10.4 런타임, Visual C++ 런타임이 모두 들어 있어 별도 툴킷을 설치할 필요가 없습니다. Linux(실험적 지원)에서는 설치된 ROCm으로 같은 엔진을 스크립트 하나로 빌드합니다.
 
 ## 빠른 시작
+
+### Windows
 
 1. [v0.4.0 릴리스](https://github.com/qweqweewqe7-create/mofumofu/releases/tag/v0.4.0)에서 **`mofu-0.4.0-win64-rdna4-standalone.zip`** (약 66MB)을 받아 압축을 풉니다. 최신 AMD 그래픽 드라이버만 있으면 바로 실행됩니다. *(코드 서명이 없어 첫 실행 시 Windows SmartScreen 경고가 한 번 뜰 수 있습니다.)*
 2. GGUF 모델을 준비합니다(ZIP에는 모델이 들어 있지 않습니다). 16GB GPU 한 장이라면 [`gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf`](https://huggingface.co/unsloth/gemma-4-26B-A4B-it-qat-GGUF/blob/main/gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf)로 시작하는 것을 권합니다.
@@ -56,6 +57,24 @@ $model = 'D:\models\gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf'        # 내 모델 
    먼저 [컨텍스트 길이](#컨텍스트-길이)를 묻습니다. Enter를 누르거나 20초 기다리면 기본값으로 시작합니다.
 
 4. 브라우저에서 **http://127.0.0.1:8080** 을 엽니다.
+
+### Linux (실험적)
+
+Linux 지원은 아직 실험적입니다. Radeon GPU에서 실행해 본 적은 있지만, 이후 버전은 Linux에서 컴파일과 CPU 테스트까지만 확인했습니다. 써 보신 결과를 [이슈](https://github.com/qweqweewqe7-create/mofumofu/issues)로 알려 주시면 큰 도움이 됩니다.
+
+아직 배포 파일이 없어 처음에 한 번 빌드해야 합니다. RDNA 4를 지원하는 ROCm과 CMake, Ninja, Python 3이 필요합니다([자세히](#linux-빌드-rocm--rdna-4)).
+
+```bash
+git clone https://github.com/qweqweewqe7-create/mofumofu.git
+cd mofumofu
+./build-linux.sh                                                   # ROCm을 찾아 bin/에 빌드
+./bin/mofu doctor                                                  # GPU, 메모리, CPU 확인
+./bin/mofu serve ~/models/gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf   # 웹 UI와 API 시작
+```
+
+브라우저에서 **http://127.0.0.1:8080** 을 엽니다. 옵션은 두 운영체제가 같으니, 이 문서의 `.\mofu.exe`를 `./bin/mofu`로 바꿔 쓰면 됩니다.
+
+### 드래프트로 더 빠르게
 
 일반 채팅에서 투기적 디코딩을 쓰려면 [MTP 드래프트](https://huggingface.co/unsloth/gemma-4-26B-A4B-it-qat-GGUF/blob/main/mtp-gemma-4-26B-A4B-it.gguf)(252MB, `Q4_0`)를 내려받고 `--draft`를 붙여 실행합니다. QAT가 아닌 저장소에 있는 같은 이름의 462MB `Q8_0` 파일은 열리지 않습니다.
 
@@ -182,7 +201,7 @@ MTP와 DFlash-2는 샘플링을 켠 일반 채팅에서도 동작합니다. `tem
 `mofu serve`는 두 기능을 같은 포트(`http://127.0.0.1:8080`)에서 제공합니다.
 
 - **채팅:** 답변을 스트리밍하며(`--mmproj` 로드 시 이미지 첨부 가능) 답변마다 생성 속도, TTFT, 재사용 KV 토큰, 수락된 드래프트 토큰을 표시합니다. 기본 설정은 **Balanced**(`temperature 0.7`)이며 **Greedy** 프리셋으로 `temperature 0`으로 전환합니다.
-- **대시보드:** GPU별 실시간 VRAM, Windows 메모리 예산, 최근 요청 이력을 보여 줍니다.
+- **대시보드:** GPU별 실시간 VRAM, 메모리 예산, 최근 요청 이력을 보여 줍니다.
 - **API:** `/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/health`, `/api/status`를 제공하며 SSE 스트리밍, 도구 호출(`tool_calls`), `reasoning_content`를 지원합니다.
 
 ```powershell
@@ -199,7 +218,7 @@ API의 모델 이름은 기본적으로 파일 이름입니다. `--alias 이름`
 <details>
 <summary>요청 호환 범위와 브라우저 접근</summary>
 
-**요청:** `content`는 문자열, `null`, `text` 배열을 지원하며 `--mmproj` 사용 시 `image_url`도 넣을 수 있습니다. 이미지는 `data:image/...;base64,` 형식이어야 하며 Windows가 읽을 수 있는 형식(JPEG, PNG, WebP, GIF, BMP, TIFF, 코덱이 있으면 HEIC)을 모두 받습니다. 외부 링크를 서버가 내려받지는 않습니다. `developer` 역할은 `system`으로 처리되고, `max_completion_tokens`가 `max_tokens`보다 우선합니다. 둘 다 없으면 채팅 답변은 남은 컨텍스트까지 쓸 수 있습니다(`/v1/completions`는 256토큰). `tools`와 `tool_choice`(`auto`, `none`, `required`, 특정 함수)는 모델마다 정해진 호출 형식으로 동작하고, 결과는 `tool` 메시지로 돌려줍니다. 답변의 생각 부분은 `reasoning_content`로 나옵니다. `n`은 1이어야 합니다. 응답의 `timings`에는 속도, TTFT, KV 재사용, 드래프트 통계가 포함됩니다.
+**요청:** `content`는 문자열, `null`, `text` 배열을 지원하며 `--mmproj` 사용 시 `image_url`도 넣을 수 있습니다. 이미지는 `data:image/...;base64,` 형식이어야 하며 JPEG, PNG, BMP, GIF를 받습니다. Windows에서는 WebP, TIFF, HEIC(코덱 필요)도 됩니다. 외부 링크를 서버가 내려받지는 않습니다. `developer` 역할은 `system`으로 처리되고, `max_completion_tokens`가 `max_tokens`보다 우선합니다. 둘 다 없으면 채팅 답변은 남은 컨텍스트까지 쓸 수 있습니다(`/v1/completions`는 256토큰). `tools`와 `tool_choice`(`auto`, `none`, `required`, 특정 함수)는 모델마다 정해진 호출 형식으로 동작하고, 결과는 `tool` 메시지로 돌려줍니다. 답변의 생각 부분은 `reasoning_content`로 나옵니다. `n`은 1이어야 합니다. 응답의 `timings`에는 속도, TTFT, KV 재사용, 드래프트 통계가 포함됩니다.
 
 **생각 단계:** 모델이 답하기 전에 얼마나 생각할지는 웹 UI 설정의 **Thinking**, 요청의 `reasoning_effort`, 서버 전체 기본값인 `--reasoning 단계`로 정할 수 있습니다. 단계는 각 모델의 채팅 템플릿이 제공하는 그대로입니다.
 
@@ -263,7 +282,7 @@ JSON 출력에서는 `stop`을 비우고 도구를 끕니다. 메시지에 원�
 
 ## 현재 한계
 
-- **하드웨어:** RDNA 4(`gfx1200`, `gfx1201`)만 지원합니다. 배포 파일은 Windows 11 전용이고, Linux는 소스 빌드로만 쓸 수 있으며([Linux 빌드](#linux-빌드-rocm--rdna-4)), 공개한 벤치마크는 Windows에서 측정했습니다. 32~64GB RAM 환경은 더 큰 호스트에서 `--host-limit`로 시뮬레이션해 검증했습니다(Qwen 모델 실행 전 큰 프로그램은 닫아 두는 것을 권합니다).
+- **하드웨어:** RDNA 4(`gfx1200`, `gfx1201`)만 지원합니다. Windows 11에서 동작하고, x86-64 Linux는 실험적으로 지원합니다. 배포 파일은 Windows용만 있고 Linux에서는 [소스에서 빌드](#linux-빌드-rocm--rdna-4)합니다. WSL2는 아직 지원하지 않습니다. 공개한 벤치마크는 Windows에서 측정했습니다. 32~64GB RAM 환경은 더 큰 호스트에서 `--host-limit`로 시뮬레이션해 검증했습니다(Qwen 모델 실행 전 큰 프로그램은 닫아 두는 것을 권합니다).
 - **메모리:** Gemma 4 31B는 16GB GPU 한 장에 들어가지 않습니다. 연산용 GPU에 모니터가 연결돼 있으면 가용 VRAM이 줄어듭니다.
 - **투기적 디코딩:** MTP, DFlash-2, Gemma 4 `--draft-lookup`은 샘플링과 함께 작동합니다. 다른 모델의 프롬프트 조회는 `temperature 0`, `repeat_penalty 1`에서만 동작합니다.
 - **이미지:** DeepSeek과 Generic Dense는 미지원입니다. `mofu serve`(웹 UI, API)에서만 쓸 수 있고, 음성과 영상은 받지 않습니다.

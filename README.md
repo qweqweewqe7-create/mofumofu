@@ -4,18 +4,17 @@
 
 # mofumofu
 
-**A native Windows GGUF & FITQ inference engine for AMD Radeon RDNA 4 GPUs, with a built-in web UI and an OpenAI-compatible API.**
+**A native GGUF & FITQ inference engine for AMD Radeon RDNA 4 GPUs on Windows and Linux (experimental), with a built-in web UI and an OpenAI-compatible API.**
 
 [![Release v0.4.0](https://img.shields.io/badge/release-v0.4.0-f0604d)](https://github.com/qweqweewqe7-create/mofumofu/releases/tag/v0.4.0)
-![Windows x64](https://img.shields.io/badge/Windows-x64-0078d4)
-![Linux x64 source build](https://img.shields.io/badge/Linux-source_build-f5a623)
+![Runs on Windows, and on Linux as an experiment](https://img.shields.io/badge/platform-Windows_%7C_Linux_(experimental)-0078d4)
 ![AMD RDNA 4 gfx1200 / gfx1201](https://img.shields.io/badge/AMD_RDNA_4-gfx1200%2F1201-c8102e)
-![ROCm 10.4 bundled](https://img.shields.io/badge/ROCm_10.4-bundled-2d7d46)
+![Built on ROCm / HIP](https://img.shields.io/badge/ROCm-HIP-2d7d46)
 [![License MIT](https://img.shields.io/badge/license-MIT-6e7b8f)](LICENSE)
 
 **English** | [한국어](README.ko.md)
 
-**[Download v0.4.0](https://github.com/qweqweewqe7-create/mofumofu/releases/tag/v0.4.0)** · [Quick start](#quick-start) · [Performance](#performance) · [Supported models](#supported-models) · [Current limits](#current-limits)
+**[Download for Windows](https://github.com/qweqweewqe7-create/mofumofu/releases/tag/v0.4.0)** · **[Build on Linux (experimental)](#linux-experimental)** · [Quick start](#quick-start) · [Performance](#performance) · [Supported models](#supported-models) · [Current limits](#current-limits)
 
 </div>
 
@@ -39,9 +38,11 @@
 - **Tool calling, JSON output, and image input.** The OpenAI API supports `tool_calls` and grammar-constrained `response_format` (`json_object` / `json_schema`), streamed or not, and works with clients such as Open WebUI. With `--mmproj`, **Gemma 4 26B/31B**, **Qwen4-35B-A3B**, **Qwen3.8-Flash-Next**, **Muse-Glimmer** and **NemoChonk** also read images.
 - **Fast long context up to 512K–1M.** Context limits follow each model's GGUF ceiling (up to 1M). On a single RX 9070 XT, **Qwen4-35B-A3B** sustains **4,325 tok/s PP** and **138–142 tok/s TG** at **500K** tokens; **Gemma 4 26B** Elastic KV keeps **174 tok/s** at 4K even with `--ctx 262144`. Mixed dual-GPU setups (RX 9070 XT + RX 9060 XT) are also supported.
 - **Shares the GPU with your desktop.** Plans leave the VRAM that a monitor or other programs hold and keep the rest of a MoE model in RAM. With 5 GB of VRAM taken on one RX 9070 XT, Gemma 4 26B A4B with its MTP draft still writes **262 tok/s** (v0.3.3: 71).
-- **One ~66 MB download.** Engine, web UI, API server, ROCm 10.4 runtime and Visual C++ runtime ship in a single standalone ZIP — no toolkit installation required.
+- **Easy to set up on Windows and Linux.** On Windows, one ~66 MB ZIP holds the engine, web UI, API server, ROCm 10.4 runtime and Visual C++ runtime, with no toolkit to install. On Linux (experimental), one script builds the same engine against your ROCm.
 
 ## Quick Start
+
+### Windows
 
 1. Download **`mofu-0.4.0-win64-rdna4-standalone.zip`** (~66 MB) from the [v0.4.0 release](https://github.com/qweqweewqe7-create/mofumofu/releases/tag/v0.4.0) and unzip it. All you need besides is a current AMD graphics driver. *(Binaries are not code-signed, so Windows SmartScreen may show a one-time warning on first run.)*
 2. Download a GGUF model (models are not included in the ZIP). On a single 16 GB GPU, [`gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf`](https://huggingface.co/unsloth/gemma-4-26B-A4B-it-qat-GGUF/blob/main/gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf) is a great starting point.
@@ -56,6 +57,24 @@ $model = 'D:\models\gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf'        # your model 
    It first asks for the [context length](#context-length). Press Enter for the default, or wait 20 seconds.
 
 4. Open **http://127.0.0.1:8080**.
+
+### Linux (experimental)
+
+Linux support is experimental. It has run on a Radeon GPU, but newer versions are only compiled and CPU-tested on Linux, so reports are very welcome in [Issues](https://github.com/qweqweewqe7-create/mofumofu/issues).
+
+There is no prebuilt package yet, so you build it once. You need a ROCm with RDNA 4 support, CMake, Ninja and Python 3 ([details](#linux-build-rocm--rdna-4)).
+
+```bash
+git clone https://github.com/qweqweewqe7-create/mofumofu.git
+cd mofumofu
+./build-linux.sh                                                   # finds ROCm and builds into bin/
+./bin/mofu doctor                                                  # check GPUs, memory and CPU
+./bin/mofu serve ~/models/gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf   # start the web UI and API
+```
+
+Then open **http://127.0.0.1:8080**. The options are the same on both systems: where this README shows `.\mofu.exe`, use `./bin/mofu`.
+
+### Faster replies with a draft
 
 To enable speculative decoding in chat, download the matching [MTP draft](https://huggingface.co/unsloth/gemma-4-26B-A4B-it-qat-GGUF/blob/main/mtp-gemma-4-26B-A4B-it.gguf) (252 MB, `Q4_0`; the 462 MB `Q8_0` file with the same name from the non-QAT repository does not load) and pass `--draft`:
 
@@ -182,7 +201,7 @@ MTP and DFlash-2 also work with sampling. At `temp 0.7, top-p 0.9` on one RX 907
 `mofu serve` starts both on the same port (`http://127.0.0.1:8080`).
 
 - **Chat**: streams replies (with optional image attachments when `--mmproj` is loaded) and shows per-turn speed, TTFT, reused KV tokens and accepted draft tokens. Starts with the **Balanced** settings (`temperature 0.7`); click **Greedy** for `temperature 0`.
-- **Dashboard**: live VRAM usage, Windows memory budgets per GPU, and recent request history.
+- **Dashboard**: live VRAM usage, memory budgets per GPU, and recent request history.
 - **API**: `/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/health` and `/api/status`, with SSE streaming, tool calling (`tool_calls`), and `reasoning_content`.
 
 ```powershell
@@ -199,7 +218,7 @@ The API reports the file name as the model name. Use `--alias NAME` to choose a 
 <details>
 <summary>Request compatibility and browser access</summary>
 
-**Requests.** `content` accepts a string, `null`, or an array of `text` and (with `--mmproj`) `image_url` parts. Images must be `data:image/...;base64,` URLs in any format Windows can decode (JPEG, PNG, WebP, GIF, BMP, TIFF, and HEIC with its codec); remote URLs are not fetched. The `developer` role maps to `system`, and `max_completion_tokens` overrides `max_tokens`. Without either, a chat reply may use the rest of the context (`/v1/completions`: 256 tokens). `tools` and `tool_choice` (`auto`, `none`, `required` or one function) work with each model's own call format, and `tool` messages carry the results back. The thinking part of a reply arrives as `reasoning_content`. Requests require `n = 1`. Responses include a `timings` object with speed, TTFT, KV reuse and draft stats.
+**Requests.** `content` accepts a string, `null`, or an array of `text` and (with `--mmproj`) `image_url` parts. Images must be `data:image/...;base64,` URLs in JPEG, PNG, BMP or GIF, and on Windows also WebP, TIFF and HEIC (with its codec); remote URLs are not fetched. The `developer` role maps to `system`, and `max_completion_tokens` overrides `max_tokens`. Without either, a chat reply may use the rest of the context (`/v1/completions`: 256 tokens). `tools` and `tool_choice` (`auto`, `none`, `required` or one function) work with each model's own call format, and `tool` messages carry the results back. The thinking part of a reply arrives as `reasoning_content`. Requests require `n = 1`. Responses include a `timings` object with speed, TTFT, KV reuse and draft stats.
 
 **Thinking.** How much a model thinks before it answers can be set in the web UI (Settings, **Thinking**), per request with `reasoning_effort`, or for the whole server with `--reasoning LEVEL`. The levels are those of the model's own chat template:
 
@@ -263,7 +282,7 @@ The context is how much of a conversation the model can keep. Coding agents fill
 
 ## Current Limits
 
-- **Hardware:** RDNA 4 (`gfx1200`, `gfx1201`) only. Release builds are Windows 11 only; Linux is source-build only ([Linux build](#linux-build-rocm--rdna-4)) (published benchmarks are from Windows). 32–64 GB RAM machines were tested via `--host-limit` simulation on a larger host (close other large apps before running Qwen models).
+- **Hardware:** RDNA 4 (`gfx1200`, `gfx1201`) only. Runs on Windows 11 and, experimentally, on x86-64 Linux. Prebuilt downloads are for Windows; on Linux you [build from source](#linux-build-rocm--rdna-4). WSL2 is not supported yet. The published benchmarks are from Windows. 32–64 GB RAM machines were tested via `--host-limit` simulation on a larger host (close other large apps before running Qwen models).
 - **Memory:** Gemma 4 31B does not fit on a single 16 GB card. Driving a monitor from the compute GPU reduces usable VRAM.
 - **Speculative decoding:** MTP, DFlash-2, and Gemma 4 `--draft-lookup` work with sampling. Prompt lookup on other models requires `temperature 0` and `repeat_penalty 1`.
 - **Images:** not for DeepSeek and Generic Dense. Only via `mofu serve` (web UI and API). No audio or video.
